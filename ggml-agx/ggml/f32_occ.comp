@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MIT
+// Lightweight, low-register F32 matvec for K=2048 verify/draft router (N=256)
+// and shared_expert_gate (N=1), replacing the 17 KB / 198-reg generic tile_f32.
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef COLS
+#define COLS 4
+#endif
+#ifndef K_SPLIT
+#define K_SPLIT 2
+#endif
+layout(local_size_x = 32 * K_SPLIT) in;
+
+layout(std430, binding = 0) readonly buffer Weights { vec4 w[]; };
+layout(std430, binding = 1) readonly buffer Input   { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Shape { uint k, sa, sb, n; } p;
+
+#if K_SPLIT > 1
+shared float sh_sum[K_SPLIT][ROWS * COLS];
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint sg = gl_LocalInvocationID.x >> 5;
+    uint row = gl_WorkGroupID.x * uint(ROWS);
+    const uint k4 = 512u; // K = 2048 floats = 512 vec4s
+    const uint step = 32u * uint(K_SPLIT);
+
+    float acc[ROWS * COLS];
+    [[unroll]] for (uint i = 0; i < ROWS * COLS; ++i) acc[i] = 0.0;
+
+    [[dont_unroll]] for (uint j = sg * 32u + lane; j < k4; j += step) {
+        vec4 xv[COLS];
+        [[unroll]] for (uint c = 0; c < COLS; ++c)
+            xv[c] = x[c * k4 + j];
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            vec4 wv = w[(row + r) * k4 + j];
+            [[unroll]] for (uint c = 0; c < COLS; ++c)
+                acc[r * COLS + c] = fma(xv[c].w, wv.w,
+                                    fma(xv[c].z, wv.z,
+                                    fma(xv[c].y, wv.y,
+                                    fma(xv[c].x, wv.x, acc[r * COLS + c]))));
+        }
+    }
+
+#if K_SPLIT > 1
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float s = subgroupAdd(acc[r * COLS + c]);
+            if (lane == 0u) sh_sum[sg][r * COLS + c] = s;
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationID.x < uint(ROWS * COLS)) {
+        uint idx = gl_LocalInvocationID.x;
+        float tot = sh_sum[0][idx];
+        [[unroll]] for (uint s = 1; s < K_SPLIT; ++s) tot += sh_sum[s][idx];
+        uint r = idx / uint(COLS), c = idx % uint(COLS);
+        y[c * p.n + row + r] = tot;
+    }
+#else
+    float res = 0.0;
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float s = subgroupAdd(acc[r * COLS + c]);
+            res = lane == c * uint(ROWS) + r ? s : res;
+        }
+    }
+    if (lane < uint(ROWS * COLS))
+        y[(lane / uint(ROWS)) * p.n + row + lane % uint(ROWS)] = res;
+#endif
+}

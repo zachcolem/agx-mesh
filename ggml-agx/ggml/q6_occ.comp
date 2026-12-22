@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: MIT
+// Vectorized scalar Q6Block kernels for:
+//   - Q6_HEAD_SHX: 4-column Q6_K LM head with SG simdgroups sharing f16vec4 x in threadgroup memory
+//   - Q6_ID_DOWN:  routed Q6_K down projection (K=256, BLOCKS=1, ROWS=8) using 4 vector loads vs 11 scalar loads
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef PAIR_W4
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
+
+#ifdef Q6_HEAD_SHX
+#ifndef SG
+#define SG 4
+#endif
+layout(local_size_x = 32 * SG) in;
+#else
+layout(local_size_x = 32) in;
+#endif
+
+struct Q6Block {
+    u16vec2 ql[32];   // 128 bytes
+    u16vec2 qh[16];   //  64 bytes
+    i8vec4  sc[4];    //  16 bytes
+    uint16_t d;       //   2 bytes
+};
+layout(scalar, binding = 0) readonly buffer Weights { Q6Block blk[]; };
+layout(std430, binding = 1) readonly buffer Input   { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+#ifdef Q6_ID_DOWN
+layout(std430, binding = 5) readonly buffer Ids     { uint ids[]; };
+#endif
+layout(push_constant) uniform Shape {
+    uint cols, sa, sb, n, ea, eb, ed, fusion, slots, inputs, experts, id_stride, tokens;
+} p;
+
+f16vec4 unpackqh(uint v) {
+    vec2 lo = unpackHalf2x16((v & 0x00ff00ffu) | 0x64006400u);
+    vec2 hi = unpackHalf2x16(((v >> 8) & 0x00ff00ffu) | 0x64006400u);
+    return f16vec4(lo.x, hi.x, lo.y, hi.y) - float16_t(1056.0);
+}
+vec4 unpackqf(uint v) {
+    return vec4(unpackqh(v));
+}
+float16_t mul4h(f16vec4 a, f16vec4 b) {
+    return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w)));
+}
+float mul4(vec4 a, vec4 b) {
+    return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w)));
+}
+
+#ifdef Q6_HEAD_SHX
+#ifdef B4
+// Load 4 blocks (2 b-steps) per barrier -> cuts barrier count in half (only 2 barriers total!).
+shared f16vec4 shx[4][256];
+#else
+shared f16vec4 shx[4][128];
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint sg = gl_LocalInvocationID.x >> 5;
+    uint first = (gl_WorkGroupID.x * uint(SG) + sg) * uint(ROWS);
+    uint tid = lane & 15u;
+    uint hb = lane >> 4;
+    uint halfblock = tid >> 3;
+    uint v = tid & 7u;
+
+    float acc[ROWS * 4];
+    [[unroll]] for (uint i = 0; i < ROWS * 4; ++i) acc[i] = 0.0;
+
+    uint base = first * 8u;
+    uint sh_off = hb * 64u + halfblock * 32u + v;
+    const uint m = 0x0f0f0f0fu;
+
+#ifdef B4
+    [[dont_unroll]] for (uint b0 = 0; b0 < 8u; b0 += 4u) {
+        if (sg < 4u) {
+            [[unroll]] for (uint kb = 0; kb < 2u; ++kb) {
+                uint goff = sg * 512u + (b0 + kb * 2u + hb) * 64u + halfblock * 32u + v;
+                uint so = kb * 128u + sh_off;
+                shx[sg][so]       = f16vec4(x[goff] * (1.0 / 32.0));
+                shx[sg][so + 8u]  = f16vec4(x[goff + 8u] * (1.0 / 32.0));
+                shx[sg][so + 16u] = f16vec4(x[goff + 16u] * (1.0 / 32.0));
+                shx[sg][so + 24u] = f16vec4(x[goff + 24u] * (1.0 / 32.0));
+            }
+        }
+        barrier();
+        [[unroll]] for (uint kb = 0; kb < 2u; ++kb) {
+            uint b = b0 + kb * 2u;
+            uint so = kb * 128u + sh_off;
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                uint bi = base + r * 8u + b + hb;
+                float d = unpackHalf2x16(uint(blk[bi].d)).x;
+                i8vec4 sc0 = blk[bi].sc[halfblock * 2u];
+                i8vec4 sc1 = blk[bi].sc[halfblock * 2u + 1u];
+                f16vec4 scale = ((v >> 2) == 0u
+                    ? f16vec4(sc0.x, sc0.z, sc1.x, sc1.z)
+                    : f16vec4(sc0.y, sc0.w, sc1.y, sc1.w)) * float16_t(1.0 / 128.0);
+                uint qi = halfblock * 16u + v;
+                u16vec2 q0v = blk[bi].ql[qi];
+                u16vec2 q1v = blk[bi].ql[qi + 8u];
+                u16vec2 hv  = blk[bi].qh[halfblock * 8u + v];
+                uint q0 = uint(q0v.x) | (uint(q0v.y) << 16);
+                uint q1 = uint(q1v.x) | (uint(q1v.y) << 16);
+                uint h  = uint(hv.x)  | (uint(hv.y)  << 16);
+                f16vec4 a0 = unpackqh((q0 & m) | ((h & 0x03030303u) << 4));
+                f16vec4 a1 = unpackqh((q1 & m) | ((h & 0x0c0c0c0cu) << 2));
+                f16vec4 a2 = unpackqh(((q0 >> 4) & m) | (h & 0x30303030u));
+                f16vec4 a3 = unpackqh(((q1 >> 4) & m) | ((h & 0xc0c0c0c0u) >> 2));
+                [[unroll]] for (uint c = 0; c < 4u; ++c) {
+                    f16vec4 x0 = shx[c][so];
+                    f16vec4 x1 = shx[c][so + 8u];
+                    f16vec4 x2 = shx[c][so + 16u];
+                    f16vec4 x3 = shx[c][so + 24u];
+                    f16vec4 part = f16vec4(mul4h(x0.wzyx, a0.wzyx), mul4h(x1.wzyx, a1.wzyx),
+                                           mul4h(x2.wzyx, a2.wzyx), mul4h(x3.wzyx, a3.wzyx));
+                    acc[c * ROWS + r] = fma(d, float(mul4h(part, scale)), acc[c * ROWS + r]);
+                }
+            }
+        }
+        if (b0 == 0u) barrier();
+    }
+#else
+    [[dont_unroll]] for (uint b = 0; b < 8u; b += 2u) {
+        if (sg < 4u) {
+            uint goff = sg * 512u + (b + hb) * 64u + halfblock * 32u + v;
+            shx[sg][sh_off]       = f16vec4(x[goff] * (1.0 / 32.0));
+            shx[sg][sh_off + 8u]  = f16vec4(x[goff + 8u] * (1.0 / 32.0));
+            shx[sg][sh_off + 16u] = f16vec4(x[goff + 16u] * (1.0 / 32.0));
+            shx[sg][sh_off + 24u] = f16vec4(x[goff + 24u] * (1.0 / 32.0));
+        }
+        barrier();
+
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            uint bi = base + r * 8u + b + hb;
+            float d = unpackHalf2x16(uint(blk[bi].d)).x;
+            i8vec4 sc0 = blk[bi].sc[halfblock * 2u];
+            i8vec4 sc1 = blk[bi].sc[halfblock * 2u + 1u];
+            f16vec4 scale = ((v >> 2) == 0u
+                ? f16vec4(sc0.x, sc0.z, sc1.x, sc1.z)
+                : f16vec4(sc0.y, sc0.w, sc1.y, sc1.w)) * float16_t(1.0 / 128.0);
+            uint qi = halfblock * 16u + v;
+            u16vec2 q0v = blk[bi].ql[qi];
+            u16vec2 q1v = blk[bi].ql[qi + 8u];
+            u16vec2 hv  = blk[bi].qh[halfblock * 8u + v];
+            uint q0 = uint(q0v.x) | (uint(q0v.y) << 16);
+            uint q1 = uint(q1v.x) | (uint(q1v.y) << 16);
+            uint h  = uint(hv.x)  | (uint(hv.y)  << 16);
+            f16vec4 a0 = unpackqh((q0 & m) | ((h & 0x03030303u) << 4));
+            f16vec4 a1 = unpackqh((q1 & m) | ((h & 0x0c0c0c0cu) << 2));
+            f16vec4 a2 = unpackqh(((q0 >> 4) & m) | (h & 0x30303030u));
+            f16vec4 a3 = unpackqh(((q1 >> 4) & m) | ((h & 0xc0c0c0c0u) >> 2));
+            [[unroll]] for (uint c = 0; c < 4u; ++c) {
+                f16vec4 x0 = shx[c][sh_off];
+                f16vec4 x1 = shx[c][sh_off + 8u];
+                f16vec4 x2 = shx[c][sh_off + 16u];
+                f16vec4 x3 = shx[c][sh_off + 24u];
+                f16vec4 part = f16vec4(mul4h(x0.wzyx, a0.wzyx), mul4h(x1.wzyx, a1.wzyx),
+                                       mul4h(x2.wzyx, a2.wzyx), mul4h(x3.wzyx, a3.wzyx));
+                acc[c * ROWS + r] = fma(d, float(mul4h(part, scale)), acc[c * ROWS + r]);
+            }
+        }
+        barrier();
+    }
+#endif
+
+    const float hscale = 4096.0;
+    [[unroll]] for (uint c = 0; c < 4u; ++c) {
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            float val = subgroupAdd(acc[c * ROWS + r]) * hscale;
+            if (lane == r && first + r < p.n) y[c * p.n + first + r] = val;
+        }
+    }
+}
+
+#elif defined(Q6_ID_DOWN)
+void run_down(uint lane, uint expert, uint first, uint slot0, uint slot1, uint count) {
+    const uint nr = (uint(ROWS) / 2u) / count;
+    uint hb = lane >> 4;
+    uint tid = lane & 15u;
+    uint halfblock = tid >> 3, v = tid & 7u;
+    uint base = p.n * expert + first + hb;
+    uint slots[2] = {slot0, slot1};
+    const uint m = 0x0f0f0f0fu;
+
+#ifdef PAIR_W4
+    const uint CMAX = 2u;
+#else
+    const uint CMAX = 1u;
+#endif
+#ifdef USE_HFMA
+    f16vec4 x0[CMAX], x1[CMAX], x2[CMAX], x3[CMAX];
+    [[unroll]] for (uint c = 0; c < CMAX; ++c) {
+        if (c >= count) continue;
+        uint off = slots[c] * 64u + halfblock * 32u + v;
+        x0[c] = f16vec4(x[off] * (1.0 / 32.0));
+        x1[c] = f16vec4(x[off + 8u] * (1.0 / 32.0));
+        x2[c] = f16vec4(x[off + 16u] * (1.0 / 32.0));
+        x3[c] = f16vec4(x[off + 24u] * (1.0 / 32.0));
+    }
+#else
+    vec4 x0[CMAX], x1[CMAX], x2[CMAX], x3[CMAX];
+    [[unroll]] for (uint c = 0; c < CMAX; ++c) {
+        if (c >= count) continue;
+        uint off = slots[c] * 64u + halfblock * 32u + v;
+        x0[c] = x[off]; x1[c] = x[off + 8u]; x2[c] = x[off + 16u]; x3[c] = x[off + 24u];
+    }
+#endif
+    float acc[ROWS / 2 * CMAX];
+    [[unroll]] for (uint r = 0; r < nr; ++r) {
+        uint bi = base + r * 2u;
+        float d = unpackHalf2x16(uint(blk[bi].d)).x;
+        i8vec4 sc0 = blk[bi].sc[halfblock * 2u];
+        i8vec4 sc1 = blk[bi].sc[halfblock * 2u + 1u];
+        uint qi = halfblock * 16u + v;
+        u16vec2 q0v = blk[bi].ql[qi];
+        u16vec2 q1v = blk[bi].ql[qi + 8u];
+        u16vec2 hv  = blk[bi].qh[halfblock * 8u + v];
+        uint q0 = uint(q0v.x) | (uint(q0v.y) << 16);
+        uint q1 = uint(q1v.x) | (uint(q1v.y) << 16);
+        uint h  = uint(hv.x)  | (uint(hv.y)  << 16);
+#ifdef USE_HFMA
+        f16vec4 scale = ((v >> 2) == 0u
+            ? f16vec4(sc0.x, sc0.z, sc1.x, sc1.z)
+            : f16vec4(sc0.y, sc0.w, sc1.y, sc1.w)) * float16_t(1.0 / 128.0);
+        f16vec4 a0 = unpackqh((q0 & m) | ((h & 0x03030303u) << 4));
+        f16vec4 a1 = unpackqh((q1 & m) | ((h & 0x0c0c0c0cu) << 2));
+        f16vec4 a2 = unpackqh(((q0 >> 4) & m) | (h & 0x30303030u));
+        f16vec4 a3 = unpackqh(((q1 >> 4) & m) | ((h & 0xc0c0c0c0u) >> 2));
+        [[unroll]] for (uint c = 0; c < CMAX; ++c) {
+            if (c >= count) continue;
+            f16vec4 part = f16vec4(mul4h(x0[c].wzyx, a0.wzyx), mul4h(x1[c].wzyx, a1.wzyx),
+                                   mul4h(x2[c].wzyx, a2.wzyx), mul4h(x3[c].wzyx, a3.wzyx));
+            acc[c * nr + r] = d * float(mul4h(part, scale));
+        }
+#else
+        vec4 scale = (v >> 2) == 0u
+            ? vec4(sc0.x, sc0.z, sc1.x, sc1.z)
+            : vec4(sc0.y, sc0.w, sc1.y, sc1.w);
+        vec4 a0 = unpackqf((q0 & m) | ((h & 0x03030303u) << 4));
+        vec4 a1 = unpackqf((q1 & m) | ((h & 0x0c0c0c0cu) << 2));
+        vec4 a2 = unpackqf(((q0 >> 4) & m) | (h & 0x30303030u));
+        vec4 a3 = unpackqf(((q1 >> 4) & m) | ((h & 0xc0c0c0c0u) >> 2));
+        [[unroll]] for (uint c = 0; c < CMAX; ++c) {
+            if (c >= count) continue;
+            vec4 part = vec4(mul4(x0[c].wzyx, a0.wzyx), mul4(x1[c].wzyx, a1.wzyx),
+                             mul4(x2[c].wzyx, a2.wzyx), mul4(x3[c].wzyx, a3.wzyx));
+            acc[c * nr + r] = d * mul4(part, scale);
+        }
+#endif
+    }
+    [[unroll]] for (uint c = 0; c < CMAX; ++c) {
+        if (c >= count) continue;
+        uint out0 = slots[c] * p.n + first;
+        [[unroll]] for (uint r = 0; r < nr; ++r) {
+            float lo = subgroupAdd(lane < 16u ? acc[c * nr + r] : 0.0);
+            float hi = subgroupAdd(lane >= 16u ? acc[c * nr + r] : 0.0);
+#ifdef USE_HFMA
+            lo *= 4096.0; hi *= 4096.0;
+#endif
+            if (lane == 2u * r) y[out0 + 2u * r] = lo;
+            if (lane == 2u * r + 1u) y[out0 + 2u * r + 1u] = hi;
+        }
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x, slot = gl_WorkGroupID.y;
+    uint first = gl_WorkGroupID.x * uint(ROWS);
+#ifdef PAIR_W4
+    uint candidate = ids[(lane / 8u) * p.id_stride + (lane & 7u)];
+    uint expert = subgroupShuffle(candidate, slot);
+    uint matches = subgroupBallot(candidate == expert).x;
+    if (expert >= p.experts) {
+        if (lane < uint(ROWS)) y[slot * p.n + first + lane] = 0.0;
+        return;
+    }
+    uint earlier = matches & ((1u << slot) - 1u);
+    uint later = matches ^ earlier ^ (1u << slot);
+    bool odd = (bitCount(earlier) & 1) != 0;
+    if (odd || later != 0u) {
+        uint other = odd ? uint(findMSB(earlier)) : uint(findLSB(later));
+        run_down(lane, expert, first + (odd ? uint(ROWS) / 2u : 0u), slot, other, 2u);
+    } else {
+        run_down(lane, expert, first, slot, 0u, 1u);
+    }
+#else
+    uint expert = ids[(slot / 8u) * p.id_stride + (slot & 7u)];
+    if (expert >= p.experts) {
+        if (lane < uint(ROWS)) y[slot * p.n + first + lane] = 0.0;
+        return;
+    }
+    run_down(lane, expert, first, slot, 0u, 1u);
+#endif
+}
+#endif

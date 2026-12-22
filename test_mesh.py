@@ -1,0 +1,362 @@
+"""Run with python3 -B -m unittest. No hardware or network required."""
+import argparse
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import benchmark
+import check_pack
+import mesh
+
+
+class Commands(unittest.TestCase):
+    hosts = ["--hosts", "10.0.0.1", "10.0.0.2"]
+
+    def test_pair(self):
+        for rank in (0, 1):
+            env, cmd = mesh.plan(mesh.parse(["rank", *self.hosts, "--index", str(rank),
+                                             "--link", "/dev/tb_xdma0"]))
+            self.assertEqual(cmd[cmd.index("-H") + 1], self.hosts[rank + 1])
+            self.assertEqual(env["GGML_AGX_COMM_DIRECT"], "1")
+            self.assertEqual(env["GGML_AGX_XDMA_DEV"], "/dev/tb_xdma0")
+            self.assertEqual("-c" in cmd, bool(rank))
+        env, cmd = mesh.plan(mesh.parse(["client", *self.hosts, "--model", "two parts.gguf"]))
+        self.assertNotIn("GGML_BACKEND_PATH", env)
+        self.assertEqual(env["GGML_RPC_PIPELINE_GETS"], "1")
+        self.assertIn("10.0.0.1:50055,10.0.0.2:50055", cmd)
+        self.assertIn("tensor", cmd)
+        self.assertIn("--jinja", cmd)
+        self.assertEqual(cmd[cmd.index("-c") + 1], "32768")
+        self.assertIn("127.0.0.1", cmd)
+        self.assertTrue(cmd[cmd.index("-m") + 1].endswith("/two parts.gguf"))
+
+    def test_any_number_of_hosts(self):
+        for count in (3, 4, 5):
+            ips = [f"10.0.0.{i + 1}" for i in range(count)]
+            for index in range(count):
+                env, cmd = mesh.plan(mesh.parse(["rank", "--hosts", *ips, "--index", str(index),
+                                                 "--link", "/dev/tb_xdma0", "/dev/tb_xdma1"]))
+                self.assertEqual(cmd[cmd.index("-H") + 1], ips[index])
+                self.assertEqual(env["GGML_AGX_XDMA_DEV"], "/dev/tb_xdma0,/dev/tb_xdma1")
+                self.assertEqual("-c" in cmd, index > 0)
+            _, cmd = mesh.plan(mesh.parse(["client", "--hosts", *ips, "--model", "m.gguf"]))
+            self.assertEqual(cmd[cmd.index("--rpc") + 1], ",".join(f"{ip}:50055" for ip in ips))
+            self.assertNotIn("-ts", cmd)
+        _, cmd = mesh.plan(mesh.parse(["client", "--hosts", *ips[:3], "--model", "m.gguf",
+                                       "--split", "3", "3", "5"]))
+        self.assertEqual(cmd[cmd.index("-ts") + 1], "3,3,5")
+
+    def test_gpu_direct(self):
+        for target, choice, direct in (("g13s", "auto", True), ("g16s", "auto", False),
+                                       ("g16s", "on", True), ("g13s", "off", False)):
+            env, _ = mesh.plan(mesh.parse(["rank", *self.hosts, "--index", "0", "--link", "/dev/tb_xdma0",
+                                           "--target", target, "--gpu-direct", choice]))
+            self.assertEqual("GGML_AGX_COMM_DIRECT" in env, direct)
+
+    def test_rejects_wrong_counts(self):
+        ips = [f"10.0.0.{i + 1}" for i in range(5)]
+        dev = [f"/dev/tb_xdma{i}" for i in range(4)]
+        def rank(hosts, index, links):
+            return ["rank", "--hosts", *ips[:hosts], "--index", str(index), "--link", *links]
+        for good in (rank(2, 1, dev[:1]), rank(2, 0, dev[:2]), rank(4, 3, dev[:3])):
+            mesh.parse(good)
+        for bad in (rank(1, 0, dev[:1]), rank(2, 2, dev[:1]), rank(3, -1, dev[:2]), rank(2, 0, dev[:3]),
+                    rank(3, 0, dev[:1]), rank(3, 0, dev[:3]), rank(4, 0, dev[:4]), rank(5, 0, dev[:3]),
+                    rank(3, 0, [dev[0], dev[0]]), rank(3, 0, ["/dev/a,b", dev[0]]),
+                    ["client", "--model", "m.gguf", "--hosts", *ips[:3], "--split", "1", "1"],
+                    ["client", "--model", "m.gguf", "--hosts", *ips[:3], "--split", "1", "0", "1"],
+                    ["client", "--model", "m.gguf", "--hosts", ips[0], ips[1], ips[0]]):
+            with self.subTest(bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                mesh.parse(bad)
+
+    def test_solo(self):
+        env, cmd = mesh.plan(mesh.parse(["solo", "--model", "model.gguf"]))
+        self.assertIn("GGML_BACKEND_PATH", env)
+        self.assertNotIn("--rpc", cmd)
+        for option, value in (("--load-mode", "mmap"), ("--lazy-mode", "on"),
+                              ("--ctx-checkpoints", "8"), ("--cache-ram", "0")):
+            self.assertEqual(cmd[cmd.index(option) + 1], value)
+
+    def test_probe(self):
+        env, cmd = mesh.plan(mesh.parse(["probe"]))
+        self.assertEqual(cmd, [str(mesh.BIN / "check-rms"), "AGX0"])
+        self.assertEqual(env["GGML_BACKEND_PATH"], str(mesh.PLUGIN))
+        self.assertNotIn("GGML_AGX_XDMA_DEV", env)
+
+    def test_rank_trace_is_opt_in(self):
+        args = ["rank", *self.hosts, "--index", "0", "--link", "/dev/tb_xdma0"]
+        env, _ = mesh.plan(mesh.parse(args))
+        self.assertNotIn("GGML_AGX_TIMELINE", env)
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "new run"
+            env, _ = mesh.plan(mesh.parse(args + ["--trace-dir", str(target)]))
+            self.assertEqual(env["GGML_AGX_COMM_STATS"], "2")
+            self.assertEqual(env["GGML_AGX_TIMELINE"], str(target.resolve() / "timeline.txt"))
+            self.assertFalse(target.exists())
+
+    def test_bootstrap_port(self):
+        for mode in (["rank", "--index", "0", "--link", "/dev/tb_xdma0"],
+                     ["client", "--model", "test.gguf"]):
+            args = [*mode, *self.hosts, "--rpc-port"]
+            self.assertEqual(mesh.parse([*args, "64535"]).rpc_port, 64535)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                mesh.parse([*args, "64536"])
+
+    def test_trace_capture_with_stub_worker(self):
+        # Exercise exec and stderr redirection without replacing the test process.
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            trace = home / "new trace"
+            launcher = """
+import os, sys, mesh
+from pathlib import Path
+mesh.preflight = lambda args: None
+mesh.PLUGIN = Path("/nonexistent/libggml-agx.so")
+original_plan = mesh.plan
+def stub(args):
+    settings, _ = original_plan(args)
+    code = "import os,sys; print(os.environ['GGML_AGX_COMM_STATS'], os.environ['GGML_AGX_TIMELINE'], file=sys.stderr)"
+    return settings, [sys.executable, '-c', code]
+mesh.plan = stub
+mesh.main()
+"""
+            command = [sys.executable, "-B", "-c", launcher, "rank", *self.hosts,
+                       "--index", "1", "--link", "/dev/tb_xdma0", "--trace-dir", str(trace)]
+            env = dict(os.environ, HOME=str(home), GGML_AGX_COMM_STATS="0")
+            def run(*extra):
+                return subprocess.run(command + list(extra), env=env, cwd=Path(mesh.__file__).parent,
+                                      timeout=10, capture_output=True, text=True)
+            self.assertEqual(run("--dry-run").returncode, 0)
+            self.assertFalse(trace.exists())
+            result = run()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(trace.stat().st_mode & 0o077, 0)
+            log = trace / "worker.log"
+            expected = f"2 {trace.resolve() / 'timeline.txt'}"
+            self.assertEqual(log.read_text().strip(), expected)
+            self.assertNotEqual(run().returncode, 0)
+            self.assertEqual(log.read_text().strip(), expected)
+
+    def test_gpu_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "reservation"
+            fd = mesh.reserve_gpu(path)
+            try:
+                self.assertTrue(os.get_inheritable(fd))
+                with self.assertRaisesRegex(SystemExit, "reserved"):
+                    mesh.reserve_gpu(path)
+            finally:
+                os.close(fd)
+            os.close(mesh.reserve_gpu(path))
+
+    def test_validation(self):
+        for ip in ("0.0.0.0", "127.0.0.1", "224.0.0.1"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                mesh.private_ip(ip)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            mesh.parse(["client", "--model", "m.gguf", "--hosts", "10.0.0.1", "10.0.0.1"])
+
+    def test_link_must_be_thunderbolt(self):
+        owner = {"10.0.0.1": "thunderbolt0", "10.0.0.2": "wlan0"}
+        def ip(*args):
+            if args[0] == "addr":
+                return [{"ifname": dev, "addr_info": [{"local": host}]} for host, dev in owner.items()]
+            return [{"dev": "lo" if args[2] == local else owner[args[2]]}]
+        def check(role, *extra):
+            mesh.check_link(mesh.parse([role, *self.hosts, *extra]))
+        with tempfile.TemporaryDirectory() as d, patch.object(mesh, "ip_json", ip):
+            for dev, driver in (("thunderbolt0", "thunderbolt-net"), ("wlan0", "brcmfmac")):
+                (Path(d) / "drivers" / driver).mkdir(parents=True)
+                (Path(d) / dev / "device").mkdir(parents=True)
+                (Path(d) / dev / "device" / "driver").symlink_to(Path(d) / "drivers" / driver)
+            real = mesh.is_thunderbolt
+            with patch.object(mesh, "is_thunderbolt", lambda dev: real(dev, Path(d))):
+                rank = lambda i: check("rank", "--index", i, "--link", "/dev/tb_xdma0")
+                rank("0")
+                with self.assertRaisesRegex(SystemExit, "wlan0 is not a Thunderbolt link"):
+                    rank("1")
+                local = "10.0.0.1"
+                with self.assertRaisesRegex(SystemExit, "wlan0 is not a Thunderbolt link"):
+                    check("client", "--model", "m.gguf")
+                owner["10.0.0.2"] = "thunderbolt0"
+                check("client", "--model", "m.gguf")
+                # One wireless hop anywhere in a longer list is still refused.
+                owner["10.0.0.3"] = "wlan0"
+                with self.assertRaisesRegex(SystemExit, "wlan0 is not a Thunderbolt link"):
+                    mesh.check_link(mesh.parse(["client", *self.hosts, "10.0.0.3", "--model", "m.gguf"]))
+                del owner["10.0.0.1"]
+                with self.assertRaisesRegex(SystemExit, "not an address on this Mac"):
+                    rank("0")
+
+    def test_chip_table_parses_every_entry(self):
+        table = Path(mesh.__file__).parent / "agx-runtime" / "chips.def"
+        lines = table.read_text().splitlines()
+        self.assertEqual(len(mesh.TARGETS), sum(line.startswith("TARGET(") for line in lines))
+        self.assertEqual(len(mesh.SOC_TARGETS), sum(line.startswith("CHIP(") for line in lines))
+        self.assertEqual(set(check_pack.FORMATS), set(mesh.TARGETS))
+        self.assertLessEqual(set(mesh.SOC_TARGETS.values()), set(mesh.TARGETS))
+
+    def test_target_selection_and_m4_autodetect(self):
+        with tempfile.TemporaryDirectory() as d:
+            for compat, expected in (
+                (b"apple,j614s\x00apple,t6040\x00apple,arm-platform\x00", "g16s"),
+                (b"apple,j616c\x00apple,t6041\x00apple,arm-platform\x00", "g16s"),
+                (b"apple,j604\x00apple,t8132\x00apple,arm-platform\x00", "g16s"),
+                (b"apple,j414s\x00apple,t6020\x00apple,arm-platform\x00", "g14x"),
+                (b"apple,j416c\x00apple,t6021\x00apple,arm-platform\x00", "g14x"),
+                (b"apple,j413\x00apple,t8112\x00apple,arm-platform\x00", "g13s"),
+                (b"apple,j314s\x00apple,t6000\x00apple,arm-platform\x00", "g13s"),
+                (b"apple,j314c\x00apple,t6001\x00apple,arm-platform\x00", "g13s"),
+            ):
+                p = Path(d) / "compatible"
+                p.write_bytes(compat)
+                self.assertEqual(mesh.detect_target(p), expected)
+            self.assertEqual(mesh.detect_target(Path(d) / "missing"), "g13s")
+
+        # Explicit --target g14x and g16s select their own plugins and drop G13S-only flags.
+        for tgt in ("g14x", "g16s"):
+            env, cmd = mesh.plan(mesh.parse(["probe", "--target", tgt]))
+            self.assertEqual(env["GGML_BACKEND_PATH"], str(mesh.BUILD / tgt / "libggml-agx.so"))
+            self.assertNotIn("GGML_AGX_BARRIER", env)
+            self.assertNotIn("GGML_AGX_ELIDE_BARRIERS", env)
+            self.assertNotIn("GGML_AGX_JOIN_CDM", env)
+            self.assertEqual(cmd, [str(mesh.BIN / "check-rms"), "AGX0"])
+
+            env_rank, _ = mesh.plan(mesh.parse(["rank", *self.hosts, "--index", "0",
+                                                "--link", "/dev/tb_xdma0", "--target", tgt]))
+            self.assertEqual(env_rank["GGML_BACKEND_PATH"], str(mesh.BUILD / tgt / "libggml-agx.so"))
+            self.assertEqual(env_rank["GGML_AGX_XDMA_DEV"], "/dev/tb_xdma0")
+            self.assertNotIn("GGML_AGX_COMM_DIRECT", env_rank)
+            self.assertNotIn("GGML_AGX_COMM_DEFER", env_rank)
+
+        with patch.object(mesh, "detect_target", return_value="g16s"):
+            env_auto, _ = mesh.plan(mesh.parse(["solo", "--model", "model.gguf"]))
+            self.assertEqual(env_auto["GGML_BACKEND_PATH"], str(mesh.BUILD / "g16s" / "libggml-agx.so"))
+            self.assertNotIn("GGML_AGX_BARRIER", env_auto)
+            # Explicit --target g13s overrides auto-detection.
+            env_override, _ = mesh.plan(mesh.parse(["solo", "--model", "model.gguf", "--target", "g13s"]))
+            self.assertEqual(env_override["GGML_BACKEND_PATH"], str(mesh.PLUGIN))
+            self.assertEqual(env_override["GGML_AGX_BARRIER"], "0x174")
+
+    def test_launch_prints_plugin_hash(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            fake_plugin = home / "libggml-agx.so"
+            fake_plugin.write_bytes(b"fake-agx-plugin-bytes")
+            want_sha = hashlib.sha256(b"fake-agx-plugin-bytes").hexdigest()
+            launcher = f"""
+import sys, mesh
+from pathlib import Path
+mesh.preflight = lambda args: None
+mesh.PLUGIN = Path({str(fake_plugin)!r})
+orig = mesh.plan
+def stub(args):
+    settings, _ = orig(args)
+    return settings, [sys.executable, '-c', 'pass']
+mesh.plan = stub
+mesh.main()
+"""
+            env = dict(os.environ, HOME=str(home))
+            res = subprocess.run([sys.executable, "-B", "-c", launcher, "probe", "--target", "g13s"],
+                                 env=env, cwd=Path(mesh.__file__).parent, timeout=10,
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f"sha256={want_sha}", res.stderr)
+
+            trace = home / "trace"
+            res_rank = subprocess.run(
+                [sys.executable, "-B", "-c", launcher, "rank", *self.hosts, "--index", "0",
+                 "--link", "/dev/tb_xdma0", "--target", "g13s", "--trace-dir", str(trace)],
+                env=env, cwd=Path(mesh.__file__).parent, timeout=10, capture_output=True, text=True,
+            )
+            self.assertEqual(res_rank.returncode, 0, res_rank.stderr)
+            self.assertIn(f"sha256={want_sha}", (trace / "worker.log").read_text())
+
+    def test_buildinfo_without_git(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mesh_dir = root / "agx-mesh"
+            mesh_dir.mkdir()
+            shutil.copy2(Path(mesh.__file__).parent / "build.sh", mesh_dir / "build.sh")
+            for sibling in ("boltlink", "llama.cpp"):
+                (root / sibling).mkdir()
+            (mesh_dir / "ggml-agx").mkdir()
+            (mesh_dir / "agx-runtime").mkdir()
+            shutil.copy2(Path(mesh.__file__).parent / "agx-runtime" / "chips.def", mesh_dir / "agx-runtime")
+            (mesh_dir / "ggml-agx" / "generate.sh").write_text("rev=b55088aa4ee3004f99764d6f066a40623d61b243\n")
+            pack_file = mesh_dir / "ggml-agx" / "build" / "pack-g13s.bin"
+            pack_file.parent.mkdir(parents=True)
+            pack_file.write_bytes(b"pack-bytes")
+            plug_file = mesh_dir / "build" / "g13s" / "libggml-agx.so"
+            plug_file.parent.mkdir(parents=True)
+            plug_file.write_bytes(b"plugin-bytes")
+            res = subprocess.run(["bash", str(mesh_dir / "build.sh"), "buildinfo", "g13s"],
+                                 cwd=mesh_dir, capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            info = dict(line.split("=", 1) for line in (plug_file.parent / "BUILDINFO").read_text().splitlines())
+            self.assertEqual(info["target"], "g13s")
+            self.assertEqual(info["agx_mesh"], "unknown")
+            self.assertEqual(info["mesa_rev"], "b55088aa4ee3004f99764d6f066a40623d61b243")
+            self.assertEqual(info["pack_sha256"], hashlib.sha256(b"pack-bytes").hexdigest())
+            self.assertEqual(info["plugin_sha256"], hashlib.sha256(b"plugin-bytes").hexdigest())
+            for key in ("built_utc", "glslc", "llvm", "gcc", "cxx"):
+                self.assertIn(key, info)
+
+
+class Packs(unittest.TestCase):
+    def test_valid_and_mismatched(self):
+        for target, tag, length in (("g13s", 0x1300AB01, 156), ("g14x", 0x1400AB01, 156),
+                                    ("g16s", 0x1600AB01, 1232)):
+            def record(name):
+                return struct.pack("<32sII", name.encode(), tag, 4) + bytes(length - 8) + b"test"
+            data = b"".join(record("comm_" + name) for name in ("copy", "mark", "wait", "add"))
+            self.assertEqual(check_pack.validate(target, data), 4)
+            for bad in (data[:-1], data + data, b"", data[:32] + bytes(4) + data[36:]):
+                with self.assertRaises(ValueError):
+                    check_pack.validate(target, bad)
+
+
+class Benchmarks(unittest.TestCase):
+    @patch("benchmark.urllib.request.build_opener")
+    def test_no_prompt_or_completion_in_summary(self, opener):
+        reply = {"choices": [{"message": {"content": "sample output"}}],
+                 "timings": {"predicted_n": 1024, "prompt_n": 7, "predicted_per_second": 8.25,
+                             "prompt_ms": 100, "prompt_per_second": 70, "predicted_ms": 124121.2}}
+        client = opener.return_value
+        client.open.return_value.__enter__.return_value.read.return_value = json.dumps(reply).encode()
+        row = benchmark.measure(8095, "sample input", None)
+        self.assertEqual(row["decode_tok_s"], 8.25)
+        self.assertEqual(row["prefill_tok_s"], 70)
+        self.assertEqual(row["prompt_ms"], 100)
+        self.assertNotIn("sample", json.dumps(row))
+        request = client.open.call_args.args[0]
+        self.assertEqual(json.loads(request.data)["temperature"], 0)
+        self.assertEqual(json.loads(request.data)["max_tokens"], 1024)
+        self.assertEqual(request.host, "127.0.0.1:8095")
+        for seed in (None, 1001):
+            for length in (16, 32, 256, 1023):
+                reply["timings"]["predicted_n"] = length
+                client.open.return_value.__enter__.return_value.read.return_value = json.dumps(reply).encode()
+                with self.assertRaises(SystemExit):
+                    benchmark.measure(8095, "sample input", seed)
+                self.assertEqual(json.loads(client.open.call_args.args[0].data)["max_tokens"], 1024)
+
+    def test_rejects_invalid_rate(self):
+        with patch("benchmark.urllib.request.build_opener") as opener:
+            for rate in (0, -1, float("nan"), float("inf")):
+                reply = {"choices": [{"message": {"content": "example"}}],
+                         "timings": {"predicted_n": 1024, "predicted_per_second": rate}}
+                opener.return_value.open.return_value.__enter__.return_value.read.return_value = json.dumps(reply).encode()
+                with self.assertRaises(SystemExit):
+                    benchmark.measure(8095, "test", None)

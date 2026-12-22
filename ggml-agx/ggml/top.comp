@@ -1,0 +1,50 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Reduce each run of 256 logits (or previously retained IDs) to k IDs.
+// Later passes gather original scores so tie-breaking always uses the
+// vocabulary index. Padding is strictly below real minus infinity.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x=32) in;
+layout(binding=0) readonly buffer Logits { float x[]; };
+layout(binding=1) readonly buffer Previous { uint ids[]; };
+layout(binding=2) writeonly buffer Next { uint dst[]; };
+layout(push_constant) uniform Params {
+    uint width, count, keep, stride, first;
+};
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint group = gl_WorkGroupID.x, row = gl_WorkGroupID.y;
+    uint candidates[8];
+    float scores[8];
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        uint j = group * 256 + i * 32 + lane;
+        uint id = 0xffffffffu;
+        if (j < count)
+            id = first != 0 ? j : ids[row * count + j];
+        float v = id < width ? x[row * width + id] : -1./0.;
+        candidates[i] = id;
+        scores[i] = isnan(v) ? -1./0. : v;
+    }
+    for (uint s = 0; s < keep; ++s) {
+        float best = scores[0];
+        [[unroll]] for (uint i = 1; i < 8; ++i)
+            best = max(best, scores[i]);
+        best = subgroupMax(best);
+        uint id = 0xffffffffu;
+        [[unroll]] for (uint i = 0; i < 8; ++i)
+            if (scores[i] == best)
+                id = min(id, candidates[i]);
+        id = subgroupMin(id);
+        if (lane == 0)
+            dst[row * stride + group * keep + s] = id;
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            if (candidates[i] == id) {
+                candidates[i] = 0xffffffffu;
+                scores[i] = -1./0.;
+            }
+        }
+    }
+}

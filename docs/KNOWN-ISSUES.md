@@ -1,0 +1,39 @@
+# Known issues and limits
+
+Practical limits verified in the current code. See [the hardware guide](HARDWARE.md) for setup and [the chip table](../README.md#chip-support) for chip status.
+
+## Unsupported Macs still list `AGX0`
+
+`ggml-agx` registers one `AGX0` device unconditionally when `libggml-agx.so` loads, without opening `/dev/dri/renderD128` or inspecting the GPU (`ggml/backend.cpp`). Chip checks run only when the backend opens the device. As a result, `llama-cli --list-devices` still prints `AGX0` on unsupported Macs or machines without an Apple GPU; the refusal message appears when `./mesh.py probe` or inference opens the backend.
+
+## Workers have no password or encryption
+
+Neither `ggml-rpc-server` (TCP port `50055`, plus bootstrap port `51055` on rank 0) nor BoltLink authenticates or encrypts anything, so anyone who can reach a worker can use it and may be able to take it over. llama.cpp's own RPC server has the same limit. `mesh.py` refuses to start unless `--hosts` are addresses on a Thunderbolt interface.
+
+That alone does not hide the ports. By default Linux can accept traffic for a Mac's Thunderbolt address even when it arrives over Wi-Fi, so someone on the same network could still reach a worker while it runs. [Turn on a firewall](HARDWARE.md#block-the-worker-ports-everywhere-else) on every Mac. Starting `ggml-rpc-server` by hand skips the launcher's check.
+
+## No model has been run on more than two Macs
+
+`mesh.py` and the backend accept more, and the Thunderbolt link has been tested between three, but no model has been run that way yet. A mix of chips, such as M1 Pro and M4 Pro, has not shared a model either. Compare its replies with a CPU run before relying on them.
+
+`mesh.py` turns on GPU-direct transfers only for the `g13s` target. If any Mac in the group uses another target, every Mac falls back to staging transfers through the CPU, which is slower. The worker logs say so. `--gpu-direct on` tries the faster path on other chips. It has not been tested there with a model.
+
+## Thunderbolt interface names and addresses do not survive a reboot
+
+The cable's network interface can come back as `thunderbolt1` where it was `thunderbolt0`, and an address added with `ip addr add` is gone after a restart. A firewall rule that names one interface then blocks the other Mac: the workers start and the model never finishes loading, with no error. [The hardware guide](HARDWARE.md#two-macs) allows every interface number for this reason. Check the address and `ip -br link` after each restart.
+
+## Fixed 2-second GPU fence timeout
+
+`agx-runtime` waits 2 seconds per submitted command in `DRM_IOCTL_SYNCOBJ_WAIT` (`src/agx.c`), and `ggml-agx` splits work using an 8 GiB estimated-read `command_budget` tuned on M1 Pro (`ggml/backend.cpp`). A single command that runs longer than 2 seconds fails with a timeout (`ETIME`). Slower GPUs with fewer cores (such as base M1 or M2), heavy thermal throttling, or large prefill batches can hit this limit.
+
+## Fixed `/dev/dri/renderD128` device node
+
+`agx-runtime` opens `/dev/dri/renderD128` directly (`src/runtime.c`), `ggml-agx` reads `/sys/dev/char/226:128/device/gpu_mem_limit_pct` (`ggml/backend.cpp`), and `mesh.py` checks `/dev/dri/renderD128` (`mesh.py`). There is no option to select a different render node if the Aurora DRM driver registers under another minor number.
+
+## Replies are not word-for-word identical across configurations
+
+Greedy output hashes can differ between stock llama.cpp and this backend, with the number of Macs, and between MTP on and MTP off. Different kernel widths (width-1 decode vs width-4 verify) and cross-rank reductions accumulate floating-point sums in different orders, so small rounding differences can flip the top token at a near-tie and diverge the rest of a greedy reply even when token probabilities closely match.
+
+## `mesh.py` assumes Qwen4-35B-A3B with built-in MTP
+
+`mesh.py solo` and `mesh.py client` unconditionally pass `--spec-type draft-mtp --spec-draft-n-max 3` along with `LLAMA_MTP_REUSE=1`, `LLAMA_WIDTH_SLOTS=4`, and `LLAMA_KV_ALIGN=1` (`mesh.py`). Models without built-in MTP (such as Llama or Qwen3.6) cannot be launched directly through `mesh.py`; run `./mesh.py solo --model "$MODEL" --dry-run` or `./mesh.py client --hosts 10.0.0.1 10.0.0.2 --model "$MODEL" --dry-run` to print the base command and invoke `build/llama/bin/llama-server` directly without the `--spec-*` and `LLAMA_MTP_*` options.

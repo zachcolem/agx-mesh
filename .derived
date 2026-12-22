@@ -1,0 +1,8 @@
+build/llama/  # ./build.sh tools, a few minutes with a local C++ toolchain
+build/g13s/  # ./build.sh plugin g13s, seconds with a compiled pack
+build/g14x/  # ./build.sh plugin g14x, seconds with a compiled pack
+build/g16s/  # ./build.sh plugin g16s, seconds with a compiled pack
+agx-runtime/build/g1*/  # ./build.sh runtime <target>, seconds
+agx-runtime/build/uapi/  # make -C agx-runtime fetch-uapi, seconds
+agx-runtime/build/native/  # make -C agx-runtime check-native, several minutes
+ggml-agx/build/  # ./build.sh pack <target>, several minutes on the first run

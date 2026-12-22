@@ -1,0 +1,180 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Wave-3 fused chains of the MTP verify and draft graphs (GGML_AGX_VERIFY_FUSE3).
+// Each kernel copies the expressions of the kernels it replaces (hc_post,
+// rms.comp, vf_norm, rope_multi) and their FP32 rounding: values the unfused
+// graph stores pass through cut(), and contractions the unfused compiles make
+// (the HC post FFMA) are written out. Byte checks: check-verify-fuse.cpp.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+float cut(float x, uint zero) { return uintBitsToFloat(floatBitsToUint(x) ^ zero); }
+
+#if defined(VF3_HC_POST_GAIN)
+// SIGMOID + SCALE(2) + DSV4_HC_POST (HAS_COMB = 0) + RMS_NORM(2048) + MUL(gain):
+// hc_post with its folded gate, then prefill_gain (rms.comp SCALE_ROWS). One
+// workgroup per 2048-element HC output row (stream wg & 3, token wg >> 2) keeps
+// the row in registers, writes it, and writes the normalized and gained row.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Args {
+    uint nbp0, nbp1, eps_bits, row_mask;
+    uint gate, gate_scale_in_bits, gate_scale_out_bits, zero;
+};
+layout(binding = 0, std430) readonly buffer X { float data_x[]; };
+layout(binding = 1, std430) readonly buffer R { float data_r[]; };
+layout(binding = 2, std430) readonly buffer P { float data_p[]; };
+layout(binding = 3, std430) readonly buffer Gain { float weight[]; };
+layout(binding = 4, std430) writeonly buffer DstHc { float dst_hc[]; };
+layout(binding = 5, std430) writeonly buffer DstNorm { float dst_norm[]; };
+shared float partial[8];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x;
+    const uint idst = wg & 3u;
+    const uint it = wg >> 2u;
+    const uint start = wg * 2048u + i;
+    const uint x_base = it * 2048u + i;
+
+    const float p = data_p[idst * nbp0 + it * nbp1];
+    const float gsi = uintBitsToFloat(gate_scale_in_bits);
+    const float gso = uintBitsToFloat(gate_scale_out_bits);
+    const float post = gate != 0u ? (1.0f / (1.0f + exp(-(p * gsi)))) * gso : p;
+
+    float a[8], sum = 0.0;
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        const float xv = data_x[x_base + 256u * j];
+        const float rv = data_r[start + 256u * j];
+        // hc_post (HAS_COMB = 0) compiles xv * post + r to one FFMA on G13S
+        // (disassembly) and G16S (byte check); write it explicitly.
+        float v = cut(fma(xv, post, rv), zero);
+        dst_hc[start + 256u * j] = v;
+        a[j] = v;
+        sum = fma(a[j], a[j], sum);
+    }
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0)
+        partial[gl_SubgroupID] = sum;
+    barrier();
+    const float t = partial[gl_SubgroupInvocationID & 7u];
+    sum = subgroupAdd(gl_SubgroupInvocationID < 8 ? t : 0.0);
+    const float scale = inversesqrt(sum / 2048.0 + uintBitsToFloat(eps_bits));
+    const uint gain_base = (wg & row_mask) * 2048u + i;
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        precise float normalized = a[j] * scale;
+        dst_norm[start + 256u * j] = normalized * weight[gain_base + 256u * j];
+    }
+}
+
+#elif defined(VF3_NORM_ROPE)
+// RMS_NORM + MUL(gain) + ROPE (multi / imrope) for row lengths n <= 256,
+// n % 32 == 0, n_offs == 0 and n_dims % 64 == 0. One 32-lane workgroup per
+// row. The norm and multiply copy vf_norm (the reduce kernel's order); the
+// rotation copies rope_multi in rope_funcs.glsl. Lane l owns elements
+// l + 32k, so the rotated pair (c, c + n_dims/2) of c = l + 32k stays in the
+// lane, and each lane reads all its elements before it writes any.
+#include "rope_yarn.glsl"
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Args {
+    uint n, h, sh, st, eps_bits, mod, zero, dh;
+    uint dsh, dst, ne02, nd, freq_scale_bits, ext_factor_bits, attn_factor_bits, corr0_bits;
+    uint corr1_bits, theta_scale_bits, has_ff;
+    int s0, s1, s2, s3;
+    uint is_imrope, op, mop;
+};
+layout(binding = 0, std430) readonly buffer In { float a[]; };
+layout(binding = 1, std430) readonly buffer Gain { float b[]; };
+layout(binding = 2, std430) readonly buffer Pos { int pos[]; };
+layout(binding = 3, std430) readonly buffer Ff { float ff[]; };
+layout(binding = 4, std430) writeonly buffer Out { float d[]; };
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint ai = (row % h) * sh + (row / h) * st;
+    const uint i1 = row % dh, i2 = row / dh;
+    const uint di = i1 * dsh + i2 * dst;
+    const uint chunks = n >> 5u;
+
+    // vf_norm's expressions with its run-time codes: reduce operation 0
+    // (RMS_NORM) and element operation 1 (MUL). The run-time select keeps
+    // the sum of squares as a separate multiply and add, as in the reduce
+    // kernel; do not simplify it.
+    float v[8];
+    float tmp = 0., scale = uintBitsToFloat(eps_bits), mx = -1. / 0.;
+    [[unroll]] for (uint k = 0; k < 8; ++k) {
+        v[k] = 0.;
+        if (k < chunks) {
+            float x = a[ai + lane + (k << 5u)];
+            v[k] = x;
+            tmp += op == 3 ? exp(x * scale - mx) : (op == 2 ? x : x * x);
+        }
+    }
+    const float sum = subgroupAdd(tmp);
+    const float s = op == 0 ? inversesqrt(sum / float(n) + scale) : 1. / max(sqrt(sum), scale);
+    [[unroll]] for (uint k = 0; k < 8; ++k) {
+        if (k < chunks) {
+            const uint j = lane + (k << 5u);
+            float x = cut(v[k] * s, zero);
+            float y = b[(row * n + j) % mod];
+            switch (mop) {
+                case 0: x += y; break;
+                case 1: x *= y; break;
+                case 2: x /= y; break;
+            }
+            v[k] = cut(x, zero); // the unfused graph stores the product
+        }
+    }
+
+    // rope_multi with n_offs = 0: pair index c = iw / 2, iw = 2c.
+    const uint half_chunks = nd >> 6u;
+    const int sect_dims = s0 + s1 + s2 + s3;
+    const int sec_w = s1 + s0;
+    const float theta_scale = uintBitsToFloat(theta_scale_bits);
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        if (k >= half_chunks)
+            break;
+        const uint c = lane + (k << 5u);
+        const uint iw = 2u * c;
+        const uint sector = (iw / 2) % sect_dims;
+        float theta_base = 0.0;
+        if (is_imrope != 0) {
+            if (sector % 3 == 1 && sector < 3 * s1) {
+                theta_base = pos[i2 + ne02 * 1] * pow(theta_scale, iw / 2.0f);
+            } else if (sector % 3 == 2 && sector < 3 * s2) {
+                theta_base = pos[i2 + ne02 * 2] * pow(theta_scale, iw / 2.0f);
+            } else if (sector % 3 == 0 && sector < 3 * s0) {
+                theta_base = pos[i2] * pow(theta_scale, iw / 2.0f);
+            } else {
+                theta_base = pos[i2 + ne02 * 3] * pow(theta_scale, iw / 2.0f);
+            }
+        } else {
+            if (sector < s0) {
+                theta_base = pos[i2] * pow(theta_scale, iw / 2.0f);
+            } else if (sector >= s0 && sector < sec_w) {
+                theta_base = pos[i2 + ne02 * 1] * pow(theta_scale, iw / 2.0f);
+            } else if (sector >= sec_w && sector < sec_w + s2) {
+                theta_base = pos[i2 + ne02 * 2] * pow(theta_scale, iw / 2.0f);
+            } else if (sector >= sec_w + s2) {
+                theta_base = pos[i2 + ne02 * 3] * pow(theta_scale, iw / 2.0f);
+            }
+        }
+        const float freq_factor = has_ff != 0 ? ff[iw / 2] : 1.0f;
+        float cos_theta, sin_theta;
+        rope_yarn_rotation(theta_base / freq_factor, iw, uintBitsToFloat(freq_scale_bits),
+                           uintBitsToFloat(ext_factor_bits), uintBitsToFloat(attn_factor_bits),
+                           uintBitsToFloat(corr0_bits), uintBitsToFloat(corr1_bits), false, cos_theta, sin_theta);
+        float x0 = 0., x1 = 0.;
+        [[unroll]] for (uint q = 0; q < 8; ++q) {
+            x0 = q == k ? v[q] : x0;
+            x1 = q == k + half_chunks ? v[q] : x1;
+        }
+        d[di + c] = x0 * cos_theta - x1 * sin_theta;
+        d[di + c + (nd >> 1u)] = x0 * sin_theta + x1 * cos_theta;
+    }
+    // Elements past n_dims are copied.
+    [[unroll]] for (uint k = 0; k < 8; ++k)
+        if (k >= 2u * half_chunks && k < chunks)
+            d[di + lane + (k << 5u)] = v[k];
+}
+#endif

@@ -1,0 +1,24 @@
+/* The one list of supported GPUs. agx.c includes it, and mesh.py, build.sh and
+ * check_pack.py read it as text, so keep one entry per line.
+ *
+ * TARGET(name, pack magic, pack header bytes)
+ * CHIP(chip id, generation, variant, clusters, target, access, "name")
+ *
+ * The chip id is also the SoC number Linux reports: 0x6000 is apple,t6000.
+ * Zero clusters accepts any count. TESTED chips have run on real hardware; the
+ * README says how far each has been taken. OPT_IN chips have never been run and
+ * are refused unless AGX_ALLOW_UNVALIDATED=1. Only list single-die parts whose Mesa
+ * launch packet and shader encoding match the target's pack. */
+TARGET(g13s, 0x1300ab01, 156)
+TARGET(g14x, 0x1400ab01, 156)
+TARGET(g16s, 0x1600ab01, 1232)
+
+CHIP(0x6000, 13, 'S', 0, g13s, TESTED, "M1 Pro")
+CHIP(0x8103, 13, 'G', 1, g13s, OPT_IN, "M1")
+CHIP(0x6001, 13, 'C', 4, g13s, OPT_IN, "M1 Max")
+CHIP(0x8112, 14, 'G', 1, g13s, OPT_IN, "M2")
+CHIP(0x6020, 14, 'S', 2, g14x, OPT_IN, "M2 Pro")
+CHIP(0x6021, 14, 'C', 4, g14x, OPT_IN, "M2 Max")
+CHIP(0x6040, 16, 'S', 2, g16s, TESTED, "M4 Pro")
+CHIP(0x8132, 16, 'G', 1, g16s, OPT_IN, "M4")
+CHIP(0x6041, 16, 'C', 4, g16s, OPT_IN, "M4 Max")

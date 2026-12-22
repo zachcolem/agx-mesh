@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT
+// Occupancy-first Q8_0 four-token verify kernels:
+//   - scalar i8vec4 loads + hardware s8_to_f conversion (2x vector loads instead of 4x scalar u16)
+//   - Q8_SHX: SG simdgroups share the 4-column activation tile in threadgroup memory (cuts global x loads & regs)
+//   - Q8_SK:  K_SPLIT simdgroups split K inside one workgroup (reads weights 1x at COLS=4 while saturating narrow N)
+//   - default (direct): 1 simdgroup with interleaved 4-column 2-way dots (breaks serial FMA chains)
+//   - USE_HFMA: FP16 activation registers + FP16 inner dot, FP32 block scale & accumulate (KL-gated)
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef COLS
+#define COLS 4
+#endif
+#ifndef SG
+#define SG 1
+#endif
+#ifndef K_SPLIT
+#define K_SPLIT 1
+#endif
+
+#if defined(Q8_SHX)
+layout(local_size_x = 32 * SG) in;
+#elif defined(Q8_SK)
+layout(local_size_x = 32 * K_SPLIT) in;
+#else
+layout(local_size_x = 32) in;
+#endif
+
+struct Q8Block {
+    uint16_t d;
+    i8vec4 q[8];
+};
+layout(scalar, binding = 0) readonly buffer Weights { Q8Block blk[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Shape { uint k, sa, sb, n; } p;
+
+#if defined(Q8_SHX)
+#ifdef USE_HFMA
+shared f16vec4 shx[4][64];
+#else
+shared vec4 shx[4][64];
+#endif
+#elif defined(Q8_SK)
+shared float sh_sum[K_SPLIT][ROWS * COLS];
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint sg = gl_LocalInvocationID.x >> 5;
+    const uint width = uint(Q8_K);
+    const uint bpr = width / 32u;
+    uint qidx = (lane & 3u) * 2u;
+    uint b0 = lane >> 2;
+
+#if defined(Q8_SHX)
+    // SG simdgroups share x in threadgroup memory; each simdgroup computes ROWS rows.
+    uint row = (gl_WorkGroupID.x * uint(SG) + sg) * uint(ROWS);
+    uint lx = lane * 2u;
+    float acc[ROWS * 4];
+    [[unroll]] for (uint i = 0; i < ROWS * 4; ++i) acc[i] = 0.0;
+
+    [[dont_unroll]] for (uint tb = 0; tb < bpr; tb += 8u) {
+        // First 4 simdgroups each load one of the 4 columns (256 floats/col).
+        if (sg < 4u) {
+            uint xbase = sg * (width / 4u) + (tb + b0) * 8u + qidx;
+#ifdef USE_HFMA
+            shx[sg][lx]      = f16vec4(x[xbase]);
+            shx[sg][lx + 1u] = f16vec4(x[xbase + 1u]);
+#else
+            shx[sg][lx]      = x[xbase];
+            shx[sg][lx + 1u] = x[xbase + 1u];
+#endif
+        }
+        barrier();
+
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            uint bi = (row + r) * bpr + (tb + b0);
+            float d = unpackHalf2x16(uint(blk[bi].d)).x;
+#ifdef USE_HFMA
+            f16vec4 a = f16vec4(blk[bi].q[qidx]);
+            f16vec4 b = f16vec4(blk[bi].q[qidx + 1u]);
+            [[unroll]] for (uint c = 0; c < 4u; ++c) {
+                f16vec4 xc0 = shx[c][lx];
+                f16vec4 xc1 = shx[c][lx + 1u];
+                float16_t s0 = fma(xc0.w, a.w, fma(xc0.z, a.z, fma(xc0.y, a.y, xc0.x * a.x)));
+                float16_t s1 = fma(xc1.w, b.w, fma(xc1.z, b.z, fma(xc1.y, b.y, xc1.x * b.x)));
+                acc[r * 4u + c] = fma(d, float(s0 + s1), acc[r * 4u + c]);
+            }
+#else
+            vec4 a = vec4(blk[bi].q[qidx]);
+            vec4 b = vec4(blk[bi].q[qidx + 1u]);
+            [[unroll]] for (uint c = 0; c < 4u; ++c) {
+                vec4 xc0 = shx[c][lx];
+                vec4 xc1 = shx[c][lx + 1u];
+                acc[r * 4u + c] = fma(d, dot(xc0, a) + dot(xc1, b), acc[r * 4u + c]);
+            }
+#endif
+        }
+        if (bpr > 8u) barrier();
+    }
+
+    float res = 0.0;
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        [[unroll]] for (uint c = 0; c < 4u; ++c) {
+            float s = subgroupAdd(acc[r * 4u + c]);
+            res = lane == c * uint(ROWS) + r ? s : res;
+        }
+    }
+    if (lane < uint(ROWS * 4))
+        y[(lane / uint(ROWS)) * p.n + row + lane % uint(ROWS)] = res;
+
+#else
+    uint row = (gl_WorkGroupID.x / (4u / uint(COLS))) * uint(ROWS);
+    uint firstcol = (gl_WorkGroupID.x % (4u / uint(COLS))) * uint(COLS);
+    float acc[ROWS * COLS];
+    [[unroll]] for (uint i = 0; i < ROWS * COLS; ++i) acc[i] = 0.0;
+
+    uint b_start = b0 + sg * 8u;
+    const uint b_step = 8u * uint(K_SPLIT);
+
+    [[dont_unroll]] for (uint b = b_start; b < bpr; b += b_step) {
+        uint col4 = b * 8u + qidx;
+#ifdef USE_HFMA
+        f16vec4 x0[COLS], x1[COLS];
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            uint pos = (firstcol + c) * (width / 4u) + col4;
+            x0[c] = f16vec4(x[pos]);
+            x1[c] = f16vec4(x[pos + 1u]);
+        }
+#else
+        vec4 x0[COLS], x1[COLS];
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            uint pos = (firstcol + c) * (width / 4u) + col4;
+            x0[c] = x[pos];
+            x1[c] = x[pos + 1u];
+        }
+#endif
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            uint bi = (row + r) * bpr + b;
+            float d = unpackHalf2x16(uint(blk[bi].d)).x;
+#ifdef USE_HFMA
+            f16vec4 a = f16vec4(blk[bi].q[qidx]);
+            f16vec4 b0v = f16vec4(blk[bi].q[qidx + 1u]);
+            float16_t s0[COLS], s1[COLS];
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = x0[c].x * a.x;
+                s1[c] = x1[c].x * b0v.x;
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].y, a.y, s0[c]);
+                s1[c] = fma(x1[c].y, b0v.y, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].z, a.z, s0[c]);
+                s1[c] = fma(x1[c].z, b0v.z, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].w, a.w, s0[c]);
+                s1[c] = fma(x1[c].w, b0v.w, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c)
+                acc[r * COLS + c] = fma(d, float(s0[c] + s1[c]), acc[r * COLS + c]);
+#else
+            vec4 a = vec4(blk[bi].q[qidx]);
+            vec4 b0v = vec4(blk[bi].q[qidx + 1u]);
+            float s0[COLS], s1[COLS];
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = x0[c].x * a.x;
+                s1[c] = x1[c].x * b0v.x;
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].y, a.y, s0[c]);
+                s1[c] = fma(x1[c].y, b0v.y, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].z, a.z, s0[c]);
+                s1[c] = fma(x1[c].z, b0v.z, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].w, a.w, s0[c]);
+                s1[c] = fma(x1[c].w, b0v.w, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c)
+                acc[r * COLS + c] = fma(d, s0[c] + s1[c], acc[r * COLS + c]);
+#endif
+        }
+    }
+
+#if defined(Q8_SK)
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float s = subgroupAdd(acc[r * COLS + c]);
+            if (lane == 0) sh_sum[sg][r * COLS + c] = s;
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationID.x < uint(ROWS * COLS)) {
+        uint idx = gl_LocalInvocationID.x;
+        float tot = sh_sum[0][idx];
+        [[unroll]] for (uint s = 1; s < K_SPLIT; ++s) tot += sh_sum[s][idx];
+        uint r = idx / uint(COLS), c = idx % uint(COLS);
+        y[(firstcol + c) * p.n + row + r] = tot;
+    }
+#else
+    float res = 0.0;
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float s = subgroupAdd(acc[r * COLS + c]);
+            res = lane == c * uint(ROWS) + r ? s : res;
+        }
+    }
+    if (lane < uint(ROWS * COLS))
+        y[(firstcol + lane / uint(ROWS)) * p.n + row + lane % uint(ROWS)] = res;
+#endif
+#endif
+}

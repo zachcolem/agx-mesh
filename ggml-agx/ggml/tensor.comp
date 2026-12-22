@@ -1,0 +1,156 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Scalar-stride ggml views. Strides in the argument block count elements.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=32) in;
+layout(push_constant) uniform Args {
+    uvec4 an, as_, bn, bs, dn, ds;
+    uint count, op, p0, p1, p2, p3, p4, p5;
+};
+layout(binding=0) readonly buffer In { A_TYPE a[]; };
+layout(binding=1) readonly buffer Other { B_TYPE b[]; };
+layout(binding=2) writeonly buffer Out { D_TYPE d[]; };
+
+uvec4 index4(uint i, uvec4 n) {
+    uvec4 q;
+    q.x=i%n.x; i/=n.x;
+    q.y=i%n.y; i/=n.y;
+    q.z=i%n.z; q.w=i/n.z;
+    return q;
+}
+uint off(uvec4 i, uvec4 s) {
+    uvec4 v=i*s;
+    return v.x+v.y+v.z+v.w;
+}
+void main(){
+#ifdef REDUCE
+    uint lane=gl_LocalInvocationID.x;
+    uvec4 r=index4(gl_WorkGroupID.x*an.x,an);
+    uint ai=off(r,as_), di=off(r,ds);
+    float tmp=0., scale=uintBitsToFloat(p0), mx=-1./0.;
+    if(op==3){
+        for(uint j=lane;j<an.x;j+=32) mx=max(mx,scale*a[ai+j*as_.x]);
+        mx=subgroupMax(mx);
+    }
+    for(uint j=lane;j<an.x;j+=32){
+        float x=a[ai+j*as_.x];
+        tmp+=op==3?exp(x*scale-mx):(op==2?x:x*x);
+    }
+    float sum=subgroupAdd(tmp);
+    if(op==2){
+        if(lane==0)d[di]=sum;
+        return;
+    }
+    float s=op==0?inversesqrt(sum/float(an.x)+scale):1./max(sqrt(sum),scale);
+    for(uint j=lane;j<an.x;j+=32){
+        float x=a[ai+j*as_.x];
+        d[di+j*ds.x]=op==3?exp(x*scale-mx)/sum:x*s;
+    }
+#else
+    uint tid=gl_GlobalInvocationID.x;
+    if(tid>=count)return;
+    #if defined(LINEAR)
+    uint di = tid;
+    uvec4 r = uvec4(tid,0,0,0);
+#else
+    uvec4 r=index4(tid,dn);
+    uint di=off(r,ds);
+#endif
+#if defined(WEIGHTED8)
+    uint row=tid/2048, pos=tid+row*(7*2048);
+    precise float value=a[pos]*b[row*8];
+    for(uint i=1;i<8;i++){
+        precise float term=a[pos+i*2048]*b[row*8+i];
+        value+=term;
+    }
+    d[di]=value;
+#elif defined(SUM8)
+    uint pos=tid+(tid/an.x)*(7*an.x);
+    precise float value=a[pos];
+    for(uint i=1;i<8;i++)value+=a[pos+i*an.x];
+    d[di]=value;
+#elif defined(SET_ROWS)
+    r=index4(tid,an);
+    uint row=b[off(uvec4(r.y,r.z%bn.y,r.w%bn.z,0),bs)*op];
+    if(row<dn.y)d[off(uvec4(r.x,row,r.zw),ds)]=D_TYPE(float(a[off(r,as_)]));
+#elif defined(GET_ROWS)
+    uint row=b[off(uvec4(r.yzw,0),bs)];
+    d[di]=row<an.y?D_TYPE(a[off(uvec4(r.x,row,r.zw),as_)]):D_TYPE(0);
+#elif defined(PAD_ROWS)
+    uint pos=tid-p0;
+    d[di]=pos<op?a[pos]:0.;
+#elif defined(FILL)
+    d[di]=D_TYPE(uintBitsToFloat(p0));
+#elif defined(DW)
+    float sum=0.;
+    for(uint j=0; j<an.y; ++j) {
+        uint y=r.y*p1+j*p5-p3;
+        if(y>=bn.y) continue;
+        for(uint i=0; i<an.x; ++i) {
+            uint x=r.x*p0+i*p4-p2;
+            if(x<bn.x) sum+=float(a[off(uvec4(i,j,0,r.z),as_)])*b[off(uvec4(x,y,r.zw),bs)];
+        }
+    }
+    d[di]=sum;
+#elif defined(COPY)
+#ifdef LINEAR
+    d[di]=a[tid];
+#else
+    d[di]=D_TYPE(float(a[off(index4(tid,an),as_)]));
+#endif
+#elif defined(CONCAT)
+    uint limit=op==0?an.x:op==1?an.y:op==2?an.z:an.w;
+    if(r[op]<limit)d[di]=a[off(r,as_)];
+    else {r[op]-=limit;d[di]=b[off(r,bs)];}
+#elif defined(CONV)
+    float sum=0.;
+    for(uint i=0;i<bn.x;i++)
+        sum+=a[(r.y+i)*as_.x+r.x*as_.y+r.z*as_.z]*b[r.x*bs.y+i*bs.x];
+    d[di]=sum;
+#elif defined(SORT)
+    r=index4(tid,an);
+    uint base=off(uvec4(0,r.yzw),as_);
+    float x=a[base+r.x*as_.x];
+    if(isnan(x))x=-1./0.;
+    uint rank=0;
+    for(uint i=0;i<an.x;i++){
+        float y=a[base+i*as_.x];
+        if(isnan(y))y=-1./0.;
+        rank+=uint((op!=0?y>x:y<x)||(x==y&&i<r.x));
+    }
+    if(rank<dn.x)d[off(uvec4(rank,r.yzw),ds)]=int(r.x);
+#elif defined(ELEMENT)
+#ifdef LINEAR
+    float x = op==11 ? 0. : a[tid];
+    float y = b[tid % bn.x];
+#else
+    float x=a[off(r%an,as_)];
+    float y=b[off(r%bn,bs)];
+#endif
+    float s=uintBitsToFloat(p0), z=uintBitsToFloat(p1);
+    switch(op){
+        case 0: x+=y; break;
+        case 1: x*=y; break;
+        case 2: x/=y; break;
+        case 3: x=x*s+z; break;
+        case 4: x=clamp(x,s,z); break;
+        case 5: x=x/(1.+exp(-x)); break;
+        case 6: x=1./(1.+exp(-x)); break;
+        case 7: {
+            // log(1 + u) loses the tail when 1 + u rounds to one.
+            float u=exp(-abs(x));
+            x=max(x,0.)+(u<0.01 ? u*(1.+u*(-0.5+u/3.)) : log(1.+u));
+            break;
+        }
+        case 8: x=(x/(1.+exp(-x)))*y; break;
+        case 9: x=exp(x); break;
+        case 11: x=s; break;
+        case 12: x=abs(x); break;
+        case 13: x=sign(x); break;
+        case 14: x=sqrt(x); break;
+    }
+    d[di]=x;
+#endif
+#endif
+}

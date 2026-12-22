@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#if defined(HALF_W4) || defined(HFMA)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef PAIR_W4
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+#if defined(GROUPED) || defined(PAIR_W4)
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
+#ifndef COLS
+#define COLS 1
+#endif
+
+// One expert slot in Y, or one dense projection. Each group covers whole output
+// rows. A 16-lane half of the subgroup decodes one 256-weight block.
+layout(local_size_x = 32) in;
+#if BITS == 6
+// Each Q6_K block is 210 bytes. Adjacent blocks alternate alignment.
+layout(std430, binding = 0) readonly buffer Weights { uint16_t hw[]; };
+layout(std430, binding = 0) readonly buffer Scales { int8_t sc[]; };
+uint pair(uint idx) { return uint(hw[idx]) | (uint(hw[idx + 1]) << 16); }
+#else
+layout(std430, binding = 0) readonly buffer Weights { uint w[]; };
+#ifdef BATCH
+layout(std430, binding = 0) readonly buffer Header { uvec4 header[]; };
+#endif
+#endif
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(std430, binding = 5) readonly buffer Ids { uint ids[]; };
+layout(push_constant) uniform Shape {
+    uint cols, sa, sb, n, ea, eb, ed, fusion, slots, inputs, experts, id_stride, tokens;
+} p;
+
+// Half 0x6400 is 1024, with spacing exactly one. Insert the four
+// unsigned bytes into the mantissas of two pairs of half values.
+// The paired Q5 and Q6 kernels subtract in FP16. The inserted bytes,
+// the offset and the difference are all exactly representable.
+vec4 unpackq(uint v) {
+#ifdef BYTE_UNPACK
+    // Q6 fields are unsigned before subtracting the block zero point.
+    return vec4(unpack8(v)) - 32.0;
+#elif BITS == 6 && ROWS >= 4 && !defined(DENSE) && !defined(HALF_W4)
+    // G13S prefers integer extraction on the wider Q6_K tiles.
+    return vec4((uvec4(v) >> uvec4(0, 8, 16, 24)) & 255u) - 32.0;
+#else
+    vec2 lo = unpackHalf2x16((v & 0x00ff00ffu) | 0x64006400u);
+    vec2 hi = unpackHalf2x16(((v >> 8) & 0x00ff00ffu) | 0x64006400u);
+#ifdef HALF_W4
+    return vec4(f16vec4(lo.x, hi.x, lo.y, hi.y) - float16_t(BITS == 6 ? 1056.0 : 1024.0));
+#else
+    return vec4(lo.x, hi.x, lo.y, hi.y) - (BITS == 6 ? 1056.0 : 1024.0);
+#endif
+#endif
+}
+
+float mul4(vec4 a, vec4 b) {
+    return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w)));
+}
+
+#ifdef HFMA
+f16vec4 unpackqh(uint v) {
+#ifdef HFMA_BIAS
+    vec2 lo = unpackHalf2x16((v & 0x00ff00ffu) | 0x64006400u);
+    vec2 hi = unpackHalf2x16(((v >> 8) & 0x00ff00ffu) | 0x64006400u);
+    return f16vec4(lo.x, hi.x, lo.y, hi.y) - float16_t(BITS == 6 ? 1056.0 : 1024.0);
+#elif BITS == 6
+    return f16vec4(unpack8(v)) - float16_t(32.0);
+#else
+    return f16vec4(unpack8(v));
+#endif
+}
+float16_t mul4h(f16vec4 a, f16vec4 b) {
+    return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w)));
+}
+#endif
+
+#ifdef PAIR_W4
+// Specialize the dot loop for each of the two uniform call sites below.
+// A single column uses a whole tile. Two columns can split a tile by row.
+void project(uint lane, uint expert, uint first, uint slot, uint other, uint count) {
+    const uint blocks = BLOCKS;
+    uint input0[2], output0[2];
+    input0[0] = (BLOCKS == 1 ? slot : slot / 8) * (64 * BLOCKS);
+    input0[1] = (BLOCKS == 1 ? other : other / 8) * (64 * BLOCKS);
+    output0[0] = slot * p.n + first;
+    output0[1] = other * p.n + first;
+#else
+void main() {
+    uint lane = gl_LocalInvocationID.x, slot = gl_WorkGroupID.y;
+    uint first = gl_WorkGroupID.x * ROWS;
+    // Long dense Q5_K rows share a loop. BLOCKS still selects the
+    // one-block half-subgroup layout at compile time.
+#ifdef VARIABLE_BLOCKS
+    uint blocks = p.cols / 256;
+#else
+    const uint blocks = BLOCKS;
+#endif
+    uint input0[COLS], output0[COLS];
+#ifdef DENSE
+    uint expert = 0;
+    const uint count = COLS;
+#if BITS == 5
+    uint first_col = slot * COLS;
+#else
+    const uint first_col = 0;
+#endif
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
+        input0[c] = (first_col + c) * (64 * blocks);
+        output0[c] = (first_col + c) * p.n + first;
+    }
+#else
+#ifdef GROUPED
+    // A subgroup spans 32 lanes. One lane per (token, slot) finds all
+    // consumers without a sort, scratch buffer or host readback. Clamp
+    // the load for inactive lanes before touching a padded ID view.
+    uint size = p.tokens * 8;
+    uint i = min(gl_SubgroupInvocationID, size - 1);
+    uint candidate = ids[(i / 8) * p.id_stride + i % 8];
+#endif
+#if defined(GROUPED) || defined(BATCH)
+    uint expert = ids[(slot / 8) * p.id_stride + slot % 8];
+#else
+    uint expert = ids[slot];
+#endif
+    if (expert >= p.experts) {
+        if (lane < ROWS)
+            y[slot * p.n + first + lane] = 0.0;
+        return;
+    }
+#ifdef GROUPED
+    // One owner per expert for top-k routing. When a caller repeats an
+    // ID within a token, start another tile at each fourth occurrence.
+    uint matches = subgroupBallot(gl_SubgroupInvocationID < size && candidate == expert).x;
+    uint earlier = matches & ((1u << slot) - 1);
+    if (bitCount(earlier) % COLS != 0)
+        return;
+    matches ^= earlier;
+    uint count = min(uint(bitCount(matches)), uint(COLS));
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
+        uint pos = uint(findLSB(matches));
+        matches &= matches - 1;
+        input0[c] = (p.inputs == 1 ? pos / 8 : pos) * (64 * BLOCKS);
+        output0[c] = pos * p.n + first;
+    }
+#else
+    const uint count = 1;
+#ifdef BATCH
+    input0[0] = (p.inputs == 1 ? slot / 8 : slot) * (64 * BLOCKS);
+#else
+    input0[0] = (p.inputs == 1 ? 0 : slot) * (64 * BLOCKS);
+#endif
+    output0[0] = slot * p.n + first;
+#endif
+#endif
+#endif
+    const uint step = BLOCKS == 1 ? 2 : 1;
+#ifdef BALANCE_W4
+    uint nr = ROWS / step / count;
+#else
+    const uint nr = ROWS / step;
+#endif
+    uint base = (p.n * expert + first) * blocks;
+    if (BLOCKS == 1)
+        base += lane / 16;
+    float acc[ROWS / step * COLS];
+    [[unroll]] for (uint r = 0; r < nr * COLS; ++r)
+        acc[r] = 0.0;
+
+    uint tid = lane % 16;
+#ifdef VARIABLE_BLOCKS
+    [[dont_unroll]]
+#elif defined(DENSE) && ROWS == 4 && COLS == 4
+    // Sixteen accumulators are already live across the block loop.
+    [[dont_unroll]]
+#elif defined(DENSE)
+    [[unroll]]
+#endif
+    for (uint block = BLOCKS == 1 ? 0 : lane / 16; block < blocks; block += 2) {
+        uint j = block * 64;
+#if BITS == 6
+        uint halfblock = tid / 8, v = tid % 8;
+        uint idx = j + halfblock * 32 + v;
+#ifdef HFMA
+        f16vec4 x0_h[COLS], x1_h[COLS], x2_h[COLS], x3_h[COLS];
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            if (c >= count) continue;
+            uint offset = input0[c] + idx;
+            x0_h[c] = f16vec4(x[offset] * (1.0 / 32.0));
+            x1_h[c] = f16vec4(x[offset + 8] * (1.0 / 32.0));
+            x2_h[c] = f16vec4(x[offset + 16] * (1.0 / 32.0));
+            x3_h[c] = f16vec4(x[offset + 24] * (1.0 / 32.0));
+        }
+        [[unroll]] for (uint r = 0; r < nr; ++r) {
+            uint a = (base + r * step * blocks + block) * 105;
+            float d = unpackHalf2x16(uint(hw[a + 104])).x;
+            uint s = a * 2 + 192 + 8 * halfblock + v / 4;
+            f16vec4 scale = f16vec4(float16_t(sc[s]), float16_t(sc[s + 2]),
+                                    float16_t(sc[s + 4]), float16_t(sc[s + 6])) * float16_t(1.0 / 128.0);
+            uint q = a + 32 * halfblock + v * 2;
+            uint q0 = pair(q), q1 = pair(q + 16), h = pair(a + 64 + 16 * halfblock + v * 2);
+            const uint m = 0x0f0f0f0fu;
+            f16vec4 a0 = unpackqh((q0 & m) | ((h & 0x03030303u) << 4));
+            f16vec4 a1 = unpackqh((q1 & m) | ((h & 0x0c0c0c0cu) << 2));
+            f16vec4 a2 = unpackqh(((q0 >> 4) & m) | (h & 0x30303030u));
+            f16vec4 a3 = unpackqh(((q1 >> 4) & m) | ((h & 0xc0c0c0c0u) >> 2));
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                if (c >= count) continue;
+                f16vec4 part = f16vec4(mul4h(x0_h[c].wzyx, a0.wzyx), mul4h(x1_h[c].wzyx, a1.wzyx),
+                                       mul4h(x2_h[c].wzyx, a2.wzyx), mul4h(x3_h[c].wzyx, a3.wzyx));
+                acc[c * nr + r] = fma(d, float(mul4h(part, scale)), acc[c * nr + r]);
+            }
+        }
+#else
+        [[unroll]] for (uint r = 0; r < nr; ++r) {
+            uint a = (base + r * step * blocks + block) * 105;
+            float d = unpackHalf2x16(uint(hw[a + 104])).x;
+            // Read the four signed scales directly. No shared array or barrier.
+            uint s = a * 2 + 192 + 8 * halfblock + v / 4;
+            vec4 scale = vec4(sc[s], sc[s + 2], sc[s + 4], sc[s + 6]);
+            uint q = a + 32 * halfblock + v * 2;
+            uint q0 = pair(q), q1 = pair(q + 16), h = pair(a + 64 + 16 * halfblock + v * 2);
+            const uint m = 0x0f0f0f0fu;
+            vec4 a0 = unpackq((q0 & m) | ((h & 0x03030303u) << 4));
+            vec4 a1 = unpackq((q1 & m) | ((h & 0x0c0c0c0cu) << 2));
+            vec4 a2 = unpackq(((q0 >> 4) & m) | (h & 0x30303030u));
+            vec4 a3 = unpackq(((q1 >> 4) & m) | ((h & 0xc0c0c0c0u) >> 2));
+#ifdef ABL_NO_W
+            // Timing only: no weight traffic and no dequantization.
+            d = 0.5; scale = vec4(float((s & 3u) + 1u)); a0 = a1 = a2 = a3 = vec4(float((q & 7u) + 1u));
+#endif
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                if (c >= count) continue;
+#if defined(X_RELOAD) && defined(DENSE)
+                // p.ea is zero for a dense projection. Adding it per row keeps the compiler from holding
+                // every column's activations in registers across all rows: they are loaded again per row.
+                uint offset = input0[c] + idx + p.ea * r;
+#else
+                uint offset = input0[c] + idx;
+#endif
+#ifdef ABL_NO_X
+                // Timing only: no activation loads.
+                vec4 x0 = vec4(float(offset & 7u)), x1 = x0, x2 = x0, x3 = x0;
+#else
+                vec4 x0 = x[offset], x1 = x[offset + 8], x2 = x[offset + 16], x3 = x[offset + 24];
+#endif
+                // Match the upstream Q6_K dot's forward accumulation order.
+                vec4 part = vec4(mul4(x0.wzyx, a0.wzyx), mul4(x1.wzyx, a1.wzyx),
+                                 mul4(x2.wzyx, a2.wzyx), mul4(x3.wzyx, a3.wzyx));
+                acc[c * nr + r] = fma(d, mul4(part, scale), acc[c * nr + r]);
+            }
+        }
+#endif
+#else
+        uint g = tid / 8, col = tid % 8, shift = g * 16;
+        uint idx = j + 16 * g + col;
+        [[unroll]] for (uint r = 0; r < nr; ++r) {
+            uint a = (base + r * step * blocks + block) * (BITS == 4 ? 36 : 44);
+            // Six-bit scales and minima for groups 0/1/4/5 or 2/3/6/7.
+#ifdef BATCH
+            // Both 144- and 176-byte blocks preserve 16-byte alignment.
+            uvec4 h4 = header[a / 4];
+            vec2 dm = unpackHalf2x16(h4.x);
+            uint sd = h4.y >> shift, sm = h4.z >> shift, more = h4.w >> shift;
+#else
+            vec2 dm = unpackHalf2x16(w[a]);
+            uint sd = w[a + 1] >> shift, sm = w[a + 2] >> shift, more = w[a + 3] >> shift;
+#endif
+            uint hd = (more & 0x0f0fu) | ((sd & 0xc0c0u) >> 2);
+            uint hm = ((more >> 4) & 0x0f0fu) | ((sm & 0xc0c0u) >> 2);
+            vec4 scale = unpackq((sd & 0x3f3fu) | (hd << 16));
+            vec4 mn = unpackq((sm & 0x3f3fu) | (hm << 16));
+            uint lo = a + (BITS == 4 ? 4 : 12) + tid;
+            uint q0 = w[lo], q2 = w[lo + 16];
+#if BITS == 4 && defined(Q4_HOIST1024)
+            vec2 l0 = unpackHalf2x16((q0 & 0x000f000fu) | 0x64006400u);
+            vec2 h0 = unpackHalf2x16(((q0 >> 8) & 0x000f000fu) | 0x64006400u);
+            vec2 l1 = unpackHalf2x16(((q0 >> 4) & 0x000f000fu) | 0x64006400u);
+            vec2 h1 = unpackHalf2x16(((q0 >> 12) & 0x000f000fu) | 0x64006400u);
+            vec2 l2 = unpackHalf2x16((q2 & 0x000f000fu) | 0x64006400u);
+            vec2 h2 = unpackHalf2x16(((q2 >> 8) & 0x000f000fu) | 0x64006400u);
+            vec2 l3 = unpackHalf2x16(((q2 >> 4) & 0x000f000fu) | 0x64006400u);
+            vec2 h3 = unpackHalf2x16(((q2 >> 12) & 0x000f000fu) | 0x64006400u);
+            vec4 a0 = vec4(l0.x, h0.x, l0.y, h0.y);
+            vec4 a1 = vec4(l1.x, h1.x, l1.y, h1.y);
+            vec4 a2 = vec4(l2.x, h2.x, l2.y, h2.y);
+            vec4 a3 = vec4(l3.x, h3.x, l3.y, h3.y);
+#else
+            const uint m = 0x0f0f0f0fu;
+            uint v0 = q0 & m, v1 = (q0 >> 4) & m, v2 = q2 & m, v3 = (q2 >> 4) & m;
+#if BITS == 5
+            uint h = w[a + 4 + col] >> (g * 2);
+            v0 |= (h & 0x01010101u) << 4;
+            v1 |= (h & 0x02020202u) << 3;
+            v2 |= h & 0x10101010u;
+            v3 |= (h & 0x20202020u) >> 1;
+#endif
+            vec4 a0 = unpackq(v0), a1 = unpackq(v1), a2 = unpackq(v2), a3 = unpackq(v3);
+#endif
+#if defined(DENSE) && BITS == 5 && COLS > 1
+            // Apply scales and minima once per weight for all columns.
+            vec4 d = scale * dm.x, neg = mn * -dm.y;
+            a0 = fma(a0, vec4(d.x), vec4(neg.x));
+            a1 = fma(a1, vec4(d.y), vec4(neg.y));
+            a2 = fma(a2, vec4(d.z), vec4(neg.z));
+            a3 = fma(a3, vec4(d.w), vec4(neg.w));
+#endif
+#ifdef ABL_NO_W
+            dm = vec2(0.5, 0.25); scale = vec4(float((tid & 3u) + 1u)); mn = scale; a0 = a1 = a2 = a3 = vec4(float((lo & 7u) + 1u));
+#endif
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                if (c >= count) continue;
+                uint offset = input0[c] + idx;
+#ifdef ABL_NO_X
+                vec4 x0 = vec4(float(offset & 7u)), x1 = x0, x2 = x0, x3 = x0;
+#else
+                vec4 x0 = x[offset], x1 = x[offset + 8], x2 = x[offset + 32], x3 = x[offset + 40];
+#endif
+#if defined(DENSE) && BITS == 5 && COLS > 1
+                acc[c * nr + r] += (dot(x0, a0) + dot(x1, a1)) + (dot(x2, a2) + dot(x3, a3));
+#else
+                vec4 ones = vec4(1);
+                vec4 sx = vec4(dot(x0, ones), dot(x1, ones), dot(x2, ones), dot(x3, ones));
+                vec4 q = vec4(mul4(x0, a0), mul4(x1, a1),
+                              mul4(x2, a2), mul4(x3, a3));
+#if BITS == 4 && defined(Q4_HOIST1024)
+                acc[c * nr + r] = fma(dm.x, mul4(scale, q), fma(-1.0, mul4(fma(scale, vec4(1024.0 * dm.x), mn * dm.y), sx), acc[c * nr + r]));
+#else
+                acc[c * nr + r] = fma(dm.x, mul4(scale, q), fma(-dm.y, mul4(mn, sx), acc[c * nr + r]));
+#endif
+#endif
+            }
+        }
+#endif
+    }
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
+        if (c >= count) continue;
+        uint out0 = output0[c];
+#ifdef HFMA
+        const float hscale = BITS == 6 ? 4096.0 : 32.0;
+#endif
+        [[unroll]] for (uint r = 0; r < nr; ++r) {
+#if BLOCKS == 1
+            // A 256-wide projection uses the two halves for adjacent rows.
+            float lo = subgroupAdd(lane < 16 ? acc[c * nr + r] : 0.);
+            float hi = subgroupAdd(lane >= 16 ? acc[c * nr + r] : 0.);
+#ifdef HFMA
+            lo *= hscale; hi *= hscale;
+#endif
+            if (lane == 2 * r) y[out0 + 2 * r] = lo;
+            if (lane == 2 * r + 1) y[out0 + 2 * r + 1] = hi;
+#else
+            float v = subgroupAdd(acc[c * nr + r]);
+#ifdef HFMA
+            v *= hscale;
+#endif
+            if (lane == r) y[out0 + r] = v;
+#endif
+        }
+    }
+}
+
+#ifdef PAIR_W4
+void main() {
+    uint lane = gl_LocalInvocationID.x, slot = gl_WorkGroupID.y;
+    uint first = gl_WorkGroupID.x * ROWS;
+    uint candidate = ids[(lane / 8) * p.id_stride + lane % 8];
+    uint expert = subgroupShuffle(candidate, slot);
+#ifdef LIMIT_W4
+    // Every lane holds one ID. Refine the set of equal IDs one bit at a
+    // time. Only the first lane of each valid ID contributes to the count.
+    // The selector guarantees 256 experts and four groups of eight
+    // slots. Exclude invalid IDs even when their low eight bits match.
+    uint equal = subgroupBallot(candidate < 256u).x;
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        bool set = (candidate & (1u << i)) != 0u;
+        uint ones = subgroupBallot(set).x;
+        equal &= set ? ones : ~ones;
+    }
+    uint distinct = bitCount(subgroupBallot(findLSB(equal) == int(lane) && candidate < 256u).x);
+    uint matches = subgroupShuffle(equal, slot);
+#else
+    uint matches = subgroupBallot(candidate == expert).x;
+#endif
+    if (expert >= p.experts) {
+        if (lane < ROWS)
+            y[slot * p.n + first + lane] = 0.0;
+        return;
+    }
+#ifdef LIMIT_W4
+    if (distinct > LIMIT_W4)
+        matches = 1u << slot;
+#endif
+
+    // Pair consecutive occurrences, including repeats within a token.
+    // The last unpaired slot keeps the ordinary single-column dot.
+    uint earlier = matches & ((1u << slot) - 1u);
+    uint later = matches ^ earlier ^ (1u << slot);
+    bool odd = (bitCount(earlier) & 1) != 0;
+#ifdef BALANCE_W4
+    // Down projection: each slot computes half the rows of both columns.
+    if (odd || later != 0u) {
+        uint other = odd ? uint(findMSB(earlier)) : uint(findLSB(later));
+        project(lane, expert, first + (odd ? ROWS / 2 : 0), slot, other, 2);
+    } else {
+        project(lane, expert, first, slot, 0, 1);
+    }
+#else
+    // Gate/up: the first slot owns the whole pair.
+    if (odd)
+        return;
+    if (later != 0u)
+        project(lane, expert, first, slot, uint(findLSB(later)), 2);
+    else
+        project(lane, expert, first, slot, 0, 1);
+#endif
+}
+#endif

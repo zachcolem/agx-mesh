@@ -1,0 +1,173 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Fused small-op chains of the MTP verify graph (GGML_AGX_VERIFY_FUSE).
+// Every arithmetic step copies the expression of the unfused kernel in
+// tensor.comp: the same element switch and the same row reduction, with
+// operation codes and scalars still passed at run time. Values that the
+// unfused kernels store as FP32 stay FP32 in registers, so outputs are
+// bit-identical. Keep elem() and the reduction in step with tensor.comp.
+// Each value the unfused graph would store passes through cut(), an XOR
+// with a run-time zero, so the compiler cannot contract a multiply of one
+// step into an add of the next.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=32) in;
+
+float elem(uint op, float x, float y, uint p0, uint p1) {
+    float s=uintBitsToFloat(p0), z=uintBitsToFloat(p1);
+    switch(op){
+        case 0: x+=y; break;
+        case 1: x*=y; break;
+        case 2: x/=y; break;
+        case 3: x=x*s+z; break;
+        case 4: x=clamp(x,s,z); break;
+        case 5: x=x/(1.+exp(-x)); break;
+        case 6: x=1./(1.+exp(-x)); break;
+        case 7: {
+            float u=exp(-abs(x));
+            x=max(x,0.)+(u<0.01 ? u*(1.+u*(-0.5+u/3.)) : log(1.+u));
+            break;
+        }
+        case 8: x=(x/(1.+exp(-x)))*y; break;
+        case 9: x=exp(x); break;
+        case 11: x=s; break;
+        case 12: x=abs(x); break;
+        case 13: x=sign(x); break;
+        case 14: x=sqrt(x); break;
+    }
+    return x;
+}
+float cut(float x, uint zero) { return uintBitsToFloat(floatBitsToUint(x)^zero); }
+
+#if defined(CHAIN)
+// Up to three element operations. The first reads a strided view, each
+// later one reads the previous result. Right-hand sides are contiguous
+// and repeat every `mod` elements (the full tensor or one row).
+layout(push_constant) uniform Args {
+    uvec4 an, as_, dn;
+    uint count, steps, zero, pad;
+    uvec4 s0, s1, s2; // op, mod (0 = none), p0, p1
+};
+layout(binding=0) readonly buffer In { float a[]; };
+layout(binding=1) readonly buffer R0 { float b0[]; };
+layout(binding=2) readonly buffer R1 { float b1[]; };
+layout(binding=3) readonly buffer R2 { float b2[]; };
+layout(binding=4) writeonly buffer Out { float d[]; };
+uvec4 index4(uint i, uvec4 n) {
+    uvec4 q;
+    q.x=i%n.x; i/=n.x;
+    q.y=i%n.y; i/=n.y;
+    q.z=i%n.z; q.w=i/n.z;
+    return q;
+}
+uint off(uvec4 i, uvec4 s) {
+    uvec4 v=i*s;
+    return v.x+v.y+v.z+v.w;
+}
+void main() {
+    uint tid=gl_GlobalInvocationID.x;
+    if(tid>=count)return;
+    uvec4 r=index4(tid,dn);
+    float x=a[off(r%an,as_)];
+    x=cut(elem(s0.x, x, s0.y!=0u ? b0[tid%s0.y] : 0., s0.z, s0.w), zero);
+    if(steps>1u)
+        x=cut(elem(s1.x, x, s1.y!=0u ? b1[tid%s1.y] : 0., s1.z, s1.w), zero);
+    if(steps>2u)
+        x=cut(elem(s2.x, x, s2.y!=0u ? b2[tid%s2.y] : 0., s2.z, s2.w), zero);
+    d[tid]=x;
+}
+
+#elif defined(ROUTER)
+// GET_ROWS of the selected probabilities, SUM_ROWS, CLAMP and DIV for one
+// token per workgroup. The sum is the reduce kernel's, lane j holding slot j.
+layout(push_constant) uniform Args {
+    uint slots, ids_slot, ids_token, rows, prob_row, prob_token;
+    uint op, p0, clamp_lo, clamp_hi, clamp_op, div_op, zero;
+};
+layout(binding=0) readonly buffer Probs { float probs[]; };
+layout(binding=1) readonly buffer Ids { uint ids[]; };
+layout(binding=2) writeonly buffer Out { float d[]; };
+void main() {
+    uint lane=gl_LocalInvocationID.x, token=gl_WorkGroupID.x;
+    float w=0.;
+    if(lane<slots){
+        uint row=ids[lane*ids_slot+token*ids_token];
+        w=row<rows?probs[row*prob_row+token*prob_token]:0.;
+    }
+    float tmp=0., scale=uintBitsToFloat(p0), mx=-1./0.;
+    for(uint j=lane;j<slots;j+=32){
+        float x=w;
+        tmp+=op==3?exp(x*scale-mx):(op==2?x:x*x);
+    }
+    float sum=subgroupAdd(tmp);
+    float c=cut(elem(clamp_op, cut(sum, zero), 0., clamp_lo, clamp_hi), zero);
+    if(lane<slots)
+        d[token*slots+lane]=elem(div_op, w, c, 0u, 0u);
+}
+
+#elif defined(SCALE_SILU)
+// SCALE of a contiguous matrix, then SiLU of a column range of the result.
+layout(push_constant) uniform Args {
+    uint count, width, first, columns, scale_op, p0, p1, silu_op, zero;
+};
+layout(binding=0) readonly buffer In { float a[]; };
+layout(binding=1) writeonly buffer Scaled { float scaled[]; };
+layout(binding=2) writeonly buffer Silu { float silu[]; };
+void main() {
+    uint tid=gl_GlobalInvocationID.x;
+    if(tid>=count)return;
+    float x=cut(elem(scale_op, a[tid], 0., p0, p1), zero);
+    scaled[tid]=x;
+    uint col=tid%width-first;
+    if(col<columns)
+        silu[tid/width*columns+col]=elem(silu_op, x, 0., 0u, 0u);
+}
+
+#elif defined(NORM)
+// One or two jobs of RMS rows (the reduce kernel, operation 0), each
+// followed by one element operation. Job 0 can then multiply by the
+// sigmoid of a gate view. Rows are [n, h, tokens] views with unit
+// element stride. Outputs are contiguous.
+layout(push_constant) uniform Args {
+    uint n, rows0, op, h0, off0, sh0, st0, eps0;
+    uint h1, off1, sh1, st1, eps1, gate, zoff, zh;
+    uint zt, zop, mop, zero;
+    uvec4 e0, e1; // op, mod, p0, p1
+};
+layout(binding=0) readonly buffer In0 { float a0[]; };
+layout(binding=1) readonly buffer In1 { float a1[]; };
+layout(binding=2) readonly buffer R0 { float b0[]; };
+layout(binding=3) readonly buffer R1 { float b1[]; };
+layout(binding=4) readonly buffer Z { float zv[]; };
+layout(binding=5) writeonly buffer Out0 { float d0[]; };
+layout(binding=6) writeonly buffer Out1 { float d1[]; };
+float load(bool second, uint i) { return second ? a1[i] : a0[i]; }
+void main() {
+    uint lane=gl_LocalInvocationID.x, g=gl_WorkGroupID.x;
+    bool second=g>=rows0;
+    uint row=second?g-rows0:g;
+    uint h=second?h1:h0;
+    uint ai=(second?off1:off0)+(row%h)*(second?sh1:sh0)+(row/h)*(second?st1:st0);
+    float tmp=0., scale=uintBitsToFloat(second?eps1:eps0), mx=-1./0.;
+    for(uint j=lane;j<n;j+=32){
+        float x=load(second,ai+j);
+        tmp+=op==3?exp(x*scale-mx):(op==2?x:x*x);
+    }
+    float sum=subgroupAdd(tmp);
+    float s=op==0?inversesqrt(sum/float(n)+scale):1./max(sqrt(sum),scale);
+    uvec4 e=second?e1:e0;
+    uint zi=zoff+(row%h0)*zh+(row/h0)*zt;
+    for(uint j=lane;j<n;j+=32){
+        float x=load(second,ai+j);
+        x=cut(x*s, zero);
+        float y=e.y!=0u?(second?b1[(row*n+j)%e.y]:b0[(row*n+j)%e.y]):0.;
+        x=elem(e.x, x, y, e.z, e.w);
+        if(second){
+            d1[row*n+j]=x;
+        } else {
+            if(gate!=0u)
+                x=elem(mop, cut(x, zero), cut(elem(zop, zv[zi+j], 0., 0u, 0u), zero), 0u, 0u);
+            d0[row*n+j]=x;
+        }
+    }
+}
+#endif

@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+// Fused shared_expert_gate (F32 MUL_MAT 2048x1) + SIGMOID + MUL + ADD (prefill_shared).
+// Eliminates 40 serialized 1-workgroup launches + barriers per verify and 3 per draft.
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer GateW  { vec4 wg[]; };
+layout(std430, binding = 1) readonly buffer Input  { vec4 x[]; };
+layout(std430, binding = 2) readonly buffer Shared { vec4 sv[]; };
+layout(std430, binding = 3) readonly buffer Routed { vec4 rt[]; };
+layout(std430, binding = 4) writeonly buffer Out   { vec4 dst[]; };
+
+shared float sh_sum[8];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid & 31u;
+    uint sg = lid >> 5;
+    uint tok = gl_WorkGroupID.x;
+    uint base = tok * 512u;
+
+    vec4 w0 = wg[lid],        x0 = x[base + lid];
+    vec4 w1 = wg[lid + 256u], x1 = x[base + lid + 256u];
+    float acc = fma(x0.w, w0.w, fma(x0.z, w0.z, fma(x0.y, w0.y, x0.x * w0.x)));
+    acc = fma(x1.w, w1.w, fma(x1.z, w1.z, fma(x1.y, w1.y, fma(x1.x, w1.x, acc))));
+
+    float s = subgroupAdd(acc);
+    if (lane == 0u) sh_sum[sg] = s;
+    barrier();
+
+    float logit = sh_sum[0] + sh_sum[1] + sh_sum[2] + sh_sum[3]
+                + sh_sum[4] + sh_sum[5] + sh_sum[6] + sh_sum[7];
+    precise float p = 1.0 / (1.0 + exp(-logit));
+
+    vec4 s0 = sv[base + lid],        r0 = rt[base + lid];
+    vec4 s1 = sv[base + lid + 256u], r1 = rt[base + lid + 256u];
+    precise vec4 t0 = p * s0;
+    precise vec4 t1 = p * s1;
+    dst[base + lid]        = r0 + t0;
+    dst[base + lid + 256u] = r1 + t1;
+}

@@ -1,0 +1,194 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Exact 4-pass 8-bit MSB radix-select + subgroup-accelerated bitonic sort for wide top-k
+// (width <= 16384, keep <= 2048). Bit-exact match with selection.comp: (score desc, index asc).
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 512) in;
+layout(push_constant) uniform Args {
+    uint width, keep;
+};
+layout(binding = 0) readonly buffer Source { float values[]; };
+layout(binding = 1) writeonly buffer Dest { uint indices[]; };
+
+// 13.1 KiB total shared memory (<= 32 KiB limit; allows 2x occupancy vs 32 KiB shaders).
+shared uint keys[2048];
+shared uint16_t ords[2048];
+shared uint hist[256];
+shared uint sg_tot[16];
+shared uint sh_sel_bucket;
+shared uint sh_sel_excl;
+
+uint to_desc_key(float v) {
+    uint u = isnan(v) ? 0xff800000u : floatBitsToUint(v);
+    if (u == 0x80000000u)
+        u = 0u;
+    return (u & 0x80000000u) != 0u ? u : (u ^ 0x7fffffffu);
+}
+
+// Exclusive prefix sum across 512 threads (16 subgroups of 32 lanes).
+uint scan512(uint val, uint tid, out uint total_out) {
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint inc = subgroupInclusiveAdd(val);
+    if (lane == 31u)
+        sg_tot[sg] = inc;
+    barrier();
+    // Subgroup 0 scans all 16 subgroup totals in a single subgroup step.
+    if (sg == 0u) {
+        uint v = lane < 16u ? sg_tot[lane] : 0u;
+        uint s = subgroupInclusiveAdd(v);
+        if (lane < 16u)
+            sg_tot[lane] = s;
+    }
+    barrier();
+    uint sg_off = sg > 0u ? sg_tot[sg - 1u] : 0u;
+    total_out = sg_tot[15];
+    barrier();
+    return sg_off + inc - val;
+}
+
+void sort32(inout uint k, inout uint o, uint lane, uint span, bool dir_asc) {
+    [[unroll]] for (uint d = 16u; d >= 1u; d >>= 1u) {
+        if (d < span) {
+            uint kb = subgroupShuffleXor(k, d);
+            uint ob = subgroupShuffleXor(o, d);
+            bool want_first = ((lane & d) == 0u) != dir_asc;
+            bool a_before_b = (k < kb) || (k == kb && o < ob);
+            if (want_first != a_before_b && !(k == kb && o == ob)) {
+                k = kb;
+                o = ob;
+            }
+        }
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row_off = row * width;
+
+    uint n = min(width, keep);
+    uint size = n <= 256u ? 256u : n <= 512u ? 512u : n <= 1024u ? 1024u : 2048u;
+
+    // Phase 1: compact exact top-n elements into keys[0..size-1], ords[0..size-1].
+    if (width <= keep) {
+        for (uint j = tid; j < size; j += 512u) {
+            keys[j] = j < width ? to_desc_key(values[row_off + j]) : 0xffffffffu;
+            ords[j] = uint16_t(j);
+        }
+        barrier();
+    } else {
+        uint prefix = 0u;
+        uint rem = keep;
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            uint shift = 24u - pass * 8u;
+            uint mask = pass == 0u ? 0u : ~((1u << (shift + 8u)) - 1u);
+            if (tid < 256u)
+                hist[tid] = 0u;
+            barrier();
+
+            for (uint j = tid; j < width; j += 512u) {
+                uint k = to_desc_key(values[row_off + j]);
+                if ((k & mask) == prefix)
+                    atomicAdd(hist[(k >> shift) & 255u], 1u);
+            }
+            barrier();
+
+            // 256-bin exclusive scan using threads 0..255.
+            uint c = tid < 256u ? hist[tid] : 0u;
+            uint tot;
+            uint excl = scan512(c, tid, tot);
+            if (tid < 256u && excl < rem && excl + c >= rem) {
+                sh_sel_bucket = tid;
+                sh_sel_excl = excl;
+            }
+            barrier();
+            prefix |= (sh_sel_bucket << shift);
+            rem -= sh_sel_excl;
+        }
+
+        uint thresh = prefix;
+        uint lo = (tid * width) / 512u;
+        uint hi = ((tid + 1u) * width) / 512u;
+        uint n_lt = 0u, n_eq = 0u;
+        for (uint j = lo; j < hi; ++j) {
+            uint k = to_desc_key(values[row_off + j]);
+            if (k < thresh) ++n_lt;
+            else if (k == thresh) ++n_eq;
+        }
+        uint tot_lt, tot_eq;
+        uint pos_lt = scan512(n_lt, tid, tot_lt);
+        uint pos_eq = scan512(n_eq, tid, tot_eq);
+        uint need_eq = keep - tot_lt;
+        for (uint j = lo; j < hi; ++j) {
+            uint k = to_desc_key(values[row_off + j]);
+            if (k < thresh) {
+                keys[pos_lt] = k;
+                ords[pos_lt] = uint16_t(j);
+                ++pos_lt;
+            } else if (k == thresh && pos_eq < need_eq) {
+                uint dst = tot_lt + pos_eq;
+                keys[dst] = k;
+                ords[dst] = uint16_t(j);
+                ++pos_eq;
+            }
+        }
+        for (uint j = n + tid; j < size; j += 512u) {
+            keys[j] = 0xffffffffu;
+            ords[j] = uint16_t(j);
+        }
+        barrier();
+    }
+
+    // Phase 2: subgroup-accelerated bitonic sort of size <= 2048 elements (<= 4 chunks per subgroup).
+    uint chunks = size >> 5u;
+    for (uint c = sg; c < chunks; c += 16u) {
+        uint idx = (c << 5u) + lane;
+        uint k = keys[idx];
+        uint o = uint(ords[idx]);
+        [[unroll]] for (uint span = 2u; span <= 32u; span <<= 1u)
+            sort32(k, o, lane, span, (idx & span) != 0u);
+        keys[idx] = k;
+        ords[idx] = uint16_t(o);
+    }
+    barrier();
+
+    for (uint span = 64u; span <= size; span <<= 1u) {
+        for (uint d = span >> 1u; d >= 32u; d >>= 1u) {
+            for (uint pair = tid; pair < (size >> 1u); pair += 512u) {
+                uint i = (pair << 1u) - (pair & (d - 1u));
+                uint j = i + d;
+                uint ka = keys[i], kb = keys[j];
+                uint oa = uint(ords[i]), ob = uint(ords[j]);
+                bool before = (ka < kb) || (ka == kb && oa < ob);
+                if (before == ((i & span) != 0u)) {
+                    keys[i] = kb; keys[j] = ka;
+                    ords[i] = uint16_t(ob); ords[j] = uint16_t(oa);
+                }
+            }
+            barrier();
+        }
+        for (uint c = sg; c < chunks; c += 16u) {
+            uint base = c << 5u;
+            uint idx = base + lane;
+            uint k = keys[idx];
+            uint o = uint(ords[idx]);
+            sort32(k, o, lane, 32u, (base & span) != 0u);
+            if (span == size) {
+                if (idx < keep)
+                    indices[row * keep + idx] = o;
+            } else {
+                keys[idx] = k;
+                ords[idx] = uint16_t(o);
+            }
+        }
+        if (span != size)
+            barrier();
+    }
+}

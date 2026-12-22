@@ -1,0 +1,340 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Wave-2 fused small-op kernels for verify and draft graphs (GGML_AGX_VERIFY_FUSE2).
+// Every arithmetic operation reproduces tensor.comp bit-for-bit, with cut() at
+// every unfused store boundary so the compiler cannot contract across stores.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+float elem(uint op, float x, float y, uint p0, uint p1) {
+    float s = uintBitsToFloat(p0), z = uintBitsToFloat(p1);
+    switch (op) {
+        case 0: x += y; break;
+        case 1: x *= y; break;
+        case 2: x /= y; break;
+        case 3: x = x * s + z; break;
+        case 4: x = clamp(x, s, z); break;
+        case 5: x = x / (1. + exp(-x)); break;
+        case 6: x = 1. / (1. + exp(-x)); break;
+        case 7: {
+            float u = exp(-abs(x));
+            x = max(x, 0.) + (u < 0.01 ? u * (1. + u * (-0.5 + u / 3.)) : log(1. + u));
+            break;
+        }
+        case 8: x = (x / (1. + exp(-x))) * y; break;
+        case 9: x = exp(x); break;
+        case 11: x = s; break;
+        case 12: x = abs(x); break;
+        case 13: x = sign(x); break;
+        case 14: x = sqrt(x); break;
+    }
+    return x;
+}
+float cut(float x, uint zero) { return uintBitsToFloat(floatBitsToUint(x) ^ zero); }
+
+uvec4 index4(uint i, uvec4 n) {
+    uvec4 q;
+    q.x = i % n.x; i /= n.x;
+    q.y = i % n.y; i /= n.y;
+    q.z = i % n.z; q.w = i / n.z;
+    return q;
+}
+uint off4(uvec4 i, uvec4 s) {
+    uvec4 v = i * s;
+    return v.x + v.y + v.z + v.w;
+}
+
+#if defined(VF2_ROUTER)
+// Fused MoE router: SOFT_MAX(n <= 256) + ARGSORT(top slots <= 32, desc) +
+// GET_ROWS + SUM_ROWS + CLAMP + DIV. One 32-lane subgroup per token matches
+// tensor.comp's reduce loop order (lane + 32*k) and sort tie-breaking exactly.
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Args {
+    uint n, slots, ids_stride, sm_op, sm_scale;
+    uint sum_op, clamp_lo, clamp_hi, clamp_op, div_op, zero, pad;
+};
+layout(binding = 0) readonly buffer Logits { float logits[]; };
+layout(binding = 1) writeonly buffer Ids { int ids_out[]; };
+layout(binding = 2) writeonly buffer Out { float w_out[]; };
+
+void main() {
+    uint lane = gl_LocalInvocationID.x, token = gl_WorkGroupID.x;
+    uint base = token * n;
+    float scale = uintBitsToFloat(sm_scale);
+    float mx = -1. / 0.;
+    if (sm_op == 3u) {
+        for (uint j = lane; j < n; j += 32u)
+            mx = max(mx, scale * logits[base + j]);
+        mx = subgroupMax(mx);
+    }
+    float tmp = 0.;
+    for (uint j = lane; j < n; j += 32u) {
+        float x = logits[base + j];
+        tmp += sm_op == 3u ? exp(x * scale - mx) : (sm_op == 2u ? x : x * x);
+    }
+    float sum = subgroupAdd(tmp);
+
+    float p[8];
+    uint used = 0u;
+    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+        uint j = lane + k * 32u;
+        if (j < n) {
+            float x = logits[base + j];
+            p[k] = cut(sm_op == 3u ? exp(x * scale - mx) / sum : x, zero);
+        } else {
+            p[k] = -1. / 0.;
+            used |= (1u << k);
+        }
+    }
+
+    float my_w = 0.;
+    for (uint s = 0u; s < slots; ++s) {
+        float best_v = -1. / 0.;
+        float best_raw = 0.;
+        uint best_idx = 0xffffffffu;
+        uint best_k = 8u;
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+            if ((used & (1u << k)) != 0u) continue;
+            float raw = p[k];
+            float sv = isnan(raw) ? (-1. / 0.) : raw;
+            if (best_idx == 0xffffffffu || sv > best_v) {
+                best_v = sv;
+                best_raw = raw;
+                best_idx = lane + k * 32u;
+                best_k = k;
+            }
+        }
+        float gmax = subgroupMax(best_idx != 0xffffffffu ? best_v : (-1. / 0.));
+        bool tied = (best_idx != 0xffffffffu) && (best_v == gmax);
+        uint win_idx = subgroupMin(tied ? best_idx : 0xffffffffu);
+        uint win_lane = win_idx & 31u;
+        float win_raw = subgroupShuffle(best_raw, win_lane);
+        if (lane == win_lane && best_k < 8u)
+            used |= (1u << best_k);
+        if (lane == s) {
+            my_w = win_raw;
+            ids_out[token * ids_stride + s] = int(win_idx);
+        }
+    }
+
+    float rtmp = 0.;
+    for (uint j = lane; j < slots; j += 32u) {
+        float x = my_w;
+        rtmp += sum_op == 3u ? exp(x - mx) : (sum_op == 2u ? x : x * x);
+    }
+    float rsum = subgroupAdd(rtmp);
+    float c = cut(elem(clamp_op, cut(rsum, zero), 0., clamp_lo, clamp_hi), zero);
+    if (lane < slots)
+        w_out[token * slots + lane] = elem(div_op, my_w, c, 0u, 0u);
+}
+
+#elif defined(VF2_CONV_SILU)
+// Fused (optional CONT of strided/transposed input) + SSM_CONV + SILU.
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Args {
+    uvec4 dn, as_;
+    uint bs_x, bs_y, bn_x, count, silu_op, zero, pad0, pad1;
+};
+layout(binding = 0) readonly buffer In { float a[]; };
+layout(binding = 1) readonly buffer Kernel { float b[]; };
+layout(binding = 2) writeonly buffer Out { float d[]; };
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= count) return;
+    uvec4 r = index4(tid, dn);
+    float sum = 0.;
+    for (uint i = 0u; i < bn_x; ++i)
+        sum += a[(r.y + i) * as_.x + r.x * as_.y + r.z * as_.z] * b[r.x * bs_y + i * bs_x];
+    sum = cut(sum, zero);
+    d[tid] = elem(silu_op, sum, 0., 0u, 0u);
+}
+
+#elif defined(VF2_COPY4)
+// Up to four independent F32 copies in one dispatch (bit-preserving uint copies).
+// Up to one slot (`strided_slot < 4`) may read a strided 4D source into contiguous dst.
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Args {
+    uint c0, c1, c2, c3;
+    uint strided_slot, pad0, pad1, pad2;
+    uvec4 an, as_;
+};
+layout(binding = 0) readonly buffer S0 { uint s0[]; };
+layout(binding = 1) readonly buffer S1 { uint s1[]; };
+layout(binding = 2) readonly buffer S2 { uint s2[]; };
+layout(binding = 3) readonly buffer S3 { uint s3[]; };
+layout(binding = 4) writeonly buffer D0 { uint d0[]; };
+layout(binding = 5) writeonly buffer D1 { uint d1[]; };
+layout(binding = 6) writeonly buffer D2 { uint d2[]; };
+layout(binding = 7) writeonly buffer D3 { uint d3[]; };
+
+uint src_idx(uint slot, uint i) {
+    return slot == strided_slot ? off4(index4(i, an), as_) : i;
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid < c0) {
+        d0[tid] = s0[src_idx(0u, tid)];
+        return;
+    }
+    tid -= c0;
+    if (tid < c1) {
+        d1[tid] = s1[src_idx(1u, tid)];
+        return;
+    }
+    tid -= c1;
+    if (tid < c2) {
+        d2[tid] = s2[src_idx(2u, tid)];
+        return;
+    }
+    tid -= c2;
+    if (tid < c3) {
+        d3[tid] = s3[src_idx(3u, tid)];
+    }
+}
+
+#elif defined(VF2_GET_ROWS3)
+// Up to three independent contiguous F32 GET_ROWS sharing one I32 index tensor.
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Args {
+    uint c0, c1, c2, rows;
+    uint w0, w1, w2, idx_sx;
+    uint h0, h1, h2, pad;
+};
+layout(binding = 0) readonly buffer S0 { uint s0[]; };
+layout(binding = 1) readonly buffer S1 { uint s1[]; };
+layout(binding = 2) readonly buffer S2 { uint s2[]; };
+layout(binding = 3) readonly buffer Idx { uint idx[]; };
+layout(binding = 4) writeonly buffer D0 { uint d0[]; };
+layout(binding = 5) writeonly buffer D1 { uint d1[]; };
+layout(binding = 6) writeonly buffer D2 { uint d2[]; };
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid < c0) {
+        uint ry = tid / w0, rx = tid % w0;
+        uint row = idx[ry * idx_sx];
+        d0[tid] = row < h0 ? s0[row * w0 + rx] : 0u;
+        return;
+    }
+    tid -= c0;
+    if (tid < c1) {
+        uint ry = tid / w1, rx = tid % w1;
+        uint row = idx[ry * idx_sx];
+        d1[tid] = row < h1 ? s1[row * w1 + rx] : 0u;
+        return;
+    }
+    tid -= c1;
+    if (tid < c2) {
+        uint ry = tid / w2, rx = tid % w2;
+        uint row = idx[ry * idx_sx];
+        d2[tid] = row < h2 ? s2[row * w2 + rx] : 0u;
+    }
+}
+
+#elif defined(VF2_CONCAT_CPY)
+// Fused CONCAT (F32, contiguous dst) + contiguous slice CPY from that concat output.
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Args {
+    uvec4 an, as_, bs, dn;
+    uint count, axis, cpy_off, cpy_count;
+};
+layout(binding = 0) readonly buffer A { uint a[]; };
+layout(binding = 1) readonly buffer B { uint b[]; };
+layout(binding = 2) writeonly buffer D0 { uint d0[]; };
+layout(binding = 3) writeonly buffer D1 { uint d1[]; };
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= count) return;
+    uvec4 r = index4(tid, dn);
+    uint limit = axis == 0u ? an.x : axis == 1u ? an.y : axis == 2u ? an.z : an.w;
+    uint v;
+    if (r[axis] < limit) {
+        v = a[off4(r, as_)];
+    } else {
+        r[axis] -= limit;
+        v = b[off4(r, bs)];
+    }
+    d0[tid] = v;
+    if (tid >= cpy_off && tid < cpy_off + cpy_count)
+        d1[tid - cpy_off] = v;
+}
+
+#elif defined(VF2_CHAIN5)
+// Extended element chain (1-4 element ops, optional leading CONT on strided 4D
+// input, commutative binary RHS with either contiguous %mod or 2D strided
+// indexing, plus optional paired independent unary op sharing the same count).
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Args {
+    uvec4 an, as_, dn;
+    uint count, steps, zero, pair_op;
+    uvec4 s0, s1, s2, s3;
+};
+layout(binding = 0) readonly buffer In { float a[]; };
+layout(binding = 1) readonly buffer R0 { float b0[]; };
+layout(binding = 2) readonly buffer R1 { float b1[]; };
+layout(binding = 3) readonly buffer R2 { float b2[]; };
+layout(binding = 4) writeonly buffer Out { float d[]; };
+layout(binding = 5) readonly buffer PairIn { float pa[]; };
+layout(binding = 6) writeonly buffer PairOut { float pd[]; };
+
+uint rhs_off(uint tid, uvec4 r, uint m) {
+    if ((m & 0x80000000u) != 0u)
+        return r.x + r.y * (m & 0x7fffffffu);
+    return tid % m;
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= count) return;
+    uvec4 r = index4(tid, dn);
+    float x = a[off4(r % an, as_)];
+    x = cut(elem(s0.x, x, s0.y != 0u ? b0[rhs_off(tid, r, s0.y)] : 0., s0.z, s0.w), zero);
+    if (steps > 1u)
+        x = cut(elem(s1.x, x, s1.y != 0u ? b1[rhs_off(tid, r, s1.y)] : 0., s1.z, s1.w), zero);
+    if (steps > 2u)
+        x = cut(elem(s2.x, x, s2.y != 0u ? b2[rhs_off(tid, r, s2.y)] : 0., s2.z, s2.w), zero);
+    if (steps > 3u)
+        x = cut(elem(s3.x, x, 0., s3.z, s3.w), zero);
+    d[tid] = x;
+    if (pair_op != 0xffffffffu) {
+        float px = pa[r.x * s3.x + r.y * s3.y];
+        pd[tid] = elem(pair_op, px, 0., s3.z, s3.w);
+    }
+}
+
+#elif defined(VF2_SET_ROWS2)
+// Pair of independent F32->F16 SET_ROWS with matching shapes and matching index layouts.
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Args {
+    uvec4 an, as0, as1;
+    uint bn_y, bn_z, bs_x, bs_y;
+    uint bs_z, ds0_y, ds0_z, ds1_y;
+    uint ds1_z, dn_y, count, idx_mul;
+};
+layout(binding = 0) readonly buffer A0 { float a0[]; };
+layout(binding = 1) readonly buffer A1 { float a1[]; };
+layout(binding = 2) readonly buffer Idx0 { uint idx0[]; };
+layout(binding = 3) readonly buffer Idx1 { uint idx1[]; };
+layout(binding = 4) writeonly buffer D0 { float16_t d0[]; };
+layout(binding = 5) writeonly buffer D1 { float16_t d1[]; };
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= count) return;
+    uvec4 r = index4(tid, an);
+    uint boff = (r.y * bs_x + (r.z % bn_y) * bs_y + (r.w % bn_z) * bs_z) * idx_mul;
+    uint row0 = idx0[boff];
+    if (row0 < dn_y)
+        d0[r.x + row0 * ds0_y + r.z * ds0_z] = float16_t(a0[off4(r, as0)]);
+    uint row1 = idx1[boff];
+    if (row1 < dn_y)
+        d1[r.x + row1 * ds1_y + r.z * ds1_z] = float16_t(a1[off4(r, as1)]);
+}
+#endif

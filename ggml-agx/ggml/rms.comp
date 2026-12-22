@@ -1,0 +1,40 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Eight subgroups share one contiguous row. Each lane retains eight
+// values, so the normalization needs only one read of the input.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=256) in;
+#ifdef SCALE_ROWS
+layout(push_constant) uniform Args { float epsilon; uint row_mask; };
+layout(binding=2) readonly buffer Gain { float weight[]; };
+#else
+layout(push_constant) uniform Args { float epsilon; };
+#endif
+layout(binding=0) readonly buffer Src { float x[]; };
+layout(binding=1) writeonly buffer Dst { float y[]; };
+shared float partial[8];
+void main() {
+    uint i=gl_LocalInvocationID.x;
+    uint start=gl_WorkGroupID.x*2048+i;
+    float a[8], sum=0.;
+    [[unroll]] for (uint j=0;j<8;j++) {
+        a[j]=x[start+256*j];
+        sum=fma(a[j],a[j],sum);
+    }
+    sum=subgroupAdd(sum);
+    if(gl_SubgroupInvocationID==0) partial[gl_SubgroupID]=sum;
+    barrier();
+    float t=partial[gl_SubgroupInvocationID & 7u];
+    sum=subgroupAdd(gl_SubgroupInvocationID<8 ? t : 0.);
+    float scale=inversesqrt(sum/2048.+epsilon);
+#ifdef SCALE_ROWS
+    uint gain=(gl_WorkGroupID.x & row_mask)*2048+i;
+    [[unroll]] for (uint j=0;j<8;j++) {
+        precise float normalized=a[j]*scale;
+        y[start+256*j]=normalized*weight[gain+256*j];
+    }
+#else
+    [[unroll]] for (uint j=0;j<8;j++) y[start+256*j]=a[j]*scale;
+#endif
+}

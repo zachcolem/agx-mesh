@@ -1,0 +1,127 @@
+# agx-runtime
+
+Part of [**agx-mesh**](../README.md), which runs one language model across several Macs on Linux.
+
+A C runtime for submitting precompiled native AGX compute kernels to Aurora
+DRM on Apple Silicon Linux. The runtime owns a private GPU VM, maps buffers,
+records command streams, submits them, and tracks completion fences.
+
+The `ggml-agx` backend is one consumer. For the complete multi-Mac build,
+start with [the build guide](../docs/BUILDING.md). For applications using the C
+API directly, follow the standalone build below.
+
+## Build
+
+Use GNU Make, a Linux C11 toolchain, and the Aurora UAPI headers pinned in
+[uapi.sha256](uapi.sha256). The build uses the Linux userspace headers for its
+target architecture.
+
+```sh
+make TARGET=g13s UAPI=/path/to/pinned/include/drm-uapi
+make TARGET=g14x UAPI=/path/to/pinned/include/drm-uapi
+make TARGET=g16s UAPI=/path/to/pinned/include/drm-uapi
+```
+
+To fetch the pinned headers into `build/uapi`, run `make fetch-uapi` explicitly.
+The fetch checks the three SHA-256 hashes before installing the headers.
+Ordinary builds use the local directory named by `UAPI`, which defaults to
+`$(OUT)/uapi`. Set `CC`, `AR`, or `CFLAGS` to choose a toolchain or compiler
+options. Set `OUT` to put the outputs in another directory.
+
+The build produces `build/<target>/libagx-runtime.a` by default. Add the
+runtime's `include/` directory to the consumer's include path, include
+`<agx-runtime/runtime.h>`, and link the archive after the consumer's object
+files. Compile the consumer with `-DBA_G13` for `g13s`, `-DBA_G14X` for `g14x`,
+or `-DBA_G16` for `g16s`. The archive, caller, and kernel data must agree on the
+target because the kernel descriptor and command layouts differ.
+
+## Runtime requirements
+
+[chips.def](chips.def) is the list the code uses. A chip that fits an existing target needs one line there.
+
+| Target | Chip | Status |
+| --- | --- | --- |
+| `g13s` | M1 Pro | Tested |
+| `g13s` | M1, M1 Max, M2 | Never run. Refused unless `AGX_ALLOW_UNVALIDATED=1` |
+| `g14x` | M2 Pro, M2 Max | Never run. Refused unless `AGX_ALLOW_UNVALIDATED=1` |
+| `g16s` | M4 Pro | Experimental. No model results published |
+| `g16s` | M4, M4 Max | Never run. Refused unless `AGX_ALLOW_UNVALIDATED=1` |
+| none | M1 Ultra, M2 Ultra, M3, M5, M6 | Always refused (contributor stubs in `src/agx.c`) |
+
+The never-run chips are listed because Mesa's source gives them the same shader
+encoding and launch packet as a target pack we can build (`g14x` adds the two
+extra `CDM_UNK_G14X` launch words used by M2 Pro and M2 Max). That is not a
+hardware test. Setting `AGX_ALLOW_UNVALIDATED=1` keeps full barriers on and,
+when the device opens, compares two small GPU programs with the CPU. **Those
+programs do not cover the model kernels.** Compare model output with a CPU run
+before trusting it, and please report what you find.
+
+M1 Ultra, M2 Ultra, M3, and M5+ remain refused; see `unsupported_chip_stubs[]`
+in [src/agx.c](src/agx.c) for what each needs from contributors (cross-die
+barrier verification for the Ultras; upstream Aurora DRM + Mesa support and a
+new target/pack for M3 and M5+).
+
+`ba_open` expects an accessible Aurora render node at `/dev/dri/renderD128`
+and a driver that supports the required VM and queue interfaces. Each context
+has a single caller. Drain the queue before reusing a recorded dispatch slot
+for a different stream. Submit only trusted offline-generated GPU code that
+matches the target. Malformed code or commands can hang the GPU.
+
+Legacy `GGML_AGX_*` environment settings for barrier selection, G13S stream
+joining, and the stop guard retain their original behavior. The archive has no
+ggml or llama.cpp dependency. Kernel compilation, pack creation, graph
+execution, and inter-device transport are handled by consumers.
+
+## Checks
+
+Run `make check TARGET=g13s UAPI=/path/to/headers` and repeat with
+`TARGET=g14x` and `TARGET=g16s` on Linux. Each checks the headers in C11 and C++17, links the
+static archive and checks invalid open arguments, then tests the command
+encoder with a fake VM and submit path. These checks require no render node.
+`make check-headers TARGET=g13s` (and `g14x` / `g16s`) also works on macOS
+without the driver headers. Run `make check-mock TARGET=g13s UAPI=/path/to/headers`
+(or `TARGET=g14x` / `TARGET=g16s`) to exercise the command encoder on macOS with the pinned
+UAPI headers.
+
+## Writing a consumer
+
+The [C API](include/agx-runtime/runtime.h) accepts a compiled kernel descriptor,
+its machine code, and dispatch arguments. A framework such as MLX would still
+need to lower its operations into kernels and manage tensor lifetimes.
+
+For a synchronous dispatch, check each call for failure before continuing.
+
+1. Call `ba_open` with the code budget in bytes and the number of dispatch
+   slots. Allow 128-byte alignment for each uploaded kernel.
+2. Use `ba_alloc` for each buffer. Assign distinct, non-overlapping GPU
+   addresses aligned to `PAGE_BYTES` starting at `BA_BUFFERS_VA`. Use the
+   returned CPU mappings to populate inputs. Keep each allocation's handle.
+3. Call `ba_upload` with a writable `ba_kernel` and the target's machine code.
+   Pass GPU addresses in `ba_args.buffers` and workgroup counts in
+   `ba_args.groups`. Record from slot zero with `ba_begin(dev, 0)` and
+   `ba_record`, then call `ba_run`. Only read the outputs after success.
+4. Release each allocation with `ba_free` and close the context with `ba_close`.
+
+The [mock tests](tests/test-runtime.c) exercise both command formats, queued
+replay, and failure handling. Their kernel bytes are test fixtures and must
+never be submitted to hardware.
+
+## Provenance
+
+This library was extracted from a larger research tree. The driver, command
+encoder and layout headers come from there. The UAPI headers are pinned by [uapi.sha256](uapi.sha256).
+
+`src/native.h`, `src/native_g14x.h`, and `src/native_m4.h` are generated GPU programs, checked in
+so that ordinary builds need no shader compiler. Their source is
+[generator/](generator), a small program that builds each kernel with Mesa's
+Asahi compiler at revision `b55088aa4ee3004f99764d6f066a40623d61b243`.
+It also contains decoder kernels from the research tree that this library
+does not use.
+
+To rebuild all three headers and compare them with the checked-in copies, run
+`make check-native` on Linux with the Mesa build packages listed in the
+[`ggml-agx` README](../ggml-agx/README.md). The first run downloads and builds part of Mesa.
+
+## License
+
+[MIT License](../LICENSE).

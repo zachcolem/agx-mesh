@@ -1,0 +1,8 @@
+{
+ "how-to": "Write a detailed, practical guide to repairing a leaking kitchen tap for someone who has never done plumbing. Cover tools, safety, each step, and common mistakes.",
+ "code": "Write a complete Python module that implements an LRU cache with time-based expiry, thread safety, and usage statistics. Include docstrings and a set of unit tests.",
+ "story": "Tell a long short story about a lighthouse keeper who discovers that the light has been answering someone. Give it a beginning, middle and end.",
+ "explainer": "Explain how a refrigerator works, from the physics of evaporation to the parts in the machine, for a curious fourteen-year-old. Use examples from everyday life.",
+ "advice": "Compare renting and buying a home for a couple in their thirties who may move within five years. Lay out the considerations on both sides and how to reason about them.",
+ "maths": "A train leaves a station at 60 km/h. Forty minutes later a second train leaves the same station on a parallel track at 90 km/h. Work out when and where it catches up, then solve the general case with symbols, check it, and discuss what changes if the second train accelerates slowly."
+}

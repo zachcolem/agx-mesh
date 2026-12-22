@@ -1,0 +1,87 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// FP32 online softmax over FP16 KV. Each SIMD group handles one query
+// and head over either the entire context or one independent range.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x=32) in;
+layout(push_constant) uniform Args {
+    uvec4 qn, qs, kn, ks, vs, mn;
+    float scale;
+    uint masked, parts;
+};
+layout(binding=0) readonly buffer Q { float q[]; };
+layout(binding=1) readonly buffer K { float16_t k[]; };
+layout(binding=2) readonly buffer V { float16_t v[]; };
+layout(binding=3) readonly buffer M { float16_t mask[]; };
+layout(binding=4) writeonly buffer D { float d[]; };
+layout(binding=5) buffer Partial { float temp[]; };
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, seq = gl_WorkGroupID.z;
+#ifdef SPLIT
+    uint part = seq % parts;
+    seq /= parts;
+    uint start = part * kn.y / parts;
+    uint end = (part + 1) * kn.y / parts;
+#else
+    uint start = 0, end = kn.y;
+#endif
+    uint row = h + qn.z * (t + qn.y * seq);
+    float peak = -1. / 0., sum = 0.;
+    float acc[HEAD/32];
+    [[unroll]] for (int j = 0; j < HEAD/32; j++) acc[j] = 0.;
+
+#ifdef MERGE
+    // Rescale each unnormalized partial to the running maximum.
+    for (uint i = 0; i < parts; i++) {
+        uint base = (row * parts + i) * (HEAD + 2);
+        float z = temp[base + HEAD + 1];
+        if (z == 0.) continue;
+        float mx = temp[base + HEAD];
+        float m = max(peak, mx);
+        float old = exp(peak - m), w = exp(mx - m);
+        sum = sum * old + w * z;
+        [[unroll]] for (int j = 0; j < HEAD/32; j++)
+            acc[j] = acc[j] * old + w * temp[base + lane + 32*j];
+        peak = m;
+    }
+#else
+    uint hk = h / (qn.z / kn.z);
+    uint qi = t * qs.y + h * qs.z + seq * qs.w;
+    uint ki = hk * ks.z + seq * ks.w;
+    uint vi = hk * vs.z + seq * vs.w;
+    uint mi = mn.x * (t + mn.y * (h % mn.z + mn.z * (seq % mn.w)));
+    float x[HEAD/32];
+    [[unroll]] for (int j = 0; j < HEAD/32; j++) x[j] = q[qi + lane + 32*j];
+    for (uint i = start; i < end; i++) {
+        float bias = masked != 0 ? float(mask[mi + i]) : 0.;
+        if (bias == -1. / 0.) continue;
+        float dotp = 0.;
+        [[unroll]] for (int j = 0; j < HEAD/32; j++)
+            dotp += x[j] * float(k[ki + i * ks.y + lane + 32*j]);
+        float score = subgroupAdd(dotp) * scale + bias;
+        float m = max(peak, score);
+        float old = exp(peak - m), w = exp(score - m);
+        sum = sum * old + w;
+        [[unroll]] for (int j = 0; j < HEAD/32; j++)
+            acc[j] = acc[j] * old + w * float(v[vi + i * vs.y + lane + 32*j]);
+        peak = m;
+    }
+#endif
+#ifdef SPLIT
+    uint base = (row * parts + part) * (HEAD + 2);
+    if (lane == 0) {
+        temp[base + HEAD] = peak;
+        temp[base + HEAD + 1] = sum;
+    }
+    [[unroll]] for (int j = 0; j < HEAD/32; j++)
+        temp[base + lane + 32*j] = acc[j];
+#else
+    [[unroll]] for (int j = 0; j < HEAD/32; j++)
+        d[row * HEAD + lane + 32*j] = sum > 0. ? acc[j] / sum : 0.;
+#endif
+}

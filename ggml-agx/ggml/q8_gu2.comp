@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT
+// Single-load (i16vec4 -> load i16, xyzw) zero-loop-barrier fused shared-expert Q8_0 gate + up + SwiGLU.
+// Supports width 4 (verify) and width 1 (draft) with K_SPLIT=2 (1 end barrier only).
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef COLS
+#define COLS 4
+#endif
+#ifndef K_SPLIT
+#define K_SPLIT 2
+#endif
+layout(local_size_x = 32 * K_SPLIT) in;
+
+struct Q8Block {
+    uint16_t d;
+    i16vec4 q4[4];
+};
+layout(scalar, binding = 0) readonly buffer GateW { Q8Block bg[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(scalar, binding = 3) readonly buffer UpW   { Q8Block bu[]; };
+layout(push_constant) uniform Shape { uint k, sa, sb, n; } p;
+
+shared float sh_g[K_SPLIT][ROWS * COLS];
+shared float sh_u[K_SPLIT][ROWS * COLS];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint sg = gl_LocalInvocationID.x >> 5;
+    uint row = gl_WorkGroupID.x * uint(ROWS);
+    const uint width = 2048u;
+    const uint bpr = 64u;
+    uint qi = lane & 3u;
+    uint qidx = qi * 2u;
+    uint b_start = (lane >> 2) + sg * 8u;
+    const uint b_step = 8u * uint(K_SPLIT);
+
+    float gacc[ROWS * COLS], uacc[ROWS * COLS];
+    [[unroll]] for (uint i = 0; i < ROWS * COLS; ++i) { gacc[i] = 0.0; uacc[i] = 0.0; }
+
+    [[dont_unroll]] for (uint b = b_start; b < bpr; b += b_step) {
+        uint col4 = b * 8u + qidx;
+#ifdef USE_HFMA
+        f16vec4 x0[COLS], x1[COLS];
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            uint pos = c * (width / 4u) + col4;
+            x0[c] = f16vec4(x[pos]);
+            x1[c] = f16vec4(x[pos + 1u]);
+        }
+#else
+        vec4 x0[COLS], x1[COLS];
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            uint pos = c * (width / 4u) + col4;
+            x0[c] = x[pos];
+            x1[c] = x[pos + 1u];
+        }
+#endif
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            uint bi = (row + r) * bpr + b;
+            // --- GATE ---
+            {
+                float d = unpackHalf2x16(uint(bg[bi].d)).x;
+                i16vec4 qw = bg[bi].q4[qi];
+                i8vec4 a8 = i8vec4(int8_t(qw.x), int8_t(qw.x >> 8), int8_t(qw.y), int8_t(qw.y >> 8));
+                i8vec4 b8 = i8vec4(int8_t(qw.z), int8_t(qw.z >> 8), int8_t(qw.w), int8_t(qw.w >> 8));
+#ifdef USE_HFMA
+                f16vec4 a = f16vec4(a8), b0 = f16vec4(b8);
+                [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                    float16_t s0 = fma(x0[c].w, a.w, fma(x0[c].z, a.z, fma(x0[c].y, a.y, x0[c].x * a.x)));
+                    float16_t s1 = fma(x1[c].w, b0.w, fma(x1[c].z, b0.z, fma(x1[c].y, b0.y, x1[c].x * b0.x)));
+                    gacc[r * COLS + c] = fma(d, float(s0 + s1), gacc[r * COLS + c]);
+                }
+#else
+                vec4 a = vec4(a8), b0 = vec4(b8);
+                [[unroll]] for (uint c = 0; c < COLS; ++c)
+                    gacc[r * COLS + c] = fma(d, dot(x0[c], a) + dot(x1[c], b0), gacc[r * COLS + c]);
+#endif
+            }
+            // --- UP ---
+            {
+                float d = unpackHalf2x16(uint(bu[bi].d)).x;
+                i16vec4 qw = bu[bi].q4[qi];
+                i8vec4 a8 = i8vec4(int8_t(qw.x), int8_t(qw.x >> 8), int8_t(qw.y), int8_t(qw.y >> 8));
+                i8vec4 b8 = i8vec4(int8_t(qw.z), int8_t(qw.z >> 8), int8_t(qw.w), int8_t(qw.w >> 8));
+#ifdef USE_HFMA
+                f16vec4 a = f16vec4(a8), b0 = f16vec4(b8);
+                [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                    float16_t s0 = fma(x0[c].w, a.w, fma(x0[c].z, a.z, fma(x0[c].y, a.y, x0[c].x * a.x)));
+                    float16_t s1 = fma(x1[c].w, b0.w, fma(x1[c].z, b0.z, fma(x1[c].y, b0.y, x1[c].x * b0.x)));
+                    uacc[r * COLS + c] = fma(d, float(s0 + s1), uacc[r * COLS + c]);
+                }
+#else
+                vec4 a = vec4(a8), b0 = vec4(b8);
+                [[unroll]] for (uint c = 0; c < COLS; ++c)
+                    uacc[r * COLS + c] = fma(d, dot(x0[c], a) + dot(x1[c], b0), uacc[r * COLS + c]);
+#endif
+            }
+        }
+    }
+
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float sgv = subgroupAdd(gacc[r * COLS + c]);
+            float suv = subgroupAdd(uacc[r * COLS + c]);
+            if (lane == 0u) { sh_g[sg][r * COLS + c] = sgv; sh_u[sg][r * COLS + c] = suv; }
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationID.x < uint(ROWS * COLS)) {
+        uint idx = gl_LocalInvocationID.x;
+        float gv = sh_g[0][idx], uv = sh_u[0][idx];
+        [[unroll]] for (uint s = 1; s < K_SPLIT; ++s) { gv += sh_g[s][idx]; uv += sh_u[s][idx]; }
+        uint r = idx / uint(COLS), c = idx % uint(COLS);
+        precise float silu = gv / (1.0 + exp(-gv));
+        y[c * p.n + row + r] = silu * uv;
+    }
+}

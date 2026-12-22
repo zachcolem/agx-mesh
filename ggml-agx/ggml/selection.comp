@@ -1,0 +1,48 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Bitonic top-k for wide score rows. The key is (score descending,
+// index ascending), including when all remaining scores are -infinity.
+layout(local_size_x=256) in;
+layout(push_constant) uniform Args {
+    uint width, keep;
+};
+layout(binding=0) readonly buffer Source { float values[]; };
+layout(binding=1) writeonly buffer Dest { uint indices[]; };
+shared float scores[4096];
+shared uint order[4096];
+
+void main() {
+    uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint size = width <= 256 ? 256 : width <= 512 ? 512 :
+                width <= 1024 ? 1024 : width <= 2048 ? 2048 : 4096;
+    // Carry only the best k forward. This also covers the 4160-element
+    // padded pool at 16K context without exceeding 32 KiB shared memory.
+    uint consumed=0, retained=0;
+    while (consumed < width) {
+        for(uint i=retained+tid; i<size; i+=256) {
+            uint j = consumed + i - retained;
+            float v = j < width ? values[row*width+j] : -1./0.;
+            scores[i] = isnan(v) ? -1./0. : v;
+            order[i] = j;
+        }
+        barrier();
+        for (uint span=2; span<=size; span*=2) {
+            for (uint d=span/2; d>0; d/=2) {
+                for (uint pair=tid; pair<size/2; pair+=256) {
+                    uint i = 2*pair - (pair & (d-1)), j=i+d;
+                    float a=scores[i], b=scores[j];
+                    uint u=order[i], v=order[j];
+                    bool before = a>b || (a==b && u<v);
+                    if (before == ((i & span) != 0)) {
+                        scores[i]=b; scores[j]=a;
+                        order[i]=v; order[j]=u;
+                    }
+                }
+                barrier();
+            }
+        }
+        consumed += size-retained;
+        retained=keep;
+    }
+    for (uint i=tid; i<keep; i+=256) indices[row*keep+i]=order[i];
+}

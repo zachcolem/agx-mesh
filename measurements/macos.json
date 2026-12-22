@@ -1,0 +1,126 @@
+{
+ "note": "One M1 Pro (32 GB) under macOS, 2026-12-22, and the website task. Tokens per second unless named otherwise.",
+ "qwen4_six_prompts": {
+  "llama.cpp build 13548, Metal, no drafting": {
+   "how-to": 29.85,
+   "code": 29.84,
+   "story": 29.86,
+   "explainer": 29.87,
+   "advice": 29.84,
+   "maths": 29.83
+  },
+  "llama.cpp build 13548, Metal, 3 draft tokens": {
+   "how-to": 29.56,
+   "code": 37.41,
+   "story": 27.23,
+   "explainer": 33.93,
+   "advice": 30.83,
+   "maths": 44.1
+  },
+  "oMLX 0.8.8, oQ4e file, no drafting": {
+   "how-to": 39.86,
+   "code": 40.2,
+   "story": 40.26,
+   "explainer": 40.32,
+   "advice": 40.35,
+   "maths": 40.41
+  }
+ },
+ "muse_opening_prompt": {
+  "llama.cpp Metal, Q4_K_M": [
+   6.01,
+   6.01,
+   6.01
+  ],
+  "MLX 4-bit (mlx-vlm 0.8.5)": [
+   10.45,
+   10.45,
+   10.45
+  ]
+ },
+ "qwen36_4bit_mlx_six_prompts": [
+  53.1,
+  53.22,
+  53.26,
+  53.24,
+  53.23,
+  53.18
+ ],
+ "qwen36_q8_one_mac": "did not finish loading in 20 minutes (llama.cpp, all layers on the GPU)",
+ "website_task": {
+  "two Macs, ours, 3 draft tokens": {
+   "seconds": 498.2,
+   "tokens": 20362,
+   "tok_s": 44.5,
+   "compactions": 0
+  },
+  "one Mac, macOS, oMLX": {
+   "seconds": 537.9,
+   "tokens": 17361,
+   "tok_s": 33.0,
+   "compactions": 0
+  },
+  "one Mac, macOS, llama.cpp, 3 draft tokens": {
+   "seconds": 619.6,
+   "tokens": 24499,
+   "tok_s": 42.3,
+   "compactions": 1
+  }
+ },
+ "link_4kib_median_us": {
+  "tcp_round_trip": [
+   266.2,
+   266.2,
+   266.2
+  ],
+  "tcp_round_trip_min": [
+   134.7,
+   133.0,
+   132.2
+  ],
+  "boltlink_round_trip": [
+   15.8,
+   15.8,
+   16.0
+  ],
+  "tcp_exchange": [
+   123.0,
+   130.8,
+   124.6
+  ],
+  "boltlink_exchange": [
+   10.6,
+   10.6,
+   10.7
+  ],
+  "tcp_round_trip_earlier_session": [
+   139.3,
+   140.3
+  ]
+ },
+ "linux_this_project": {
+  "qwen4 six prompts, one Mac, no drafting": {
+   "how-to": 24.29,
+   "code": 24.35,
+   "story": 24.38,
+   "explainer": 24.41,
+   "advice": 24.38,
+   "maths": 24.54
+  },
+  "muse opening prompt, one Mac": [
+   6.1,
+   6.12,
+   6.12
+  ],
+  "muse opening prompt, two Macs": [
+   10.08,
+   10.1,
+   10.1
+  ],
+  "qwen3.6 Q8_0 long prompt, two Macs": [
+   36.34,
+   36.2,
+   36.52
+  ]
+ }
+}

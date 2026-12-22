@@ -1,0 +1,166 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// GPU side of the GPU-direct tensor-parallel reduction (comm_direct.cpp).
+// One reduction is four launches on the ordered queue:
+//   comm_copy  tensor -> transmit slot
+//   comm_mark  tell the host the slot is written
+//   comm_wait  poll the doorbell the host rings after the cable exchange
+//   comm_add   tensor += receive slot
+// The word offsets and push block below are mirrored by comm_direct.h
+// (BD_* constants) and by the mock kernels in test_comm_direct_mock.cpp.
+layout(local_size_x=32) in;
+layout(push_constant) uniform Args {
+    uint count;  // copy, add: elements
+    uint flags;  // bit 0: this rank contributes zeros; bit 1: check mode
+    uint seq;    // 1-based sequence number of this exchange
+    uint lines;  // wait: doorbell lines to poll, at most 128
+    uvec4 pause; // wait: idle iterations after the first miss, growth shift, most per miss,
+                 // idle iterations without a host heartbeat before giving up (0: never)
+};
+
+// Control page, in 32-bit words. GPU-written words sit on their own 128-byte
+// lines, away from the two constants the host writes once at start.
+#define C_OUT_SEQ 0
+#define C_FAIL 32
+#define C_FAIL_SEQ 33
+#define C_SPINS 64
+#define C_SCRATCH 96
+#define C_HOT 128
+#define C_ZERO 129
+#define FAIL_WAIT 1u
+#define FAIL_STALE 2u
+#define FAIL_ABORT 4u
+#define FAIL_DEAD 8u
+// A transmit slot holds this NaN until comm_copy has written it (the host
+// waits for the last one to go). A tensor value with the same bits is sent as
+// the plain quiet NaN instead.
+#define EMPTY 0x7fc0deadu
+// DATA=coherent builds the comm_copy_c and comm_add_c variants, whose slot
+// accesses carry the same coherent bit as the control accesses.
+#ifndef DATA
+#define DATA
+#endif
+// All ones, or zero when this rank contributes zeros. The tensor is then
+// still loaded and masked: a select between a load and a constant would be
+// compiled to a load from address zero.
+#define KEEP ((flags&1u)-1u)
+
+#if defined(COMM_COPY)
+layout(binding=0) readonly buffer Src { uint a[]; };
+layout(binding=1) DATA writeonly buffer Tx { uint d[]; };
+layout(binding=2) volatile buffer Ctrl { uint w[]; };
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=count)return;
+    // After a failure the queue runs on without waiting; its slots may still
+    // be on the cable, and nothing computed from here on may be sent.
+    if(w[C_FAIL]!=0u)return;
+    uint v=a[i]&KEEP;
+    d[i]=v==EMPTY?0x7fc00000u:v;
+}
+
+#elif defined(COMM_MARK)
+layout(binding=0) volatile buffer Ctrl { uint w[]; };
+void main(){
+    if(gl_GlobalInvocationID.x==0u)w[C_OUT_SEQ]=seq;
+}
+
+#elif defined(COMM_WAIT)
+// What keeps the doorbell load inside the loop:
+//  - both blocks are `volatile` and written by this shader, so the compiler
+//    may neither assume their contents are stable nor reorder the loads;
+//  - every poll reads a different address (line k of the set), and that
+//    address also depends on a word loaded from the control page, which is
+//    zero at run time but unknown at compile time;
+//  - the idle loop loads a control word on every iteration and stores the sum,
+//    so it cannot be folded to a constant delay of zero.
+// A fresh 128-byte line per poll is required by the hardware as well: the
+// GPU does not see a host store to a line it already holds.
+layout(binding=0) volatile buffer Ctrl { uint w[]; };
+layout(binding=1) volatile buffer Bell { uint bell[]; };
+void main(){
+    if(gl_GlobalInvocationID.x!=0u)return;
+    // After one failure every later wait returns at once so the queue drains.
+    if(w[C_FAIL]!=0u)return;
+    // The idle count grows by n>>shift after every miss, up to a cap: the wait
+    // is never more than that fraction late for the ring, and the whole budget
+    // is long enough for a peer whose own kernels are still running.
+    //
+    // Heartbeat: word 1 of every doorbell line carries a counter the host
+    // advances every few milliseconds for as long as its process lives
+    // (comm_direct.cpp, beat_thread). It is read from the same fresh line as
+    // the doorbell. While it keeps changing the wait runs its whole budget, as
+    // before. When it has not changed for pause.w idle iterations the host is
+    // gone (SIGKILL, out of memory): nobody will ring, and the kernel driver
+    // unmaps this queue's memory 5 s after the process died, so give up now.
+    uint k=0u,v=0u,n=pause.x,beat=0u,still=0u;
+    bool dead=false;
+    for(;k<lines;k++){
+        uint at=k*32u+w[C_ZERO];
+        v=bell[at];
+        // The host rings seq, or a later value to release every waiter.
+        if(v-seq<0x40000000u)break;
+        uint h=bell[at+1u];
+        if(k==0u||h!=beat){beat=h;still=0u;}
+        else if(pause.w!=0u&&still>=pause.w){dead=true;break;}
+        uint acc=0u;
+        for(uint j=0u;j<n;j++)acc+=w[C_HOT];
+        w[C_SCRATCH]=acc;
+        still+=n;
+        n=min(n+(n>>pause.y),pause.z);
+    }
+    w[C_SPINS]=k;
+    if(dead){
+        w[C_FAIL_SEQ]=seq;
+        w[C_FAIL]=FAIL_DEAD;
+    }else if(k>=lines){
+        w[C_FAIL_SEQ]=seq;
+        w[C_FAIL]=FAIL_WAIT;
+    }else if(v!=seq){
+        // Released by a host that gave up: its exchanges may still be on the
+        // cable, so the kernels behind this one must leave the slots alone.
+        // Only a store made here reaches them (the host cannot set the word:
+        // this GPU already holds its line).
+        w[C_FAIL_SEQ]=seq;
+        w[C_FAIL]=FAIL_ABORT;
+    }
+}
+
+#elif defined(COMM_EVICT)
+// Experiment (GGML_AGX_COMM_EVICT_KB): between comm_mark and comm_wait of a one-submission reduction, touch
+// `count` fresh 128-byte lines of a private buffer, to learn whether cache pressure makes the mark and the
+// transmit slot visible to the host without ending the GPU job.
+layout(binding=0) buffer Pad { uint s[]; };
+layout(binding=1) volatile buffer Ctrl { uint w[]; };
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=count)return;
+    uint at=i*32u+w[C_ZERO];
+    uint v=s[at];
+#ifdef EVICT_WRITE
+    s[at]=v+seq;
+#else
+    if(v==0x5eedf00du)w[C_SCRATCH]=v;
+#endif
+}
+
+#elif defined(COMM_ADD)
+layout(binding=0) DATA readonly buffer Rx { float r[]; };
+layout(binding=1) buffer Dst { uint d[]; };
+layout(binding=2) volatile buffer Ctrl { uint w[]; };
+layout(binding=3) DATA readonly buffer Head { uint h[]; };
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    // After a failure the receive slot may still be on the cable.
+    if(w[C_FAIL]!=0u)return;
+    // Check mode: the frame before the payload carries the sequence number.
+    // The host verified it; a different value here means this GPU read a
+    // stale copy of the receive slot.
+    if(i==0u&&(flags&2u)!=0u&&h[1]!=seq){
+        w[C_FAIL_SEQ]=seq;
+        w[C_FAIL]=w[C_FAIL]|FAIL_STALE;
+    }
+    if(i>=count)return;
+    d[i]=floatBitsToUint(uintBitsToFloat(d[i]&KEEP)+r[i]);
+}
+#endif

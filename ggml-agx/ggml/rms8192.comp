@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: MIT
+// Fast 256-thread vec4 RMS_NORM for k == 8192 (MTP draft input norm, 1 or 4 rows).
+// Replaces 32-lane serial reduce (~122 us net -> ~8 us net per launch, 0 DRAM re-reads).
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Args { uint eps_bits; };
+layout(binding = 0, std430) readonly  buffer In  { vec4 a[]; };
+layout(binding = 1, std430) writeonly buffer Out { vec4 d[]; };
+
+shared float sh[8];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint base = row * 2048u + tid;
+
+    vec4 v[8];
+    float sum = 0.0;
+    [[unroll]] for (uint j = 0; j < 8u; ++j) {
+        vec4 x = a[base + j * 256u];
+        v[j] = x;
+        sum = fma(x.x, x.x, fma(x.y, x.y, fma(x.z, x.z, fma(x.w, x.w, sum))));
+    }
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u)
+        sh[gl_SubgroupID] = sum;
+    barrier();
+    float tot = subgroupAdd(gl_SubgroupInvocationID < 8u ? sh[gl_SubgroupInvocationID] : 0.0);
+    float s = inversesqrt(tot / 8192.0 + uintBitsToFloat(eps_bits));
+    [[unroll]] for (uint j = 0; j < 8u; ++j)
+        d[base + j * 256u] = v[j] * s;
+}

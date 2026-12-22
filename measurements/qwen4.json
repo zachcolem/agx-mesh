@@ -1,0 +1,865 @@
+{
+ "build": {
+  "measured": "2026-12-22",
+  "kernel_pack_sha256": "d0e1318549aca1ee9a767878dbbd857f56a7edd6334336e9b15875de75f46ba8",
+  "note": "Built before agx-runtime and ggml-agx were merged into agx-mesh."
+ },
+ "plugin_sha256": "7c2c7d562012465ebe2a2f2c9b96aef42878ad5b09137a30daa418d73621420d",
+ "speed": [
+  {
+   "setup": "two Macs, release, 3 draft tokens",
+   "six_prompts": [
+    {
+     "prompt": "how-to",
+     "prompt_tokens": 54,
+     "prompt_ms": 1523.9,
+     "generated": 1024,
+     "decode_ms": 30527.9,
+     "decode_tok_s": 33.51,
+     "draft_proposed": 1498,
+     "draft_accepted": 522
+    },
+    {
+     "prompt": "code",
+     "prompt_tokens": 55,
+     "prompt_ms": 1507.7,
+     "generated": 1024,
+     "decode_ms": 21681.9,
+     "decode_tok_s": 47.18,
+     "draft_proposed": 1062,
+     "draft_accepted": 668
+    },
+    {
+     "prompt": "story",
+     "prompt_tokens": 51,
+     "prompt_ms": 1474.6,
+     "generated": 1024,
+     "decode_ms": 30267.8,
+     "decode_tok_s": 33.8,
+     "draft_proposed": 1501,
+     "draft_accepted": 522
+    },
+    {
+     "prompt": "explainer",
+     "prompt_tokens": 55,
+     "prompt_ms": 1428.1,
+     "generated": 1024,
+     "decode_ms": 27472.9,
+     "decode_tok_s": 37.24,
+     "draft_proposed": 1367,
+     "draft_accepted": 566
+    },
+    {
+     "prompt": "advice",
+     "prompt_tokens": 57,
+     "prompt_ms": 1537.5,
+     "generated": 1024,
+     "decode_ms": 25730.6,
+     "decode_tok_s": 39.76,
+     "draft_proposed": 1282,
+     "draft_accepted": 595
+    },
+    {
+     "prompt": "maths",
+     "prompt_tokens": 87,
+     "prompt_ms": 1826.5,
+     "generated": 1024,
+     "decode_ms": 19531.7,
+     "decode_tok_s": 52.38,
+     "draft_proposed": 981,
+     "draft_accepted": 696
+    }
+   ],
+   "six_prompts_overall_tok_s": 39.58,
+   "one_long_prompt": [
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 11595.5,
+     "generated": 1024,
+     "decode_ms": 19302.7,
+     "decode_tok_s": 53.0,
+     "draft_proposed": 923,
+     "draft_accepted": 715
+    },
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 11476.2,
+     "generated": 1024,
+     "decode_ms": 18171.1,
+     "decode_tok_s": 56.3,
+     "draft_proposed": 923,
+     "draft_accepted": 715
+    },
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 10939.1,
+     "generated": 1024,
+     "decode_ms": 18243.9,
+     "decode_tok_s": 56.07,
+     "draft_proposed": 923,
+     "draft_accepted": 715
+    }
+   ]
+  },
+  {
+   "setup": "two Macs, release, no drafting",
+   "six_prompts": [
+    {
+     "prompt": "how-to",
+     "prompt_tokens": 54,
+     "prompt_ms": 1331.9,
+     "generated": 1024,
+     "decode_ms": 29498.7,
+     "decode_tok_s": 34.68,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt": "code",
+     "prompt_tokens": 55,
+     "prompt_ms": 1334.8,
+     "generated": 1024,
+     "decode_ms": 29376.4,
+     "decode_tok_s": 34.82,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt": "story",
+     "prompt_tokens": 51,
+     "prompt_ms": 1300.5,
+     "generated": 1024,
+     "decode_ms": 29718.3,
+     "decode_tok_s": 34.42,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt": "explainer",
+     "prompt_tokens": 55,
+     "prompt_ms": 1243.0,
+     "generated": 1024,
+     "decode_ms": 29376.6,
+     "decode_tok_s": 34.82,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt": "advice",
+     "prompt_tokens": 57,
+     "prompt_ms": 1352.4,
+     "generated": 1024,
+     "decode_ms": 29418.5,
+     "decode_tok_s": 34.77,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt": "maths",
+     "prompt_tokens": 87,
+     "prompt_ms": 1567.3,
+     "generated": 1024,
+     "decode_ms": 29382.3,
+     "decode_tok_s": 34.82,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    }
+   ],
+   "six_prompts_overall_tok_s": 34.76,
+   "one_long_prompt": [
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 10229.5,
+     "generated": 1024,
+     "decode_ms": 29576.0,
+     "decode_tok_s": 34.59,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 9785.7,
+     "generated": 1024,
+     "decode_ms": 29273.4,
+     "decode_tok_s": 34.95,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 9741.1,
+     "generated": 1024,
+     "decode_ms": 29042.2,
+     "decode_tok_s": 35.22,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    }
+   ]
+  },
+  {
+   "setup": "one Mac, release, 3 draft tokens",
+   "six_prompts": [
+    {
+     "prompt": "how-to",
+     "prompt_tokens": 54,
+     "prompt_ms": 1214.1,
+     "generated": 1024,
+     "decode_ms": 40611.2,
+     "decode_tok_s": 25.19,
+     "draft_proposed": 1457,
+     "draft_accepted": 537
+    },
+    {
+     "prompt": "code",
+     "prompt_tokens": 55,
+     "prompt_ms": 1217.6,
+     "generated": 1024,
+     "decode_ms": 30991.0,
+     "decode_tok_s": 33.01,
+     "draft_proposed": 1113,
+     "draft_accepted": 651
+    },
+    {
+     "prompt": "story",
+     "prompt_tokens": 51,
+     "prompt_ms": 1130.4,
+     "generated": 1024,
+     "decode_ms": 41161.8,
+     "decode_tok_s": 24.85,
+     "draft_proposed": 1487,
+     "draft_accepted": 526
+    },
+    {
+     "prompt": "explainer",
+     "prompt_tokens": 55,
+     "prompt_ms": 1209.5,
+     "generated": 1024,
+     "decode_ms": 35342.3,
+     "decode_tok_s": 28.95,
+     "draft_proposed": 1274,
+     "draft_accepted": 598
+    },
+    {
+     "prompt": "advice",
+     "prompt_tokens": 57,
+     "prompt_ms": 1249.2,
+     "generated": 1024,
+     "decode_ms": 32621.3,
+     "decode_tok_s": 31.36,
+     "draft_proposed": 1179,
+     "draft_accepted": 629
+    },
+    {
+     "prompt": "maths",
+     "prompt_tokens": 87,
+     "prompt_ms": 1544.8,
+     "generated": 1024,
+     "decode_ms": 27975.4,
+     "decode_tok_s": 36.57,
+     "draft_proposed": 1014,
+     "draft_accepted": 684
+    }
+   ],
+   "six_prompts_overall_tok_s": 29.44,
+   "one_long_prompt": [
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 12311.8,
+     "generated": 1024,
+     "decode_ms": 24496.0,
+     "decode_tok_s": 41.76,
+     "draft_proposed": 852,
+     "draft_accepted": 738
+    },
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 11845.3,
+     "generated": 1024,
+     "decode_ms": 23905.2,
+     "decode_tok_s": 42.79,
+     "draft_proposed": 852,
+     "draft_accepted": 738
+    },
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 11857.8,
+     "generated": 1024,
+     "decode_ms": 23928.7,
+     "decode_tok_s": 42.75,
+     "draft_proposed": 852,
+     "draft_accepted": 738
+    }
+   ]
+  },
+  {
+   "setup": "one Mac, release, no drafting",
+   "one_long_prompt": [
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 12004.4,
+     "generated": 1024,
+     "decode_ms": 41790.4,
+     "decode_tok_s": 24.48,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 11250.5,
+     "generated": 1024,
+     "decode_ms": 41136.3,
+     "decode_tok_s": 24.87,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt_tokens": 2387,
+     "prompt_ms": 11247.3,
+     "generated": 1024,
+     "decode_ms": 41119.1,
+     "decode_tok_s": 24.88,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    }
+   ]
+  },
+  {
+   "setup": "two Macs, stock Vulkan over TCP, 3 draft tokens",
+   "six_prompts": [
+    {
+     "prompt": "how-to",
+     "prompt_tokens": 54,
+     "prompt_ms": 2309.1,
+     "generated": 1024,
+     "decode_ms": 80304.2,
+     "decode_tok_s": 12.74,
+     "draft_proposed": 1415,
+     "draft_accepted": 550
+    },
+    {
+     "prompt": "code",
+     "prompt_tokens": 55,
+     "prompt_ms": 2224.6,
+     "generated": 1024,
+     "decode_ms": 65841.4,
+     "decode_tok_s": 15.54,
+     "draft_proposed": 1174,
+     "draft_accepted": 631
+    },
+    {
+     "prompt": "story",
+     "prompt_tokens": 51,
+     "prompt_ms": 2266.7,
+     "generated": 1024,
+     "decode_ms": 82728.2,
+     "decode_tok_s": 12.37,
+     "draft_proposed": 1479,
+     "draft_accepted": 529
+    },
+    {
+     "prompt": "explainer",
+     "prompt_tokens": 55,
+     "prompt_ms": 2069.5,
+     "generated": 1024,
+     "decode_ms": 72584.5,
+     "decode_tok_s": 14.09,
+     "draft_proposed": 1290,
+     "draft_accepted": 592
+    },
+    {
+     "prompt": "advice",
+     "prompt_tokens": 57,
+     "prompt_ms": 2309.9,
+     "generated": 1024,
+     "decode_ms": 74125.9,
+     "decode_tok_s": 13.8,
+     "draft_proposed": 1339,
+     "draft_accepted": 576
+    },
+    {
+     "prompt": "maths",
+     "prompt_tokens": 87,
+     "prompt_ms": 2529.6,
+     "generated": 1024,
+     "decode_ms": 57520.3,
+     "decode_tok_s": 17.79,
+     "draft_proposed": 1007,
+     "draft_accepted": 686
+    }
+   ],
+   "six_prompts_overall_tok_s": 14.19
+  },
+  {
+   "setup": "two Macs, stock Vulkan over TCP, no drafting",
+   "six_prompts": [
+    {
+     "prompt": "how-to",
+     "prompt_tokens": 54,
+     "prompt_ms": 2094.3,
+     "generated": 1024,
+     "decode_ms": 53529.6,
+     "decode_tok_s": 19.11,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt": "code",
+     "prompt_tokens": 55,
+     "prompt_ms": 2077.1,
+     "generated": 1024,
+     "decode_ms": 53216.8,
+     "decode_tok_s": 19.22,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt": "story",
+     "prompt_tokens": 51,
+     "prompt_ms": 2114.1,
+     "generated": 1024,
+     "decode_ms": 53454.7,
+     "decode_tok_s": 19.14,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt": "explainer",
+     "prompt_tokens": 55,
+     "prompt_ms": 1832.7,
+     "generated": 1024,
+     "decode_ms": 53494.3,
+     "decode_tok_s": 19.12,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt": "advice",
+     "prompt_tokens": 57,
+     "prompt_ms": 2104.4,
+     "generated": 1024,
+     "decode_ms": 53409.4,
+     "decode_tok_s": 19.15,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt": "maths",
+     "prompt_tokens": 87,
+     "prompt_ms": 2293.4,
+     "generated": 1024,
+     "decode_ms": 53179.5,
+     "decode_tok_s": 19.24,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    }
+   ],
+   "six_prompts_overall_tok_s": 19.18
+  }
+ ],
+ "other_models": [
+  {
+   "model": "Muse Glimmer 1.5 30B Q4_K_M",
+   "setup": "two Macs, release, no drafting",
+   "one_long_prompt": [
+    {
+     "prompt_tokens": 1583,
+     "prompt_ms": 29827.9,
+     "generated": 1024,
+     "decode_ms": 101467.9,
+     "decode_tok_s": 10.08,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt_tokens": 1583,
+     "prompt_ms": 29255.2,
+     "generated": 1024,
+     "decode_ms": 101241.9,
+     "decode_tok_s": 10.1,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt_tokens": 1583,
+     "prompt_ms": 29568.7,
+     "generated": 1024,
+     "decode_ms": 101293.2,
+     "decode_tok_s": 10.1,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    }
+   ]
+  },
+  {
+   "model": "Qwen3.6-35B-A3B Q8_0",
+   "setup": "two Macs, release, no drafting",
+   "one_long_prompt": [
+    {
+     "prompt_tokens": 2375,
+     "prompt_ms": 19619.0,
+     "generated": 1024,
+     "decode_ms": 28151.3,
+     "decode_tok_s": 36.34,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt_tokens": 2375,
+     "prompt_ms": 19167.6,
+     "generated": 1024,
+     "decode_ms": 28257.3,
+     "decode_tok_s": 36.2,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt_tokens": 2375,
+     "prompt_ms": 19384.2,
+     "generated": 1024,
+     "decode_ms": 28011.1,
+     "decode_tok_s": 36.52,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    }
+   ]
+  },
+  {
+   "model": "Llama 3.3 70B Q4_K_M",
+   "setup": "two Macs, release, no drafting",
+   "one_long_prompt": [
+    {
+     "prompt_tokens": 2287,
+     "prompt_ms": 115654.5,
+     "generated": 1024,
+     "decode_ms": 189494.3,
+     "decode_tok_s": 5.4,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    },
+    {
+     "prompt_tokens": 2287,
+     "prompt_ms": 115403.2,
+     "generated": 1024,
+     "decode_ms": 189484.6,
+     "decode_tok_s": 5.4,
+     "draft_proposed": 0,
+     "draft_accepted": 0
+    }
+   ]
+  }
+ ],
+ "accuracy": [
+  {
+   "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+   "batch": 4,
+   "stack": "stock",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.031719,
+   "kld_err": 0.001383,
+   "top1_pct": 90.882,
+   "top1_err": 0.451,
+   "ln_ppl_ratio": 0.003149,
+   "ln_ppl_err": 0.005662
+  },
+  {
+   "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+   "batch": 4,
+   "stack": "release",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.029555,
+   "kld_err": 0.001051,
+   "top1_pct": 91.103,
+   "top1_err": 0.446,
+   "ln_ppl_ratio": 0.0014,
+   "ln_ppl_err": 0.00539
+  },
+  {
+   "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+   "batch": 1,
+   "stack": "stock",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.031547,
+   "kld_err": 0.001358,
+   "top1_pct": 90.735,
+   "top1_err": 0.454,
+   "ln_ppl_ratio": 0.000603,
+   "ln_ppl_err": 0.005335
+  },
+  {
+   "model": "Qwen4-35B-A3B UD-Q4_K_XL",
+   "batch": 1,
+   "stack": "release",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.032465,
+   "kld_err": 0.001546,
+   "top1_pct": 90.956,
+   "top1_err": 0.449,
+   "ln_ppl_ratio": 0.002613,
+   "ln_ppl_err": 0.005733
+  },
+  {
+   "model": "Muse Glimmer 1.5 30B Q4_K_M",
+   "batch": 512,
+   "stack": "stock",
+   "chunks": 8,
+   "positions": 2040,
+   "kld": 0.005702,
+   "kld_err": 0.000184,
+   "top1_pct": 97.059,
+   "top1_err": 0.374,
+   "ln_ppl_ratio": 0.003375,
+   "ln_ppl_err": 0.003492
+  },
+  {
+   "model": "Muse Glimmer 1.5 30B Q4_K_M",
+   "batch": 512,
+   "stack": "release",
+   "chunks": 8,
+   "positions": 2040,
+   "kld": 0.0021,
+   "kld_err": 8.9e-05,
+   "top1_pct": 98.088,
+   "top1_err": 0.303,
+   "ln_ppl_ratio": 0.00172,
+   "ln_ppl_err": 0.002739
+  },
+  {
+   "model": "Muse Glimmer 1.5 30B Q4_K_M",
+   "batch": 1,
+   "stack": "stock",
+   "chunks": 8,
+   "positions": 2040,
+   "kld": 0.002126,
+   "kld_err": 9e-05,
+   "top1_pct": 97.99,
+   "top1_err": 0.311,
+   "ln_ppl_ratio": 0.001745,
+   "ln_ppl_err": 0.002758
+  },
+  {
+   "model": "Muse Glimmer 1.5 30B Q4_K_M",
+   "batch": 1,
+   "stack": "release",
+   "chunks": 8,
+   "positions": 2040,
+   "kld": 0.002105,
+   "kld_err": 8.9e-05,
+   "top1_pct": 98.039,
+   "top1_err": 0.307,
+   "ln_ppl_ratio": 0.001727,
+   "ln_ppl_err": 0.002745
+  },
+  {
+   "model": "Muse Glimmer 1.5 30B Q8_0",
+   "batch": 512,
+   "stack": "stock",
+   "chunks": 8,
+   "positions": 2040,
+   "kld": 0.004546,
+   "kld_err": 0.000202,
+   "top1_pct": 96.716,
+   "top1_err": 0.395,
+   "ln_ppl_ratio": 0.00235,
+   "ln_ppl_err": 0.003218
+  },
+  {
+   "model": "Muse Glimmer 1.5 30B Q8_0",
+   "batch": 512,
+   "stack": "release",
+   "chunks": 8,
+   "positions": 2040,
+   "kld": 0.000833,
+   "kld_err": 5.5e-05,
+   "top1_pct": 98.725,
+   "top1_err": 0.248,
+   "ln_ppl_ratio": 0.001546,
+   "ln_ppl_err": 0.002226
+  },
+  {
+   "model": "Muse Glimmer 1.5 30B Q8_0",
+   "batch": 1,
+   "stack": "stock",
+   "chunks": 8,
+   "positions": 2040,
+   "kld": 0.000827,
+   "kld_err": 5.5e-05,
+   "top1_pct": 98.725,
+   "top1_err": 0.248,
+   "ln_ppl_ratio": 0.001579,
+   "ln_ppl_err": 0.002225
+  },
+  {
+   "model": "Muse Glimmer 1.5 30B Q8_0",
+   "batch": 1,
+   "stack": "release",
+   "chunks": 8,
+   "positions": 2040,
+   "kld": 0.000828,
+   "kld_err": 5.6e-05,
+   "top1_pct": 98.725,
+   "top1_err": 0.248,
+   "ln_ppl_ratio": 0.001659,
+   "ln_ppl_err": 0.002225
+  },
+  {
+   "model": "Qwen3.6-35B-A3B Q4_K_M",
+   "batch": 512,
+   "stack": "stock",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.009601,
+   "kld_err": 0.000371,
+   "top1_pct": 93.431,
+   "top1_err": 0.388,
+   "ln_ppl_ratio": 0.001592,
+   "ln_ppl_err": 0.002404
+  },
+  {
+   "model": "Qwen3.6-35B-A3B Q4_K_M",
+   "batch": 512,
+   "stack": "release",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.006621,
+   "kld_err": 0.000386,
+   "top1_pct": 95.515,
+   "top1_err": 0.324,
+   "ln_ppl_ratio": -0.001615,
+   "ln_ppl_err": 0.00204
+  },
+  {
+   "model": "Qwen3.6-35B-A3B Q4_K_M",
+   "batch": 1,
+   "stack": "stock",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.006622,
+   "kld_err": 0.00038,
+   "top1_pct": 95.515,
+   "top1_err": 0.324,
+   "ln_ppl_ratio": 0.00047,
+   "ln_ppl_err": 0.002101
+  },
+  {
+   "model": "Qwen3.6-35B-A3B Q4_K_M",
+   "batch": 1,
+   "stack": "release",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.006505,
+   "kld_err": 0.000406,
+   "top1_pct": 95.49,
+   "top1_err": 0.325,
+   "ln_ppl_ratio": 0.000731,
+   "ln_ppl_err": 0.002081
+  },
+  {
+   "model": "Qwen3.6-35B-A3B Q8_0",
+   "batch": 512,
+   "stack": "stock",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.009347,
+   "kld_err": 0.000348,
+   "top1_pct": 93.627,
+   "top1_err": 0.382,
+   "ln_ppl_ratio": -0.001713,
+   "ln_ppl_err": 0.002412
+  },
+  {
+   "model": "Qwen3.6-35B-A3B Q8_0",
+   "batch": 512,
+   "stack": "release",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.00566,
+   "kld_err": 0.000204,
+   "top1_pct": 96.348,
+   "top1_err": 0.294,
+   "ln_ppl_ratio": -0.000819,
+   "ln_ppl_err": 0.001864
+  },
+  {
+   "model": "Qwen3.6-35B-A3B Q8_0",
+   "batch": 1,
+   "stack": "stock",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.005654,
+   "kld_err": 0.000188,
+   "top1_pct": 96.103,
+   "top1_err": 0.303,
+   "ln_ppl_ratio": -0.000609,
+   "ln_ppl_err": 0.001876
+  },
+  {
+   "model": "Qwen3.6-35B-A3B Q8_0",
+   "batch": 1,
+   "stack": "release",
+   "chunks": 16,
+   "positions": 4080,
+   "kld": 0.005664,
+   "kld_err": 0.000193,
+   "top1_pct": 96.005,
+   "top1_err": 0.307,
+   "ln_ppl_ratio": -0.00074,
+   "ln_ppl_err": 0.001903
+  },
+  {
+   "model": "Llama 3.3 70B Q4_K_M",
+   "batch": 512,
+   "stack": "stock",
+   "chunks": 4,
+   "positions": 1020,
+   "kld": 0.012281,
+   "kld_err": 0.000351,
+   "top1_pct": 91.373,
+   "top1_err": 0.88,
+   "ln_ppl_ratio": 0.017637,
+   "ln_ppl_err": 0.005338
+  },
+  {
+   "model": "Llama 3.3 70B Q4_K_M",
+   "batch": 512,
+   "stack": "release",
+   "chunks": 4,
+   "positions": 1020,
+   "kld": 0.001243,
+   "kld_err": 3.9e-05,
+   "top1_pct": 97.745,
+   "top1_err": 0.465,
+   "ln_ppl_ratio": 0.000397,
+   "ln_ppl_err": 0.00198
+  },
+  {
+   "model": "Llama 3.3 70B Q4_K_M",
+   "batch": 1,
+   "stack": "stock",
+   "chunks": 4,
+   "positions": 1020,
+   "kld": 0.001245,
+   "kld_err": 3.9e-05,
+   "top1_pct": 97.745,
+   "top1_err": 0.465,
+   "ln_ppl_ratio": 0.000388,
+   "ln_ppl_err": 0.001975
+  },
+  {
+   "model": "Llama 3.3 70B Q4_K_M",
+   "batch": 1,
+   "stack": "release",
+   "chunks": 4,
+   "positions": 1020,
+   "kld": 0.001244,
+   "kld_err": 3.9e-05,
+   "top1_pct": 97.745,
+   "top1_err": 0.465,
+   "ln_ppl_ratio": 0.00038,
+   "ln_ppl_err": 0.001976
+  }
+ ]
+}

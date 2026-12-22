@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Q8_0 blocks contain a half scale and 32 signed bytes. Alternate blocks
+// start at 2 mod 4, so use a pair of halfword loads even on aligned GEMs.
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer Weights { uint16_t hw[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+#ifdef Q8_SCALE_SILU
+// Wave-3 (GGML_AGX_VERIFY_FUSE3): the four-token projection followed by
+// SCALE and SiLU of a column range of the scaled result (vf_scale_silu).
+// Both are written; the unscaled product is never stored. The epilogue
+// copies verify.comp's elem() cases 3 and 5 and its cut() boundaries.
+layout(std430, binding = 3) writeonly buffer Silu { float y_silu[]; };
+layout(push_constant) uniform Shape {
+    uint k, sa, sb, n;
+    uint scale_op, p0, p1, silu_op;
+    uint first, columns, zero, pad;
+} p;
+float q8_cut(float v, uint z) { return uintBitsToFloat(floatBitsToUint(v) ^ z); }
+float q8_elem(uint op, float x, uint a0, uint a1) {
+    float s = uintBitsToFloat(a0), z = uintBitsToFloat(a1);
+    switch (op) {
+        case 3: x = x * s + z; break;
+        case 5: x = x / (1. + exp(-x)); break;
+    }
+    return x;
+}
+#else
+layout(push_constant) uniform Shape { uint k, sa, sb, n; } p;
+#endif
+
+#ifdef Q8_PAIR
+layout(std430, binding = 3) readonly buffer Weights2 { uint16_t hw2[]; };
+layout(std430, binding = 4) writeonly buffer Output2 { float y2[]; };
+uint word(uint i, bool second) { return second ? uint(hw2[i]) : uint(hw[i]); }
+#else
+uint word(uint i, bool second) { return uint(hw[i]); }
+#endif
+
+vec4 decode4v(uint v);
+vec4 decode4(uint i, bool second) {
+    return decode4v(word(i, second) | (word(i + 1, second) << 16));
+}
+vec4 decode4v(uint v) {
+#if defined(Q8_BIAS)
+    // Toggle each sign bit to map [-128,127] to [0,255]. The low
+    // mantissa bits of binary16 at 1024 have unit spacing, so each
+    // half becomes exactly 1024 + byte. Remove both offsets in FP32.
+    uint u = v ^ 0x80808080u;
+    vec2 lo = unpackHalf2x16((u & 0xff00ffu) | 0x64006400u);
+    vec2 hi = unpackHalf2x16(((u >> 8) & 0xff00ffu) | 0x64006400u);
+    return vec4(lo.x, hi.x, lo.y, hi.y) - 1152.0;
+#elif defined(Q8_SHIFT) || (!defined(Q8_K) && ROWS == 4)
+    // Sign-extend the four bytes directly on the larger G13S tile.
+    return vec4(ivec4(uvec4(v) << uvec4(24, 16, 8, 0)) >> 24);
+#else
+    return vec4(unpack8(int(v)));
+#endif
+}
+
+void project(bool second) {
+    uint lane = gl_LocalInvocationID.x;
+#ifdef Q8_K
+    // Splitting the four columns doubles occupancy on the 256/260-row
+    // projections. Only use complete tiles with exact dot lengths.
+#if Q8_K % (256 * UNROLL) != 0 || 4 % COLS != 0 || ROWS * COLS > 32
+#error "invalid four-token Q8 tile"
+#endif
+    uint row = (gl_WorkGroupID.x / (4 / COLS)) * ROWS;
+    uint firstcol = (gl_WorkGroupID.x % (4 / COLS)) * COLS;
+    uint width = uint(Q8_K);
+#else
+    uint row = gl_WorkGroupID.x * ROWS;
+    uint firstcol = 0;
+    uint width = p.k;
+#endif
+    float acc[ROWS * COLS];
+    [[unroll]] for (uint i = 0; i < ROWS * COLS; ++i) acc[i] = 0.0;
+
+    // Four lanes share a block. Keep the same lane-to-weight mapping,
+    // pair of FP32 dots and reduction order as ggml's Q8_0 matvec.
+    [[dont_unroll]] for (uint t = 0; t < width; t += 256 * UNROLL) {
+        [[unroll]] for (uint u = 0; u < UNROLL; ++u) {
+            uint col = t + u * 256 + lane * 8;
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                uint block = ((row + r) * (width / 32) + col / 32) * 17;
+                uint offset = block + 1 + 4 * (lane % 4);
+#ifdef ABL_NO_W
+                // Timing only: no weight traffic.
+                vec4 a = vec4(float(offset & 3u)), b = vec4(1.0);
+                float d = 0.5;
+#else
+                vec4 a = decode4(offset, second), b = decode4(offset + 2, second);
+                float d = unpackHalf2x16(word(block, second)).x;
+#endif
+                [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                    uint pos = ((firstcol + c) * width + col) / 4;
+#ifdef ABL_NO_X
+                    // Timing only: no activation loads.
+                    acc[r * COLS + c] += d * (dot(vec4(float(pos & 7u)), a) + dot(vec4(1.0), b));
+#else
+                    acc[r * COLS + c] += d * (dot(x[pos], a) + dot(x[pos + 1], b));
+#endif
+                }
+            }
+        }
+    }
+#ifdef Q8_K
+    // Each participating lane keeps one sum and writes it once.
+    float result = 0.0;
+#endif
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float sum = subgroupAdd(acc[r * COLS + c]);
+#ifdef Q8_K
+            result = lane == c * ROWS + r ? sum : result;
+#else
+            if (lane == c * ROWS + r) y[c * p.n + row + r] = sum;
+#endif
+        }
+    }
+#ifdef Q8_K
+    if (lane < ROWS * COLS) {
+        uint index = (firstcol + lane / ROWS) * p.n + row + lane % ROWS;
+#ifdef Q8_PAIR
+        if (second) y2[index] = result;
+        else
+#endif
+#ifdef Q8_SCALE_SILU
+        {
+            float scaled = q8_cut(q8_elem(p.scale_op, q8_cut(result, p.zero), p.p0, p.p1), p.zero);
+            y[index] = scaled;
+            uint col = row + lane % ROWS - p.first;
+            if (col < p.columns)
+                y_silu[(firstcol + lane / ROWS) * p.columns + col] = q8_elem(p.silu_op, scaled, 0u, 0u);
+        }
+#else
+        y[index] = result;
+#endif
+    }
+#endif
+}
+
+void main() {
+#ifdef Q8_PAIR
+    // Keep the uniform matrix choice outside all loads in the dot loop.
+    if (gl_WorkGroupID.y == 0) project(false);
+    else project(true);
+#else
+    project(false);
+#endif
+}

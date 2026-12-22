@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MIT
+#version 450
+// Two queries share each K/V load. Keep independent masks, peaks and
+// partial sums, and write the same rows as the split256 kernel.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Args {
+    uvec4 qn, qs, kn, ks, vs, mn;
+    float scale;
+    uint masked, parts;
+};
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer K { f16vec4 k[]; };
+layout(binding = 2) readonly buffer V { f16vec4 v[]; };
+layout(binding = 3) readonly buffer M { float16_t mask[]; };
+layout(binding = 5) writeonly buffer Partial { float temp[]; };
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y * 2;
+    uint seq = gl_WorkGroupID.z / parts, part = gl_WorkGroupID.z % parts;
+    uint start = part * kn.y / parts, end = (part + 1) * kn.y / parts;
+    uint hk = h / (qn.z / kn.z);
+    uint qi = t * qs.y + h * qs.z + seq * qs.w;
+    uint ki = hk * ks.z + seq * ks.w;
+    uint vi = hk * vs.z + seq * vs.w;
+    uint mi = mn.x * (t + mn.y * (h % mn.z + mn.z * (seq % mn.w)));
+
+    vec4 x[2][2], acc[2][2];
+    float peak[2], sum[2];
+    [[unroll]] for (int c = 0; c < 2; ++c) {
+        peak[c] = -1. / 0.;
+        sum[c] = 0.;
+        [[unroll]] for (int j = 0; j < 2; ++j) {
+            uint a = qi + c * qs.y + 4 * lane + 128 * j;
+            x[c][j] = vec4(q[a], q[a + 1], q[a + 2], q[a + 3]);
+            acc[c][j] = vec4(0.);
+        }
+    }
+
+    // Compute two scores before updating the running softmax. Clamp
+    // the last read in an odd partition and discard that score below.
+    for (uint base = start; base < end; base += 2) {
+        float score[2][2];
+        [[unroll]] for (int r = 0; r < 2; ++r) {
+            uint i = min(base + r, end - 1);
+            uint a = (ki + i * ks.y) / 4 + lane;
+            vec4 k0 = vec4(k[a]), k1 = vec4(k[a + 32]);
+            [[unroll]] for (int c = 0; c < 2; ++c) {
+                float bias = masked != 0 ? float(mask[mi + c * mn.x + i]) : 0.;
+                float s = subgroupAdd(dot(x[c][0], k0) + dot(x[c][1], k1));
+                score[r][c] = bias == -1. / 0. ? bias : s * scale + bias;
+            }
+        }
+        [[unroll]] for (int r = 0; r < 2; ++r) {
+            uint i = base + r;
+            if (i >= end) continue;
+            uint a = (vi + i * vs.y) / 4 + lane;
+            vec4 v0 = vec4(v[a]), v1 = vec4(v[a + 32]);
+            [[unroll]] for (int c = 0; c < 2; ++c) {
+                float s = score[r][c];
+                if (s == -1. / 0.) continue;
+                float m = max(peak[c], s);
+                float old = exp(peak[c] - m), w = exp(s - m);
+                sum[c] = sum[c] * old + w;
+                acc[c][0] = acc[c][0] * old + w * v0;
+                acc[c][1] = acc[c][1] * old + w * v1;
+                peak[c] = m;
+            }
+        }
+    }
+    [[unroll]] for (int c = 0; c < 2; ++c) {
+        uint row = h + qn.z * (t + c + qn.y * seq);
+        uint base = (row * parts + part) * 258;
+        if (lane == 0) {
+            temp[base + 256] = peak[c];
+            temp[base + 257] = sum[c];
+        }
+        [[unroll]] for (int j = 0; j < 2; ++j)
+            [[unroll]] for (int l = 0; l < 4; ++l)
+                temp[base + 4 * lane + 128 * j + l] = acc[c][j][l];
+    }
+}

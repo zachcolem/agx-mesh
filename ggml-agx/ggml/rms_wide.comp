@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: MIT
+// RMS_NORM, optionally times a gain, for rows of any multiple of 256 values. One workgroup handles one row.
+// Values are read twice instead of being kept in registers, because their number is only known at run time.
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Args { float epsilon; uint k; uint row_mask; } p;
+// Not marked readonly or writeonly: both bindings may name the same row.
+layout(std430, binding = 0) buffer Src { float x[]; };
+layout(std430, binding = 1) buffer Dst { float y[]; };
+#ifdef SCALE_ROWS
+layout(std430, binding = 2) readonly buffer Gain { float weight[]; };
+#endif
+shared float partial[8];
+void main() {
+    uint lane = gl_LocalInvocationID.x, start = gl_WorkGroupID.x * p.k;
+    float sum = 0.0;
+    [[dont_unroll]] for (uint i = lane; i < p.k; i += 256) {
+        float v = x[start + i];
+        sum = fma(v, v, sum);
+    }
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0) partial[gl_SubgroupID] = sum;
+    barrier();
+    float t = partial[gl_SubgroupInvocationID & 7u];
+    sum = subgroupAdd(gl_SubgroupInvocationID < 8 ? t : 0.0);
+    float scale = inversesqrt(sum / float(p.k) + p.epsilon);
+#ifdef SCALE_ROWS
+    uint gain = (gl_WorkGroupID.x & p.row_mask) * p.k;
+#endif
+    // Each lane writes only values it has already read, so an exact in-place row is safe.
+    [[dont_unroll]] for (uint i = lane; i < p.k; i += 256) {
+        precise float v = x[start + i] * scale;
+#ifdef SCALE_ROWS
+        v *= weight[gain + i];
+#endif
+        y[start + i] = v;
+    }
+}

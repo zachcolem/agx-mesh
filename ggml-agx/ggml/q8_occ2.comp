@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT
+// Single-load (i16vec4 -> load i16, xyzw) zero-loop-barrier Q8_0 four-token verify kernels.
+// Supports:
+//   - Direct 1-simdgroup (K_SPLIT=1, 0 barriers): K=256/512/2048/4096 (FP32 & HFMA)
+//   - K_SPLIT=4 (1 end barrier): K=8192 (FP32 & HFMA), optional Q8_SCALE_SILU Wave-3 epilogue
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef COLS
+#define COLS 4
+#endif
+#ifndef K_SPLIT
+#define K_SPLIT 1
+#endif
+layout(local_size_x = 32 * K_SPLIT) in;
+
+struct Q8Block {
+    uint16_t d;
+    i16vec4 q4[4];
+};
+layout(scalar, binding = 0) readonly buffer Weights { Q8Block blk[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+#ifdef Q8_SCALE_SILU
+layout(std430, binding = 3) writeonly buffer Silu { float y_silu[]; };
+layout(push_constant) uniform Shape {
+    uint k, sa, sb, n;
+    uint scale_op, p0, p1, silu_op;
+    uint first, columns, zero, pad;
+} p;
+float q8_cut(float v, uint z) { return uintBitsToFloat(floatBitsToUint(v) ^ z); }
+float q8_elem(uint op, float x, uint a0, uint a1) {
+    float s = uintBitsToFloat(a0), z = uintBitsToFloat(a1);
+    switch (op) {
+        case 3: x = x * s + z; break;
+        case 5: x = x / (1. + exp(-x)); break;
+    }
+    return x;
+}
+#else
+layout(push_constant) uniform Shape { uint k, sa, sb, n; } p;
+#endif
+
+#if K_SPLIT > 1
+shared float sh_sum[K_SPLIT][ROWS * COLS];
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint sg = gl_LocalInvocationID.x >> 5;
+    const uint width = uint(Q8_K);
+    const uint bpr = width / 32u;
+    uint qi = lane & 3u;
+    uint qidx = qi * 2u;
+    uint b0 = lane >> 2;
+
+    uint row = (gl_WorkGroupID.x / (4u / uint(COLS))) * uint(ROWS);
+    uint firstcol = (gl_WorkGroupID.x % (4u / uint(COLS))) * uint(COLS);
+    float acc[ROWS * COLS];
+    [[unroll]] for (uint i = 0; i < ROWS * COLS; ++i) acc[i] = 0.0;
+
+    uint b_start = b0 + sg * 8u;
+    const uint b_step = 8u * uint(K_SPLIT);
+
+    [[dont_unroll]] for (uint b = b_start; b < bpr; b += b_step) {
+        uint col4 = b * 8u + qidx;
+#ifdef USE_HFMA
+        f16vec4 x0[COLS], x1[COLS];
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            uint pos = (firstcol + c) * (width / 4u) + col4;
+            x0[c] = f16vec4(x[pos]);
+            x1[c] = f16vec4(x[pos + 1u]);
+        }
+#else
+        vec4 x0[COLS], x1[COLS];
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            uint pos = (firstcol + c) * (width / 4u) + col4;
+            x0[c] = x[pos];
+            x1[c] = x[pos + 1u];
+        }
+#endif
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            uint bi = (row + r) * bpr + b;
+            float d = unpackHalf2x16(uint(blk[bi].d)).x;
+            i16vec4 qw = blk[bi].q4[qi];
+            i8vec4 a8 = i8vec4(int8_t(qw.x), int8_t(qw.x >> 8), int8_t(qw.y), int8_t(qw.y >> 8));
+            i8vec4 b8 = i8vec4(int8_t(qw.z), int8_t(qw.z >> 8), int8_t(qw.w), int8_t(qw.w >> 8));
+#ifdef USE_HFMA
+            f16vec4 a = f16vec4(a8), b0v = f16vec4(b8);
+            float16_t s0[COLS], s1[COLS];
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = x0[c].x * a.x;
+                s1[c] = x1[c].x * b0v.x;
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].y, a.y, s0[c]);
+                s1[c] = fma(x1[c].y, b0v.y, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].z, a.z, s0[c]);
+                s1[c] = fma(x1[c].z, b0v.z, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].w, a.w, s0[c]);
+                s1[c] = fma(x1[c].w, b0v.w, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c)
+                acc[r * COLS + c] = fma(d, float(s0[c] + s1[c]), acc[r * COLS + c]);
+#else
+            vec4 a = vec4(a8), b0v = vec4(b8);
+            float s0[COLS], s1[COLS];
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = x0[c].x * a.x;
+                s1[c] = x1[c].x * b0v.x;
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].y, a.y, s0[c]);
+                s1[c] = fma(x1[c].y, b0v.y, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].z, a.z, s0[c]);
+                s1[c] = fma(x1[c].z, b0v.z, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                s0[c] = fma(x0[c].w, a.w, s0[c]);
+                s1[c] = fma(x1[c].w, b0v.w, s1[c]);
+            }
+            [[unroll]] for (uint c = 0; c < COLS; ++c)
+                acc[r * COLS + c] = fma(d, s0[c] + s1[c], acc[r * COLS + c]);
+#endif
+        }
+    }
+
+#if K_SPLIT > 1
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float s = subgroupAdd(acc[r * COLS + c]);
+            if (lane == 0u) sh_sum[sg][r * COLS + c] = s;
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationID.x < uint(ROWS * COLS)) {
+        uint idx = gl_LocalInvocationID.x;
+        float tot = sh_sum[0][idx];
+        [[unroll]] for (uint s = 1; s < K_SPLIT; ++s) tot += sh_sum[s][idx];
+        uint r = idx / uint(COLS), c = idx % uint(COLS);
+        uint out_idx = (firstcol + c) * p.n + row + r;
+#ifdef Q8_SCALE_SILU
+        float scaled = q8_cut(q8_elem(p.scale_op, q8_cut(tot, p.zero), p.p0, p.p1), p.zero);
+        y[out_idx] = scaled;
+        uint col = row + r - p.first;
+        if (col < p.columns)
+            y_silu[(firstcol + c) * p.columns + col] = q8_elem(p.silu_op, scaled, 0u, 0u);
+#else
+        y[out_idx] = tot;
+#endif
+    }
+#else
+    float res = 0.0;
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float s = subgroupAdd(acc[r * COLS + c]);
+            res = lane == c * uint(ROWS) + r ? s : res;
+        }
+    }
+    if (lane < uint(ROWS * COLS))
+        y[(firstcol + lane / uint(ROWS)) * p.n + row + lane % uint(ROWS)] = res;
+#endif
+}
