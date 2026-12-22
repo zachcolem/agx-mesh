@@ -8,7 +8,7 @@ Use dedicated Linux test machines and a trusted private link. The GPU driver and
 
 We use [Omarchy](https://omarchy.org) 4.6.1, which on these Macs is Arch Linux ARM with the `linux-aurora` 7.3.0 kernel. It installs next to macOS and keeps macOS bootable. Another distribution should work if it has that kernel's GPU driver, but we have not tried one.
 
-We chose Omarchy partly for its kernel. On the M1 Pro, `linux-aurora` lets Apple's power controller (the PMP) manage memory speed, and its `apple-pmp-report` driver raises that speed while the CPU or GPU is busy. Model speed here is mostly limited by how fast memory can be read. We have not compared it with other kernels.
+We chose Omarchy partly for its kernel. On the M1 Pro, `linux-aurora` lets Apple's power controller (the PMP) manage memory speed, and its `apple-pmp-report` driver raises that speed while the CPU is busy. Don't expect it to make models much faster. On one M1 Pro running Muse, keeping a CPU core busy so the memory speed stayed up gained about 1%. We have not compared it with other kernels.
 
 1. **Back up the Mac.** The installer shrinks the macOS partition.
 2. **Install from macOS** (15 or later, on an administrator account):
