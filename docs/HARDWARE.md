@@ -264,7 +264,7 @@ Stop the coordinator first with Ctrl-C, then the workers. If a peer exits unexpe
 
 ### More than two Macs
 
-Three Macs, two M1 Pros and an M4 Pro, have [run a model together](CHIPS.md#mixed-model-run). Four or more have not. With the pinned llama.cpp, three were much slower than two on Qwen4, so do this for a model that needs the memory. Cable three Macs in a ring: each Mac to the next, and the last back to the first. The order around the ring is the order you pass to `--hosts`. Four Macs need two or three cables each. Load the module, find the devices and open the firewall on every Mac as above.
+Three Macs, two M1 Pros and an M4 Pro, have [run a model together](CHIPS.md#mixed-model-run). Four or more have not. Three were slower than two on Qwen4 (33 against 40 tokens/s), so do this for a model that needs the memory. Build the same version on every Mac. Cable three Macs in a ring: each Mac to the next, and the last back to the first. The order around the ring is the order you pass to `--hosts`. Four Macs need two or three cables each. Load the module, find the devices and open the firewall on every Mac as above.
 
 **Give each Mac one private IPv4 address and use it on all of its cables.** Each cable creates a `thunderbolt*` interface without an IPv4 address. Add a route to the Mac at the other end, so traffic takes the right cable. (Don't use `ip addr add ... peer ...`: Omarchy's `arp_ignore=1` setting leaves those addresses unanswered.) This is a ring of three:
 

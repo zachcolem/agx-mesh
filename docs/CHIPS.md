@@ -66,8 +66,8 @@ predate the current repository layout. They cover the combined configuration.
 ## Mixed model run
 
 On 23 December 2026, two M1 Pros and one M4 Pro ran Qwen4-35B-A3B
-UD-Q4_K_XL on `d4bf6fa`. With all three ranks staging through the CPU,
-six 1,024-token replies averaged 9.97 tokens/s. The kernel logs were clean.
+UD-Q4_K_XL on `d4bf6fa` with its pinned llama.cpp, `3de8c5a7`. With all
+three ranks staging through the CPU, six 1,024-token replies averaged 9.97 tokens/s. The kernel logs were clean.
 The text differed from the two-Mac run. This speed test did not measure
 accuracy against a CPU reference. Raw logs for the mixed-chip tests are
 unpublished.
@@ -80,16 +80,16 @@ short replies completed with clean kernel logs. The operator stopped the
 longer run early because it was slow.
 
 Qwen4 has two key/value heads. With three workers, one can get an empty
-share. The pinned RPC client then falls back to copies over TCP for that
-reduction, even if the group negotiated direct mode.
+share. RPC clients before llama.cpp `c0422e38` then fell back to copies
+over TCP for that reduction, even if the group negotiated direct mode.
 
-An unpublished llama.cpp patch kept those reductions on the link.
-With the patch, direct mode and equal shares, the same six prompts ran
+The pinned `c0422e38` keeps those reductions on the link.
+With it, direct mode and equal shares, the same six prompts ran
 at 29.45 tokens/s and all six output hashes matched the host-staged run.
 Both the RPC code and transfer mode changed, so this comparison cannot
 isolate the benefit of either.
 
-With the same patch and direct mode, assigning half the work to the M4 Pro
+With the same llama.cpp and direct mode, assigning half the work to the M4 Pro
 (`--split 1 1 2`) gave 33.03 tokens/s. The hashes changed with the split.
 The [matched comparison](#m4-pro-validation) below kept this split fixed.
 
@@ -123,8 +123,8 @@ All packs contain the shaders. They stay off on untested chips.
 
 Two M1 Pros and an M4 Pro ran Qwen4-35B-A3B UD-Q4_K_XL on 23 December
 2026. The split was `1 1 2`, the M4 Pro requested `--gpu-direct on` and
-all three ranks reported direct mode. Every Mac used the same unpublished
-llama.cpp patch (`c0422e38`) in every speed and accuracy run. It keeps
+all three ranks reported direct mode. Every Mac used the pinned
+llama.cpp (`c0422e38`) in every speed and accuracy run. It keeps
 [reductions with an empty KV share](#experimental-m4-direct) on the link.
 Each configuration ran once for speed and generated 1,024 tokens for
 each of the [six prompts](../measurements/varied.json). The kernel logs
@@ -161,8 +161,8 @@ distribution. Top 1 is the fraction of matching top token choices.
 The seven settings matched the control to the reported precision in all
 16 chunk summaries at both batch sizes. With the gate enabled, mean KL
 stayed within the control's reported error. The chip table alone had no
-separate accuracy run. Accuracy with the pinned three-Mac RPC client
-remains unverified.
+separate accuracy run. Accuracy on three Macs has only been measured
+with this split and direct mode.
 
 ### Repeating the comparison
 

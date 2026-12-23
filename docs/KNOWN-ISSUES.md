@@ -16,10 +16,10 @@ That alone does not hide the ports. By default Linux can accept traffic for a Ma
 
 Two M1 Pros and an M4 Pro [ran Qwen4 together](CHIPS.md#mixed-model-run).
 With two KV heads and three workers, one worker can get an empty share.
-The pinned RPC client then falls back to TCP for that reduction even if
-all workers negotiated direct mode. The [three-Mac CPU comparisons](CHIPS.md#m4-pro-validation)
-used an unpublished llama.cpp patch for this case. Accuracy on three Macs
-with the pinned runtime remains unverified.
+From llama.cpp `c0422e38`, that worker contributes zeros and the reduction
+stays on the link. **Update every worker together with the client.** In our
+test, a new client with older CPU workers returned garbage and no error. The [three-Mac CPU comparisons](CHIPS.md#m4-pro-validation)
+used this version.
 
 GPU-direct is automatic on M1 Pro and [experimental on M4 Pro](CHIPS.md#experimental-m4-direct). On the M4 Pro, `--gpu-direct on` offers direct mode. All ranks must agree or the whole group stages through the CPU. Check the worker logs for `mode=direct` or `mode=host-staged`. On [untested chips](CHIPS.md#untested), the runtime blocks direct mode even with `AGX_ALLOW_UNVALIDATED=1`.
 
