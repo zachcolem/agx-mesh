@@ -293,25 +293,51 @@ mesh.main()
                 (root / sibling).mkdir()
             (mesh_dir / "ggml-agx").mkdir()
             (mesh_dir / "agx-runtime").mkdir()
-            shutil.copy2(Path(mesh.__file__).parent / "agx-runtime" / "chips.def", mesh_dir / "agx-runtime")
-            (mesh_dir / "ggml-agx" / "generate.sh").write_text("rev=b55088aa4ee3004f99764d6f066a40623d61b243\n")
+            for name in ("chips.def", "mesa.sh", "uapi.sha256"):
+                shutil.copy2(Path(mesh.__file__).parent / "agx-runtime" / name, mesh_dir / "agx-runtime")
+            rev, digest = "1" * 40, "2" * 64
+            lock = mesh_dir / "agx-runtime" / "mesa.lock"
+            lock.write_text(f"{rev} {digest}\n")
             pack_file = mesh_dir / "ggml-agx" / "build" / "pack-g13s.bin"
             pack_file.parent.mkdir(parents=True)
             pack_file.write_bytes(b"pack-bytes")
             plug_file = mesh_dir / "build" / "g13s" / "libggml-agx.so"
             plug_file.parent.mkdir(parents=True)
             plug_file.write_bytes(b"plugin-bytes")
+            # Stub only the expensive Mesa compile. Exercise the real pack stamp.
+            generator = mesh_dir / "ggml-agx" / "generate.sh"
+            generator.write_text("#!/bin/sh\nexit 0\n")
+            generator.chmod(0o755)
+            subprocess.run(["bash", "build.sh", "pack"], cwd=mesh_dir, check=True, timeout=10)
             res = subprocess.run(["bash", str(mesh_dir / "build.sh"), "buildinfo", "g13s"],
                                  cwd=mesh_dir, capture_output=True, text=True, timeout=10)
             self.assertEqual(res.returncode, 0, res.stderr)
             info = dict(line.split("=", 1) for line in (plug_file.parent / "BUILDINFO").read_text().splitlines())
             self.assertEqual(info["target"], "g13s")
             self.assertEqual(info["agx_mesh"], "unknown")
-            self.assertEqual(info["mesa_rev"], "b55088aa4ee3004f99764d6f066a40623d61b243")
+            self.assertEqual(info["mesa_rev"], rev)
+            self.assertEqual(info["mesa_archive_sha256"], digest)
+            self.assertEqual(info["uapi_manifest_sha256"], hashlib.sha256(
+                (mesh_dir / "agx-runtime" / "uapi.sha256").read_bytes()).hexdigest())
             self.assertEqual(info["pack_sha256"], hashlib.sha256(b"pack-bytes").hexdigest())
             self.assertEqual(info["plugin_sha256"], hashlib.sha256(b"plugin-bytes").hexdigest())
             for key in ("built_utc", "glslc", "llvm", "gcc", "cxx"):
                 self.assertIn(key, info)
+            for file in (lock, lock.with_name("uapi.sha256"), pack_file):
+                data = file.read_bytes()
+                first = b"1" if data[:1] != b"1" else b"2"
+                file.write_bytes(first + data[1:])
+                res = subprocess.run(["bash", "build.sh", "plugin"], cwd=mesh_dir,
+                                     capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("stale kernel pack", res.stderr)
+                file.write_bytes(data)
+            for bad in ("", f"HEAD {digest}", f"{rev} short", f"{rev} {digest}\n{rev} {digest}"):
+                lock.write_text(bad + "\n")
+                res = subprocess.run(["bash", "build.sh", "buildinfo"], cwd=mesh_dir,
+                                     capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("mesa.lock", res.stderr)
 
 
 class Packs(unittest.TestCase):

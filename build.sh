@@ -16,16 +16,37 @@ pack_path="$plugin/build/pack-$target.bin"
 plugin_out="$here/build/$target"
 # The runtime Makefile also uses OUT, but as the root of its own build tree.
 unset OUT UAPI PACK GGML_AGX_PACK_BASE GGML_BACKEND_PATH
+. "$AGX_RUNTIME/mesa.sh"
 verify() {
-    while read -r name revision; do
-        [[ -n "$name" ]] || continue
+    read_mesa_pin
+    printf 'mesa %s\n' "$mesa_rev"
+    local name revision dir actual cache source
+    for cache in "$plugin/build" "$AGX_RUNTIME/build/native"; do
+        source="$cache/mesa-$mesa_rev"
+        if [[ -f "$source.tar.gz" ]]; then
+            check_mesa_archive "$source.tar.gz"
+        fi
+        if [[ -d "$source" ]]; then
+            check_uapi "$source/include/drm-uapi"
+        fi
+    done
+    # The full build refreshes this cache in runtime() before using it.
+    if [[ ${1:-} != refresh && -d "$AGX_RUNTIME/build/uapi" ]]; then
+        check_uapi "$AGX_RUNTIME/build/uapi" ||
+            { echo "Refresh driver headers with make -C agx-runtime fetch-uapi" >&2; return 1; }
+    fi
+    for name in boltlink llama.cpp; do
+        revision=$(awk -v name="$name" '$1 == name && NF == 2 {print $2}' components.lock)
+        [[ "$revision" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo "Expected one $name revision in components.lock" >&2; return 1; }
         dir="$base/$name"
         [[ -e "$dir/.git" ]] || { echo "Missing Git checkout $dir" >&2; return 1; }
-        [[ "$(git -C "$dir" rev-parse HEAD)" = "$revision" ]] ||
-            { echo "Expected $name at $revision" >&2; return 1; }
+        actual=$(git -C "$dir" rev-parse HEAD)
+        [[ "$actual" = "$revision" ]] ||
+            { echo "Expected $name at $revision, found $actual" >&2; return 1; }
         git -C "$dir" diff --quiet HEAD -- || { echo "Modified sources in $name" >&2; return 1; }
         printf '%s %s\n' "$name" "$revision"
-    done < components.lock
+    done
 }
 tools() {
     cmake -S "$LLAMA" -B "$LLAMA_BUILD" -G Ninja \
@@ -44,6 +65,17 @@ runtime() {
     make -C "$AGX_RUNTIME" -j"$JOBS" TARGET="$target" check
     make -C "$BOLTLINK" -j"$JOBS" all test
 }
+# Keep a previously built pack from being attributed to a newer toolchain.
+pack_inputs() {
+    file_sha256 "$AGX_RUNTIME/mesa.lock"
+    file_sha256 "$AGX_RUNTIME/uapi.sha256"
+    file_sha256 "$pack_path"
+}
+check_pack_inputs() {
+    read_mesa_pin
+    [[ -s "$pack_path" ]] && cmp -s "$pack_path.sha256" <(pack_inputs) ||
+        { echo "Missing or stale kernel pack. Run ./build.sh pack $target" >&2; return 1; }
+}
 pack() (
     cd "$plugin"
     if [[ "$target" = g13s ]]; then
@@ -54,8 +86,10 @@ pack() (
         export GGML_AGX_Q8OCC=1 GGML_AGX_Q8OCC2=1 GGML_AGX_Q8OCC3=1
     fi
     ./generate.sh "$target"
+    pack_inputs > "$pack_path.sha256"
 )
 link_plugin() {
+    check_pack_inputs
     python3 check_pack.py "$target" "$pack_path"
     OUT="$plugin_out" PACK="$pack_path" "$plugin/build-plugin.sh"
     LD_LIBRARY_PATH="$LLAMA_BUILD/bin" python3 - "$plugin_out/libggml-agx.so" <<'PY'
@@ -100,11 +134,7 @@ file_sha256() {
     fi
 }
 write_buildinfo() {
-    local out="$plugin_out/BUILDINFO" mesa_rev=unknown llvm_ver=unknown
-    if [[ -f "$plugin/generate.sh" ]]; then
-        mesa_rev=$(awk -F= '/^rev=/{print $2; exit}' "$plugin/generate.sh")
-        mesa_rev=${mesa_rev:-unknown}
-    fi
+    local out="$plugin_out/BUILDINFO" llvm_ver=unknown
     llvm_ver=$(tool_ver llvm-config --version)
     if [[ "$llvm_ver" = unknown ]]; then
         llvm_ver=$(tool_ver clang --version)
@@ -117,6 +147,8 @@ write_buildinfo() {
         printf 'boltlink=%s\n' "$(repo_rev "$BOLTLINK")"
         printf 'llama_cpp=%s\n' "$(repo_rev "$LLAMA")"
         printf 'mesa_rev=%s\n' "$mesa_rev"
+        printf 'mesa_archive_sha256=%s\n' "$mesa_sha256"
+        printf 'uapi_manifest_sha256=%s\n' "$(file_sha256 "$AGX_RUNTIME/uapi.sha256")"
         printf 'glslc=%s\n' "$(tool_ver glslc --version)"
         printf 'llvm=%s\n' "$llvm_ver"
         printf 'gcc=%s\n' "$(tool_ver gcc --version)"
@@ -141,8 +173,8 @@ case ${1:-all} in
     pack) pack ;;
     plugin) link_plugin ;;
     module) make -C "$BOLTLINK" module ;;
-    buildinfo) write_buildinfo ;;
+    buildinfo) check_pack_inputs; write_buildinfo ;;
     check) check ;;
-    all) verify; tools; runtime; pack; link_plugin; check ;;
+    all) verify refresh; tools; runtime; pack; link_plugin; check ;;
     *) echo "Usage: ./build.sh [verify|tools|runtime|pack|plugin|module|check|all] [${targets// /|}]" >&2; exit 2 ;;
 esac

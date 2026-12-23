@@ -38,6 +38,7 @@ struct mock_state {
     enum fault_mode fault;
     int m4;
     int g14x;
+    int drm_minor;
     unsigned handle;
     unsigned submits;
     int pending;
@@ -150,7 +151,7 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
     switch (req) {
     case DRM_IOCTL_VERSION:
         ((struct drm_version *)arg)->version_major = 1;
-        ((struct drm_version *)arg)->version_minor = 0;
+        ((struct drm_version *)arg)->version_minor = mock.drm_minor;
         strcpy(((struct drm_version *)arg)->name, "aurora");
         return 0;
     case DRM_IOCTL_ASAHI_GET_PARAMS: {
@@ -248,6 +249,13 @@ int main(void)
     assert(ctx && !ctx->chip_unvalidated && mock.submits == 0);
     agx_close(ctx);
 
+    /* Regular compute checks the interface, independent of the DRM minor. */
+    reset_mock(0x6000, 13, 'S', 2, DRM_ASAHI_GPU_HAL_LEGACY, 2, 8, FAULT_NONE);
+    mock.drm_minor = 1;
+    ctx = agx_open(path);
+    assert(ctx && !ctx->chip_unvalidated && mock.submits == 0);
+    agx_close(ctx);
+
     reset_mock(0x6040, 16, 'S', 3, DRM_ASAHI_GPU_HAL_200, 2, 10, FAULT_NONE);
     ctx = agx_open(path);
     assert(ctx && !ctx->chip_unvalidated && mock.submits == 0);
@@ -317,6 +325,8 @@ int main(void)
         uint32_t chip_id, gen, var, usc, hal, clusters, cores;
         const char *expect_hint;
     } refused[] = {
+        {0x6000, 13, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 8, "expected usc=2"},
+        {0x6040, 16, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, "incompatible Aurora ABI"},
         {0x6022, 14, 'D', 2, DRM_ASAHI_GPU_HAL_LEGACY, 8, 10, "M2 Ultra"},
         {0x6002, 13, 'D', 2, DRM_ASAHI_GPU_HAL_LEGACY, 8, 8, "M1 Ultra"},
         {0x6030, 15, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, "M3 family"},
@@ -324,7 +334,7 @@ int main(void)
         {0x6001, 14, 'G', 2, DRM_ASAHI_GPU_HAL_LEGACY, 1, 10, NULL}, /* chip ID and GPU disagree */
         {0x6020, 14, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, NULL}, /* G14X: wrong USC gen */
         {0x6020, 14, 'S', 2, DRM_ASAHI_GPU_HAL_200, 2, 10, NULL},    /* G14X: wrong HAL */
-        {0x6041, 16, 'C', 3, DRM_ASAHI_GPU_HAL_200, 4, 8, NULL},     /* G16: wrong cores/cluster */
+        {0x6041, 16, 'C', 3, DRM_ASAHI_GPU_HAL_200, 4, 8, "cores per cluster"},
         {0x6001, 13, 'C', 3, DRM_ASAHI_GPU_HAL_LEGACY, 4, 8, NULL},  /* G13: wrong USC gen */
         {0x6001, 13, 'C', 2, DRM_ASAHI_GPU_HAL_200, 4, 8, NULL},     /* G13: wrong HAL */
         {0x6041, 16, 'C', 3, DRM_ASAHI_GPU_HAL_LEGACY, 4, 10, NULL}, /* G16: wrong HAL */
@@ -341,7 +351,7 @@ int main(void)
             fflush(stderr);
             int saved = dup(STDERR_FILENO);
             assert(saved >= 0 && dup2(fileno(cap), STDERR_FILENO) >= 0);
-            assert(agx_open(path) == NULL && mock.submits == 0);
+            assert(agx_open(path) == NULL && mock.handle == 0 && mock.submits == 0);
             fflush(stderr);
             assert(dup2(saved, STDERR_FILENO) >= 0);
             close(saved);

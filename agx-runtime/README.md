@@ -62,7 +62,11 @@ barrier verification for the Ultras; upstream Aurora DRM + Mesa support and a
 new target/pack for M3 and M5+).
 
 `ba_open` expects an accessible Aurora render node at `/dev/dri/renderD128`
-and a driver that supports the required VM and queue interfaces. Each context
+and a driver that supports the required VM and queue interfaces. For ggml
+compute, the runtime checks the chip, USC and GPU HAL generations, core
+layout and VM limits reported by the driver. A known chip with an incompatible
+driver reports the expected and observed generations. The opt-in for untested
+chips never bypasses those checks. Each context
 has a single caller. Drain the queue before reusing a recorded dispatch slot
 for a different stream. Submit only trusted offline-generated GPU code that
 matches the target. Malformed code or commands can hang the GPU.
@@ -114,7 +118,7 @@ encoder and layout headers come from there. The UAPI headers are pinned by [uapi
 `src/native.h`, `src/native_g14x.h`, and `src/native_m4.h` are generated GPU programs, checked in
 so that ordinary builds need no shader compiler. Their source is
 [generator/](generator), a small program that builds each kernel with Mesa's
-Asahi compiler at revision `b55088aa4ee3004f99764d6f066a40623d61b243`.
+Asahi compiler pinned in [mesa.lock](mesa.lock).
 It also contains decoder kernels from the research tree that this library
 does not use.
 

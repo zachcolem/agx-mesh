@@ -16,8 +16,6 @@ else
 $(error Unknown TARGET "$(TARGET)". Choose g13s, g14x, or g16s)
 endif
 
-mesa_rev := b55088aa4ee3004f99764d6f066a40623d61b243
-uapi_headers := asahi_drm.h drm.h drm_mode.h
 builddir := $(OUT)/$(TARGET)
 objects := $(addprefix $(builddir)/,agx.o runtime.o)
 archive := $(builddir)/libagx-runtime.a
@@ -41,7 +39,7 @@ $(builddir)/config: Makefile FORCE
 	@if cmp -s "$@.tmp" "$@"; then rm "$@.tmp"; else mv "$@.tmp" "$@"; fi
 
 check-uapi-path:
-	@for name in $(uapi_headers); do \
+	@set -eu; . ./mesa.sh; for name in $$uapi_headers; do \
 	    test -r "$(UAPI)/$$name" || { \
 	        printf '%s\n' "Missing $(UAPI)/$$name. Set UAPI or run make fetch-uapi." >&2; exit 1; \
 	    }; \
@@ -49,20 +47,15 @@ check-uapi-path:
 
 # Fetch only when explicitly requested. UAPI can point to a separate header set.
 fetch-uapi:
-	@set -eu; dest="$(OUT)/uapi"; mkdir -p "$$dest"; \
-	    if command -v sha256sum >/dev/null 2>&1; then \
-	        checksum() { sha256sum -c "$$1"; }; \
-	    else \
-	        checksum() { shasum -a 256 -c "$$1"; }; \
-	    fi; \
-	    manifest="$(CURDIR)/uapi.sha256"; \
-	    if (cd "$$dest" && checksum "$$manifest") >/dev/null 2>&1; then exit 0; fi; \
+	@set -eu; AGX_RUNTIME="$(CURDIR)"; . ./mesa.sh; read_mesa_pin; \
+	    dest="$(OUT)/uapi"; mkdir -p "$$dest"; \
+	    if check_uapi "$$dest" >/dev/null 2>&1; then exit 0; fi; \
 	    tmp=$$(mktemp -d "$$dest/.fetch.XXXXXX"); trap 'rm -rf "$$tmp"' 0; \
-	    for name in $(uapi_headers); do \
-	        curl -fsSL --retry 2 "https://raw.githubusercontent.com/omacom/mesa/$(mesa_rev)/include/drm-uapi/$$name" -o "$$tmp/$$name"; \
+	    for name in $$uapi_headers; do \
+	        curl -fsSL --retry 2 "https://raw.githubusercontent.com/omacom/mesa/$$mesa_rev/include/drm-uapi/$$name" -o "$$tmp/$$name"; \
 	    done; \
-	    (cd "$$tmp" && checksum "$$manifest"); \
-	    for name in $(uapi_headers); do mv "$$tmp/$$name" "$$dest/$$name"; done
+	    check_uapi "$$tmp"; \
+	    for name in $$uapi_headers; do mv "$$tmp/$$name" "$$dest/$$name"; done
 
 check-headers:
 	$(CC) $(CPPFLAGS) -Iinclude $(target_macro) -std=c11 -Wall -Wextra -Werror -fsyntax-only tests/headers.c
@@ -90,7 +83,7 @@ check-mock: $(builddir)/test-runtime-mock
 
 # Rebuild the checked-in GPU programs from generator/ and compare. Linux only, builds part of Mesa.
 check-native:
-	./generator/generate.sh $(mesa_rev) "$(OUT)/native"
+	./generator/generate.sh "$(OUT)/native"
 	cmp "$(OUT)/native/native.h" src/native.h
 	cmp "$(OUT)/native/native_g14x.h" src/native_g14x.h
 	cmp "$(OUT)/native/native_m4.h" src/native_m4.h

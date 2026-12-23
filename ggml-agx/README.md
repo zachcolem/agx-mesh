@@ -37,8 +37,8 @@ cmake --build "$LLAMA_BUILD" --parallel 2 --target llama-cli ggml-base
 The compiler and pack build need Meson, Ninja, Mesa's build dependencies,
 `glslc`, Python 3, and a C/C++ toolchain. On the first run the compiler build
 downloads and verifies the pinned Mesa source archive. A previously fetched
-archive can be placed at `build/mesa-b55088aa4ee3004f99764d6f066a40623d61b243.tar.gz`
-for an offline build.
+archive can be placed at `build/mesa-<commit>.tar.gz` for an offline build.
+Use the commit in the first column of [mesa.lock](../agx-runtime/mesa.lock).
 
 On Debian 13, install the compiler and pack dependencies with:
 

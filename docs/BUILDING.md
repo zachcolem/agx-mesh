@@ -37,7 +37,7 @@ Use Linux arm64 for the integrated build. To run the result you need Linux on th
 JOBS=2 ./build.sh all g13s
 ```
 
-`verify` checks the exact Git revisions and tracked changes in both sibling checkouts. Set `MESH_ROOT` to an absolute directory containing those checkouts if they live elsewhere. The build does not need an Apple GPU, load a module, change memory limits or start an inference service.
+`verify` checks both sibling checkouts for the pinned commits and tracked changes. It also checks the Mesa pin and any cached compiler archive and driver headers, without downloading anything. Set `MESH_ROOT` to an absolute directory containing those checkouts if they live elsewhere. The build does not need an Apple GPU, load a module, change memory limits or start an inference service.
 
 | Phase | What it does |
 | --- | --- |
@@ -49,6 +49,26 @@ JOBS=2 ./build.sh all g13s
 | `./build.sh module` | Separate, optional kernel build. Requires headers for the target kernel. |
 
 The default target is `g13s`. For an M2 Pro or M2 Max, which nobody has tried, repeat the runtime, pack and plugin phases with `g14x`. For an M4, use `g16s`. `mesh.py` picks the right one for the chip, or accepts `--target`. Each target has its own kernel pack.
+
+## Updating Mesa or the driver headers
+
+[mesa.lock](../agx-runtime/mesa.lock) holds the `omacom/mesa` commit and the SHA-256
+of its GitHub source archive. Both shader generators and the driver header
+fetch read that line. Each Mesa revision gets its own Meson build directory.
+
+1. Review the new Mesa revision, its source archive and the changes under
+   `include/drm-uapi`. Update the lock and [the three header hashes](../agx-runtime/uapi.sha256)
+   together. Both generators check those hashes against the extracted source.
+2. Run `make -C agx-runtime fetch-uapi check-native` to refresh the headers and
+   compare all three generated GPU programs with the checked-in copies.
+   Investigate any difference before replacing a generated header.
+3. Run `./build.sh verify` and rebuild each target with `./build.sh all <target>`.
+   The plugin step checks the pack and its pin hashes against the record left by
+   `./build.sh pack <target>`. Rebuild older packs that lack this record.
+   The plugin's `BUILDINFO` records the compiler revision and checksums.
+4. Repeat the [hardware checks](HARDWARE.md#check-each-machine-first) and
+   [CPU accuracy comparison](BENCHMARKS.md) before using an updated build.
+   The offline checks cannot establish compatibility with a running kernel.
 
 ## Try inference without the Macs
 

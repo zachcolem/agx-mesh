@@ -169,24 +169,34 @@ find_unsupported_stub(const struct drm_asahi_params_global *p)
     return NULL;
 }
 
-static const struct backend *select_backend(const struct drm_asahi_params_global *p,
-                                            int *unvalidated)
+static const struct chip *find_chip(const struct drm_asahi_params_global *p)
 {
-    *unvalidated = 0;
-    const int g13_abi = p->usc_generation == 2 && p->gpu_hal_generation == DRM_ASAHI_GPU_HAL_LEGACY;
-    const int g16_abi = p->usc_generation == 3 && p->gpu_hal_generation == DRM_ASAHI_GPU_HAL_200 &&
-                        p->num_cores_per_cluster == M4_CORES_PER_CLUSTER;
     for (size_t i = 0; i < sizeof(chips) / sizeof(*chips); ++i) {
         const struct chip *c = &chips[i];
         if (p->chip_id == c->chip_id && p->gpu_generation == c->generation &&
             p->gpu_variant == c->variant &&
-            (!c->clusters || p->num_clusters_total == c->clusters) &&
-            (c->backend == &g16s ? g16_abi : g13_abi)) {
-            *unvalidated = c->access == OPT_IN;
-            return c->backend;
-        }
+            (!c->clusters || p->num_clusters_total == c->clusters))
+            return c;
     }
     return NULL;
+}
+
+/* A known SoC can still have a driver interface we cannot encode. */
+static int compatible_abi(const struct backend *b, const struct drm_asahi_params_global *p)
+{
+    const unsigned usc = b == &g16s ? 3 : 2;
+    const unsigned hal = b == &g16s ? DRM_ASAHI_GPU_HAL_200 : DRM_ASAHI_GPU_HAL_LEGACY;
+    if (p->usc_generation != usc || p->gpu_hal_generation != hal) {
+        fprintf(stderr, "Refusing incompatible Aurora ABI for chip=0x%x: expected usc=%u hal=%u, got usc=%u hal=%u\n",
+                p->chip_id, usc, hal, p->usc_generation, p->gpu_hal_generation);
+        return 0;
+    }
+    if (b == &g16s && p->num_cores_per_cluster != M4_CORES_PER_CLUSTER) {
+        fprintf(stderr, "Refusing chip=0x%x: expected %u cores per cluster, got %u\n",
+                p->chip_id, M4_CORES_PER_CLUSTER, p->num_cores_per_cluster);
+        return 0;
+    }
+    return 1;
 }
 
 struct command {
@@ -527,19 +537,8 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
     ctx->fd = identify(node, &p, purpose == COMPUTE_Q4);
     if (ctx->fd < 0)
         goto fail;
-    int unvalidated = 0;
-    const struct backend *b = ctx->backend = select_backend(&p, &unvalidated);
-    if (b && unvalidated && !allow_unvalidated()) {
-        fprintf(stderr,
-                "Refusing %s on unvalidated GPU chip=0x%x G%u%c (%ux%u, usc=%u, hal=%u). "
-                "Set AGX_ALLOW_UNVALIDATED=1 to try it. Model kernels have never run on this chip, so compare output with a CPU run.\n",
-                purpose == MAP_TEST ? "mapping" : "submission",
-                p.chip_id, p.gpu_generation, (char)p.gpu_variant,
-                p.num_clusters_total, p.num_cores_per_cluster,
-                p.usc_generation, p.gpu_hal_generation);
-        goto fail;
-    }
-    if (!b) {
+    const struct chip *chip = find_chip(&p);
+    if (!chip) {
         const struct unsupported_chip_stub *stub = find_unsupported_stub(&p);
         if (stub) {
             fprintf(stderr,
@@ -558,6 +557,19 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
         }
         goto fail;
     }
+    const struct backend *b = ctx->backend = chip->backend;
+    if (!compatible_abi(b, &p))
+        goto fail;
+    if (chip->access == OPT_IN && !allow_unvalidated()) {
+        fprintf(stderr,
+                "Refusing %s on unvalidated GPU chip=0x%x G%u%c (%ux%u, usc=%u, hal=%u). "
+                "Set AGX_ALLOW_UNVALIDATED=1 to try it. Model kernels have never run on this chip, so compare output with a CPU run.\n",
+                purpose == MAP_TEST ? "mapping" : "submission",
+                p.chip_id, p.gpu_generation, (char)p.gpu_variant,
+                p.num_clusters_total, p.num_cores_per_cluster,
+                p.usc_generation, p.gpu_hal_generation);
+        goto fail;
+    }
     if (!p.max_commands_per_submission || p.vm_start > b->usc_base ||
         p.vm_kernel_min_size > KERNEL_WINDOW ||
         p.vm_end < b->data_va + data_bytes + KERNEL_WINDOW) {
@@ -569,7 +581,7 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
                 p.usc_generation, p.gpu_hal_generation);
         goto fail;
     }
-    ctx->chip_unvalidated = unvalidated;
+    ctx->chip_unvalidated = chip->access == OPT_IN;
     ctx->chip_id = p.chip_id;
     ctx->gpu_generation = p.gpu_generation;
     ctx->gpu_variant = p.gpu_variant;
