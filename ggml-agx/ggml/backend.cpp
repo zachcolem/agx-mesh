@@ -671,6 +671,17 @@ static const char *format(ggml_type t)
         return nullptr;
     }
 }
+#ifdef BA_G13
+static bool fast_dense_enabled()
+{
+    static const bool on = [] {
+        const char *e = getenv("GGML_AGX_FAST_DENSE");
+        return e && !strcmp(e, "1");
+    }();
+    return on;
+}
+#endif
+
 struct Plan {
     Device *dev = nullptr; // nullptr for supports_op, before tensor allocation
     std::vector<Step> steps;
@@ -1184,6 +1195,19 @@ bool Plan::node(Tensor t)
         const bool dense_q8 = a->type == GGML_TYPE_Q8_0 && ((k & (k - 1)) != 0 || (k == 4096 && n > 2048));
         if (!id && tokens == 1 && (a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q6_K || dense_q8) && k >= 512 &&
             k % 256 == 0 && n % 2 == 0 && !((args.buffers[0] | args.buffers[1]) % 16)) {
+#ifdef BA_G13
+            if (fast_dense_enabled() && dev->permits(BA_FAST_DENSE) && (a->type == GGML_TYPE_Q4_K || dense_q8) &&
+                n % 4 == 0 && ggml_nbytes(a) <= UINT32_MAX && !(args.buffers[2] % 16)) {
+                const u32 rows = n >= 1024 && n % 8 == 0 ? 4 : 2;
+                const std::string name = std::string(dense_q8 ? "mv_q8_fast_r" : "mv_q4k_fast_r") +
+                                         std::to_string(rows);
+                if (dev->shaders.count(name)) {
+                    args.groups[0] = n / (2 * rows);
+                    args.groups[1] = 1;
+                    return emit(name, args, ggml_row_size(a->type, k) * n);
+                }
+            }
+#endif
             const u32 rows = n >= 1024 && n % 4 == 0 ? 4 : 2;
             const std::string name = shader + "_r" + std::to_string(rows) + "_c1";
             if (dev->shaders.count(name)) {

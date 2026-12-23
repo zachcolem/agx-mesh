@@ -114,6 +114,16 @@ class Profiles(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     self.plan("solo", "--profile", "qwen4")
 
+    def test_muse_auto_profile_only_adds_the_requested_kernel_switch(self):
+        self.model.write_bytes(gguf([("general.architecture", "muse-glimmer")]))
+        self.assert_generic()
+        env, cmd = self.plan("solo")
+        expected = (dict(env, GGML_AGX_FAST_DENSE="1"), cmd)
+        self.assertEqual(self.plan("solo", "--tune", "FAST_DENSE=1"), expected)
+        self.assertEqual(self.plan("solo", "--profile", "generic", "--tune", "FAST_DENSE=1"), expected)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.plan("solo", "--tune", "FAST_DENSE=1", "--tune", "Q8_PAIR=1")
+
     def test_generic_override_keeps_transport(self):
         self.model.write_bytes(gguf(self.qwen.items()))
         self.assert_generic("--profile", "generic")

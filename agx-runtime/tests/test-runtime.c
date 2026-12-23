@@ -146,7 +146,7 @@ static void check_policies(void)
     for (unsigned f = 0; f < BA_FEATURE_COUNT; ++f) {
         enum ba_policy expected = BA_OFF;
 #ifdef BA_G13
-        expected = BA_AUTO;
+        expected = f == BA_FAST_DENSE ? BA_EXPERIMENTAL : BA_AUTO;
 #elif defined(BA_G16)
         if (f == BA_GPU_DIRECT || f == BA_DEFER || f == BA_ELIDE_BARRIERS || f == BA_SHARED_GATE)
             expected = BA_EXPERIMENTAL;
@@ -157,6 +157,18 @@ static void check_policies(void)
         assert(ba_feature_policy(dev, f) == expected);
     }
     ba_close(dev);
+#ifdef BA_G13
+    // All three share the pack and may try ordinary tuning overrides.
+    const uint32_t shared[] = {0x8103, 0x6001, 0x8112};
+    for (unsigned i = 0; i < sizeof(shared) / sizeof(shared[0]); ++i) {
+        ctx.chip_unvalidated = 1;
+        ba_mock_chip(shared[i]);
+        dev = ba_open(256, 2);
+        assert(dev && ba_feature_policy(dev, BA_KERNEL_TUNING) == BA_EXPERIMENTAL);
+        assert(ba_feature_policy(dev, BA_FAST_DENSE) == BA_OFF);
+        ba_close(dev);
+    }
+#endif
     // Even if a fake driver accepts an unknown ID, never borrow another
     // chip's capabilities. The opt-in guard also wins over a known ID.
     for (int unvalidated = 0; unvalidated <= 1; ++unvalidated) {

@@ -14,7 +14,7 @@ def build(root, out, compiler):
     # Mirror e922afc ggml-vulkan's f32 subgroup-no-shmem variants. Leave
     # shader files in the llama.cpp checkout untouched.
     cursor = 0
-    agx3 = None
+    g13 = agx3 = None
     # GGML_AGX_PACK_BASE=<pack>: start from an existing pack and append only the kernels it does not hold yet.
     # The output then begins with the base pack byte for byte, so a pack whose build switches are not at hand
     # can be extended without changing any kernel that was gated with it. G13S record layout only
@@ -36,10 +36,11 @@ def build(root, out, compiler):
             cursor += (size + 127) & ~127
             at += 32 + 156 + size
         assert at == len(data)
+        g13 = base_magic == 0x1300ab01
         agx3 = False
         out.write(data)
     def add(name, filename, defs="", spec=()):
-        nonlocal cursor, agx3
+        nonlocal cursor, g13, agx3
         if name in have:
             return
         print(name, flush=True)
@@ -55,7 +56,9 @@ def build(root, out, compiler):
                                        env=dict(os.environ, BA_CODE_OFFSET=str(cursor)))
         # Use the actual compiler target from abi.h, independent of path.
         if agx3 is None:
-            agx3 = int.from_bytes(blob[:4], "little") in (0x1500ab01, 0x1600ab01)
+            magic = int.from_bytes(blob[:4], "little")
+            g13 = magic == 0x1300ab01
+            agx3 = magic in (0x1500ab01, 0x1600ab01)
         # AGX3 loaders embed the shader VA. Mirror ba_upload's code alignment.
         cursor += (int.from_bytes(blob[4:8], "little") + 127) & ~127
         assert 0 < len(name) < 32
@@ -774,6 +777,14 @@ layout(binding = 7) """ + gdn[last:]
     # Separate names keep TANH available when extending a pack with pre-TANH element kernels.
     add("tanh", "tensor.comp", "TANH=1 A_TYPE=float B_TYPE=float D_TYPE=float")
     add("linear_tanh", "tensor.comp", "TANH=1 LINEAR=1 A_TYPE=float B_TYPE=float D_TYPE=float")
+
+    # Append last. The runtime also checks the chip before honoring GGML_AGX_FAST_DENSE=1.
+    if g13:
+        for fmt, defs in (("q4k", "HALF_W4=1"), ("q8", "")):
+            filename = fmt + "_fast.comp"
+            shutil.copyfile(Path(__file__).with_name(filename), root / filename)
+            for rows in (2, 4):
+                add(f"mv_{fmt}_fast_r{rows}", filename, f"ROWS={rows} {defs}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

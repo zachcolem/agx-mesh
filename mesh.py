@@ -145,7 +145,8 @@ def parse(argv):
                               help="GPU settings (default: qwen4, workers do not read the model)")
         if role in ("rank", "solo", "probe"):
             mode.add_argument("--tune", action="append", default=[], metavar="NAME=VALUE",
-                              help="override a profile's GGML_AGX_NAME setting (repeatable, empty value unsets)")
+                              help="override a profile setting or try FAST_DENSE=1 on M1 Pro "
+                                   "(omit GGML_AGX_, repeatable, empty value unsets)")
             mode.add_argument("--no-fusions", action="store_true",
                               help="compare with separate GPU operations, keeping other tuning unchanged")
             mode.add_argument("--target", choices=("auto", *TARGETS), default="auto",
@@ -247,15 +248,20 @@ def gpu_settings(profile, chip, overrides=()):
     for feature, flags in groups.items():
         if chip.enabled(feature) and (feature != "FUSIONS" or chip.enabled("KERNEL_TUNING")):
             settings.update(flags)
+    # Only explicit requests may add a kernel switch to the generic profile.
+    allowed = {name: feature for feature, flags in groups.items() for name in flags}
+    allowed.update({name: name for name in chip_caps.MANUAL_KERNELS})
     for override in overrides:
         name, sep, value = override.partition("=")
-        feature = next((f for f, flags in groups.items() if name in flags), None)
+        feature = allowed.get(name)
         if not sep or feature is None:
             raise ValueError(f"--tune needs NAME=VALUE from the {profile} profile for {chip.target}")
+        if name in chip_caps.MANUAL_KERNELS and value not in ("", "0", "1"):
+            raise ValueError(f"--tune {name} expects 0, 1 or an empty value")
         # An opt-in chip may try individual kernel choices. It may never
         # override a native restriction on synchronization, caching or fusing.
         if value and chip.policy(feature) == "OFF":
-            raise ValueError(f"--tune {name} requires {feature}, disabled on {chip.name}")
+            raise ValueError(f"--tune {name} is disabled on {chip.name} ({feature} is OFF)")
         settings[name] = value
     return {"GGML_AGX_" + key: value for key, value in settings.items() if value}
 
@@ -357,7 +363,7 @@ def explain_gpu(args, settings):
                      if chip.policy("KERNEL_TUNING") == "EXPERIMENTAL" else "Kernel overrides are disabled.")
         print(f"[agx-mesh] WARNING {chip.name} is untested. Automatic tuning is off. {overrides}", file=sys.stderr)
     for policy, notice in (("PENDING", "pending validation on this build"), ("EXPERIMENTAL", "experimental")):
-        active = [flag for flag in chip_caps.ALGORITHMS if chip.policy(flag) == policy
+        active = [flag for flag in (*chip_caps.ALGORITHMS, *chip_caps.MANUAL_KERNELS) if chip.policy(flag) == policy
                   and settings.get("GGML_AGX_" + flag, "0") != "0"]
         if active:
             print(f"[agx-mesh] {chip.name} settings are {notice} ({', '.join(active)}).", file=sys.stderr)

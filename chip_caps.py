@@ -8,8 +8,10 @@ TABLE = Path(__file__).resolve().parent / "agx-runtime" / "chips.def"
 # same name. They require neither a new model profile nor per-chip tiles.
 ALGORITHMS = ("VERIFY_FUSE", "VERIFY_FUSE2", "VERIFY_FUSE3", "WEIGHTED8",
               "PREFILL_HC", "PREFILL_SHARED", "FAST_SEL", "SHARED_GATE")
+# Explicit switches available across profiles, independent of a pack's tuning defaults.
+MANUAL_KERNELS = ("FAST_DENSE",)
 FEATURES = ("GPU_DIRECT", "DEFER", "BARRIER", "ELIDE_BARRIERS", "JOIN_CDM", "CACHE",
-            "FUSIONS", *ALGORITHMS, "KERNEL_TUNING")
+            "FUSIONS", *ALGORITHMS, "KERNEL_TUNING", *MANUAL_KERNELS)
 COVERAGE = {"MODEL": "tested with a model", "NO_MODEL": "tested without a model", "UNTESTED": "untested"}
 
 
@@ -72,6 +74,7 @@ def read_table(path=TABLE):
             if (chip and feature in FEATURES and feature not in chip.features and all(r in evidence for r in refs)
                     and (policy not in ("AUTO", "PENDING") or any(evidence[r].coverage != "UNTESTED" for r in refs))
                     and (policy != "PENDING" or feature in ALGORITHMS)
+                    and (feature not in MANUAL_KERNELS or policy in ("OFF", "EXPERIMENTAL"))
                     and (chip.access == "TESTED" or policy == "OFF"
                          or (feature, policy) == ("KERNEL_TUNING", "EXPERIMENTAL"))):
                 chip.features[feature] = Capability(policy, tuple(evidence[r] for r in refs))

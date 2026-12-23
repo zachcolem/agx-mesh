@@ -34,10 +34,11 @@ not establish accuracy, prove that every fusion matched or change the policy.
 | `CACHE` | Enable the graph cache and its early cut option. |
 | `FUSIONS` | Let the planner try matching adjacent operations. The shader, shape, type, use-count and alias checks still apply. `--no-fusions` forces the separate plans. |
 | `KERNEL_TUNING` | Enable the model profile's individual kernel choices. Experimental means individual `--tune` overrides only. |
+| `FAST_DENSE` | Try [single-token Q4_K and Q8_0 kernels](#m1-pro-dense-kernels) on M1 Pro. Requires an explicit request even with `generic`. |
 
 The general algorithms have separate rows. A chip can use radix selection
 or one of the verification groups without taking another chip's tile sizes.
-The `generic` model profile remains the untuned control.
+The `generic` model profile remains the untuned control by default.
 
 ## Direct mode is a group decision
 
@@ -62,6 +63,60 @@ Two M1 Pros ran Qwen4 with the tuned profile and direct communication.
 The [benchmark report](BENCHMARKS.md) and [recorded timings](../measurements/qwen4.json)
 identify the build, workloads and CPU comparisons. These measurements
 predate the current repository layout. They cover the combined configuration.
+
+## M1 Pro dense kernels
+
+For Muse Glimmer, add `--tune FAST_DENSE=1` to `solo` or to each M1 Pro
+`rank`. Use `--profile generic` on the ranks. The client reads the GGUF
+metadata and needs no tuning flag. Omit the switch to run the control.
+The launcher reports the experiment on stderr and `--dry-run` shows the
+setting. A direct plugin user can set `GGML_AGX_FAST_DENSE=1`.
+
+Only M1 Pro (`t6000`) allows this experiment. M1, M1 Max and M2 share
+the `g13s` pack but cannot select these kernels, even through the
+environment. The planner keeps the ordinary kernel for ineligible
+shapes or a missing specialization. This choice is independent of
+graph fusion and GPU-direct.
+
+On 23 December 2026, M1 Pros with 32 GB each ran Muse Glimmer 1.5 30B
+Q4_K_M on `1150238` with llama.cpp `3de8c5a7`. This build predates
+the chip check and launcher switch. Each setup ran the [six prompts](../measurements/varied.json)
+once, generating 256 tokens per prompt with greedy sampling and no
+drafting. All six reply hashes matched across all four runs.
+
+| Setup | Off (tokens/s) | On (tokens/s) | Change |
+| --- | ---: | ---: | ---: |
+| One Mac | 6.27 | 7.26 | +15.8% |
+| Two Macs, GPU-direct | 10.73 | 11.94 | +11.3% |
+
+Accuracy against an FP32 CPU reference over 2,040 scored positions
+is shown as mean KL divergence ± standard error and top-1 agreement.
+
+| Setup | Batch | KL off | KL on | Top-1 in both runs |
+| --- | ---: | ---: | ---: | ---: |
+| One Mac | 1 | 0.002102 ± 0.000088 | 0.002108 ± 0.000089 | 98.039% |
+| Two Macs | 1 | 0.002105 ± 0.000089 | 0.002107 ± 0.000089 | 98.039% |
+| Two Macs | 512 | 0.002100 ± 0.000089 | 0.002100 ± 0.000089 | 98.088% |
+
+The finished switch was then run on two M1 Pros through `mesh.py rank
+--profile generic`, with llama.cpp `c0422e38`. The prompts and settings
+were the same, and the Macs cooled to 60 °C before each prompt. The KL
+runs decoded one token at a time and compared with a CPU run of the
+same file over 2,040 positions.
+
+| Model file | Off (tokens/s) | On (tokens/s) | Change | Same replies | KL off | KL on | Top-1 in both runs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q4_K_M | 10.10 | 11.17 | +10.6% | 6 of 6 | see above | 0.002107 ± 0.000089 | 98.039% |
+| Q8_0 | 7.42 | 9.07 | +22.2% | 4 of 6 | 0.000828 ± 0.000056 | 0.000827 ± 0.000056 | 98.725% |
+
+The new kernels round differently, so greedy Q8_0 replies can take a
+different wording. Two of the six did, and repeating the run gave the
+same text. The KL shows no measurable loss of accuracy.
+
+Qwen4-35B-A3B UD-Q4_K_XL gave the same six 1,024-token replies with the
+switch on as without it, with no speed gain beyond the variation between
+runs. Leave it off for that model. Other models, and long prompts with
+the switch on, have not been tested.
 
 ## Mixed model run
 

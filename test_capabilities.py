@@ -173,6 +173,39 @@ class Capabilities(unittest.TestCase):
             self.launch(*args, "--tune", flag + "=1", error="--tune needs")
         self.assertNotIn("GGML_AGX_", self.launch(*args, "--profile", "generic")[0])
 
+    def test_fast_dense_is_an_explicit_m1_pro_switch(self):
+        self.compat.write_bytes(b"apple,t6000\0")
+        feature = mesh.CHIPS["t6000"].features["FAST_DENSE"]
+        self.assertEqual(feature.policy, "EXPERIMENTAL")
+        self.assertEqual(feature.evidence[0].coverage, "MODEL")
+        self.assertIn("#m1-pro-dense-kernels", feature.evidence[0].source)
+        for profile in ("generic", "qwen4"):
+            args = [*self.rank, "--profile", profile, "--dry-run"]
+            default, err = self.launch(*args)
+            self.assertNotIn("FAST_DENSE", default + err)
+            enabled, err = self.launch(*args, "--tune", "FAST_DENSE=1")
+            self.assertIn("experimental (FAST_DENSE)", err)
+            self.assertIn("GGML_AGX_FAST_DENSE=1 ", enabled)
+            self.assertEqual(enabled.replace("GGML_AGX_FAST_DENSE=1 ", ""), default)
+            for value in ("0", ""):
+                cmd, err = self.launch(*args, "--tune", "FAST_DENSE=1", "--tune", "FAST_DENSE=" + value)
+                self.assertNotIn("FAST_DENSE", err)
+                expected = "GGML_AGX_FAST_DENSE=0 " if value else ""
+                self.assertEqual(cmd, enabled.replace("GGML_AGX_FAST_DENSE=1 ", expected))
+            self.launch(*args, "--tune", "FAST_DENSE=true", error="FAST_DENSE expects")
+
+    def test_fast_dense_cannot_be_enabled_by_a_shared_pack_or_opt_in(self):
+        os.environ["AGX_ALLOW_UNVALIDATED"] = "1"
+        for chip in mesh.CHIPS.values():
+            if chip.soc == "t6000":
+                continue
+            self.compat.write_text("apple," + chip.soc + "\0")
+            with self.subTest(soc=chip.soc):
+                self.assertEqual(chip.policy("FAST_DENSE"), "OFF")
+                for profile in ("generic", "qwen4"):
+                    self.launch(*self.rank, "--dry-run", "--target", chip.target, "--profile", profile,
+                                "--tune", "FAST_DENSE=1", error=f"FAST_DENSE is disabled on {chip.name}")
+
     def test_m4_shared_gate_is_independent(self):
         self.compat.write_bytes(b"apple,t6040\0")
         args = [*self.rank, "--gpu-direct", "on", "--dry-run"]
@@ -219,6 +252,7 @@ class Capabilities(unittest.TestCase):
     def test_bad_table_changes_fail_closed(self):
         text = chip_caps.TABLE.read_text()
         for entry in ("CAP(0x6000, GPU_DIRECT, OFF, NO_TEST)", "CAP(0x6001, GPU_DIRECT, AUTO, M1_PAIR)",
+                      "CAP(0x6040, FAST_DENSE, AUTO, M4_RUN)",
                       "CAP(0x6040, CACHE, AUTO, TYPO)", "CAP(0x6040, CACHE, AUTO, NO_TEST)",
                       "CAP(0x6040, GUP_DIRECT, AUTO, M1_PAIR)", "CAP(0x06000, CACHE, AUTO, M1_PAIR)",
                       "CAP(0xffff, CACHE, AUTO, M1_PAIR)", 'CHIP(0x6000, 13, \'S\', 0, g13s, TESTED, "M1", M1_PAIR)'):

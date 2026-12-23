@@ -35,7 +35,7 @@ if [ "$target" = g15s ]; then
     # bypasses the launcher. Never report a GPU fusion pass for this test.
     env -i LD_LIBRARY_PATH="$LLAMA_BUILD/bin" GGML_AGX_VERIFY_FUSE=3 \
         GGML_AGX_COMM_DIRECT=1 GGML_AGX_COMM_DEFER=1 GGML_AGX_ELIDE_BARRIERS=1 \
-        GGML_AGX_SHARED_GATE=1 GGML_AGX_JOIN_CDM=1 ./test-fusions chip-off
+        GGML_AGX_SHARED_GATE=1 GGML_AGX_JOIN_CDM=1 GGML_AGX_FAST_DENSE=1 ./test-fusions chip-off
     echo "PASS g15s unfused fallback and host staging (mock)"
     exit
 fi
@@ -57,6 +57,9 @@ env -i LD_LIBRARY_PATH="$LLAMA_BUILD/bin" GGML_AGX_VERIFY_FUSE=1 GGML_AGX_VERIFY
     GGML_AGX_VERIFY_FUSE3=1 ./test-fusions qwen4
 env -i LD_LIBRARY_PATH="$LLAMA_BUILD/bin" GGML_AGX_VERIFY_FUSE=1 GGML_AGX_DISABLE_FUSIONS=1 ./test-fusions flag-off
 if [ "$mode" = mock ]; then
-    env -i LD_LIBRARY_PATH="$LLAMA_BUILD/bin" GGML_AGX_VERIFY_FUSE=1 ./test-fusions chip-off
+    env -i LD_LIBRARY_PATH="$LLAMA_BUILD/bin" ./test-fusions dense-off
+    env -i LD_LIBRARY_PATH="$LLAMA_BUILD/bin" GGML_AGX_FAST_DENSE=1 ./test-fusions dense-on
+    env -i LD_LIBRARY_PATH="$LLAMA_BUILD/bin" GGML_AGX_FAST_DENSE=1 GGML_AGX_VERIFY_FUSE=1 ./test-fusions chip-off
+    echo "PASS $target dense kernel selection and fallback (mock)"
 fi
 echo "PASS $target fusion tests ($mode)"

@@ -135,8 +135,9 @@ To change one GPU setting in the active profile, use `--tune NAME=VALUE`.
 Omit the `GGML_AGX_` prefix shown by `--dry-run`. For instance,
 `--tune Q8_PAIR=0` disables paired projections, and `--tune EXPERT_GU=`
 removes the expert gate override. Repeat `--tune` for multiple settings.
-Only names in the selected profile for that chip are accepted. These options
-are for comparisons. Check output against the CPU when changing them.
+For dense models such as Muse Glimmer on M1 Pro, `--profile generic` also
+accepts [`--tune FAST_DENSE=1`](CHIPS.md#m1-pro-dense-kernels) on `solo`
+or each `rank`. Check output against the CPU when changing settings.
 
 The `qwen4` profile enables three groups of verification fusions on M1 Pro
 and M4 Pro. On [M4 Pro](CHIPS.md#m4-pro-validation), the shared expert

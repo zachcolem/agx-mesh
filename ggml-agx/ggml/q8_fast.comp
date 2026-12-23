@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// One token, two independent 32-lane subgroups. Scalar layout keeps
+// offset 2 and stride 34 while allowing a single i16x4 payload load.
+layout(local_size_x = 64) in;
+struct Block { uint16_t d; i16vec4 q[4]; };
+layout(scalar, binding = 0) readonly buffer Weights { Block w[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Shape { uint k, sa, sb, n; } p;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x % 32;
+    uint first = (gl_WorkGroupID.x * 2 + gl_LocalInvocationID.x / 32) * ROWS;
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) acc[r] = 0.0;
+    [[dont_unroll]] for (uint t = 0; t < p.k; t += 256) {
+        uint h[ROWS];
+        i16vec4 q[ROWS];
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            uint block = (first + r) * (p.k / 32) + t / 32 + lane / 4;
+            h[r] = uint(w[block].d);
+            q[r] = w[block].q[lane % 4];
+        }
+        uint j = t / 4 + 2 * lane;
+        vec4 a = x[j], b = x[j + 1];
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            float d = unpackHalf2x16(h[r]).x;
+            // Native signed byte conversion reads the low byte of each
+            // halfword. Only the four odd bytes need a shift.
+            vec4 lo = vec4(i8vec4(q[r])), hi = vec4(i8vec4(q[r] >> 8));
+            acc[r] = fma(d, dot(vec4(a.xz, b.xz), lo) + dot(vec4(a.yw, b.yw), hi), acc[r]);
+        }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        float v = subgroupAdd(acc[r]);
+        if (lane == r) y[first + r] = v;
+    }
+}

@@ -475,6 +475,41 @@ void replay()
     a.check("replay128_direct", gdn_replay_direct, q, write, q->ne[0], state);
 }
 #endif
+#ifndef TEST_AGX_GPU
+// Request the actual dispatch with fusion disabled. A silently ignored
+// opt-in must fail the positive control even when the ordinary kernel works.
+void dense_kernels(bool enabled)
+{
+    auto project = [enabled](ggml_type type, int k, int n, const char *ordinary,
+                             const char *fast = nullptr, unsigned groups = 0) {
+        Graph a;
+        T weights = ggml_new_tensor_2d(a.ctx, type, k, n);
+        a.add(ggml_mul_mat(a.ctx, weights, a.f(k)));
+        auto &shaders = a.mem.owner->shaders;
+        auto plan = a.plan(false);
+        assert(plan.steps.size() == 1);
+        if (enabled && fast) {
+            assert(plan.steps[0].kernel == &shaders.at(fast));
+            assert(plan.steps[0].args.groups[0] == groups);
+            auto removed = shaders.extract(fast);
+            plan = a.plan(false);
+            shaders.insert(std::move(removed));
+        }
+        assert(plan.steps.size() == 1 && plan.steps[0].kernel == &shaders.at(ordinary));
+    };
+    project(GGML_TYPE_Q8_0, 4096, 2048, "mv_q8_0"); // Qwen4 boundary
+#ifdef BA_AGX3
+    project(GGML_TYPE_Q8_0, 4096, 6656, "mv_q8_0");
+    project(GGML_TYPE_Q4_K, 6656, 512, "mv_q4_k");
+#else
+    project(GGML_TYPE_Q8_0, 4096, 6656, "mv_q8_0_r4_c1", "mv_q8_fast_r4", 832);
+    project(GGML_TYPE_Q8_0, 6656, 512, "mv_q8_0_r2_c1", "mv_q8_fast_r2", 128);
+    project(GGML_TYPE_Q4_K, 6656, 4096, "mv_q4_k_r4_c1", "mv_q4k_fast_r4", 512);
+    project(GGML_TYPE_Q4_K, 6656, 512, "mv_q4_k_r2_c1", "mv_q4k_fast_r2", 128);
+    project(GGML_TYPE_Q8_0, 4096, 2050, "mv_q8_0_r2_c1"); // incomplete output group
+#endif
+}
+#endif
 #if defined(BA_G15S) && !defined(TEST_AGX_GPU)
 void check_g15s_pack(Device &device)
 {
@@ -544,6 +579,18 @@ int main(int argc, char **argv)
     assert(registry());
     auto device = acquire();
     assert(device);
+#ifndef TEST_AGX_GPU
+    if (group == "dense-on" || group == "dense-off" || group == "chip-off") {
+#ifdef BA_G13
+        // The mock uses M1 Pro by default and M1 Max for chip-off.
+        dense_kernels(group == "dense-on");
+#else
+        dense_kernels(false);
+#endif
+        if (group != "chip-off")
+            return 0;
+    }
+#endif
     if (group == "chip-off" || group == "flag-off") {
 #if defined(BA_G15S) && !defined(TEST_AGX_GPU)
         assert(vf_mask() == all);
