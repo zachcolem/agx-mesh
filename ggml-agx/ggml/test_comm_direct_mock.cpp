@@ -1375,44 +1375,57 @@ static void test_fault(const FaultCase &fc)
     (void)busy;
 }
 
-// The peer is late by more than comm_wait allows: the GPU gives up, records
-// it, later waits return at once, and the host reports that reduction.
-static void test_spin_limit()
+// Delay the first GPU wait. Advance to a nonzero sequence with synchronous
+// host exchanges so a late test thread cannot exhaust the short GPU wait
+// budget on a reduction before the injected delay.
+static void check_delayed_wait(ba_direct_params prm, bool expect_dead)
 {
     Pair p;
-    ba_direct_params prm = test_params();
-    prm.wait_lines = 32;
-    // Tens of milliseconds in all: an exchange on a busy test host has been
-    // seen to outlast 6 lines, and this is still far less than the delay.
-    const uint32_t brief[4] = {1u << 20, 31, 1u << 20, 0};
-    memcpy(prm.wait_pause, brief, sizeof(brief));
     prm.xchg_timeout_ms = 8000;
     assert(p.up(prm, prm));
+    constexpr int prefix = 3;
+    LinkState &l = p.link(0);
     {
-        LinkState &l = p.link(0);
         std::lock_guard<std::mutex> lock(g_link_mu);
         l.fault = F_DELAY;
-        l.fault_at = 5; // hello + 3 reductions, so reduction seq 3
+        l.fault_at = 1 + prefix + 1; // hello, prefix, first GPU exchange
         l.delay_ms = 2500;
     }
-    std::vector<Op> script(20);
-    for (Op &op : script)
-        op.n = 4096;
+    std::vector<Op> script(20, {GGML_TYPE_F32, 4096});
+    for (int i = 0; i < prefix; ++i)
+        script[i].type = GGML_TYPE_F16; // one host chunk per reduction
+    script[prefix - 1].sync_after = true; // verify the sums before the fault
     Result res[2];
     run_both(p, script, RunOpts{}, res);
+    {
+        std::lock_guard<std::mutex> lock(g_link_mu);
+        assert(l.exchanges == l.fault_at);
+    }
     for (int i = 0; i < 2; ++i) {
         ba_direct_counters c = p.counters(i);
+        assert(res[i].verified == prefix && c.host_chunks == prefix);
         assert(res[i].failed_at >= 0 || !res[i].sync_ok);
-        assert(p.r[i].dev.wait_limit >= 1);
-        assert(c.error == ETIMEDOUT && c.error_seq == 3);
-        // Sticky: exactly one wait ran to the limit, the rest returned at once.
-        assert(p.r[i].dev.wait_limit == 1 && !p.r[i].dev.job_timed_out);
+        assert(c.error == ETIMEDOUT && c.error_seq == prefix && !p.r[i].dev.job_timed_out);
+        // Sticky: exactly one wait failed, the rest returned at once.
+        if (expect_dead)
+            assert(p.r[i].dev.wait_dead == 1 && p.r[i].dev.wait_limit == 0);
+        else
+            assert(p.r[i].dev.wait_limit == 1 && p.r[i].dev.wait_dead == 0);
     }
+}
+
+static void test_spin_limit()
+{
+    ba_direct_params prm = test_params();
+    prm.wait_lines = 32;
+    const uint32_t brief[4] = {1u << 20, 31, 1u << 20, 0};
+    memcpy(prm.wait_pause, brief, sizeof(brief));
+    check_delayed_wait(prm, false);
     printf("ok GPU wait limit reported at the right reduction on both ranks\n");
 }
 
 // The host heartbeat. Same delayed exchange as test_spin_limit, twice:
-//  - heartbeat running (every 2 ms) and a short dead-host window: the wait
+//  - heartbeat running (every 1 ms) and a short dead-host window: the wait
 //    must not give up early. It runs to its ordinary line limit, as it would
 //    without the heartbeat (a slow peer is treated exactly as before).
 //  - heartbeat far too slow for the window (one beat a second), which is what
@@ -1421,7 +1434,6 @@ static void test_spin_limit()
 //    behind it return at once.
 static void test_heartbeat(bool beating)
 {
-    Pair p;
     ba_direct_params prm = test_params();
     prm.wait_lines = 64;
     // Pauses as in test_spin_limit; no heartbeat for 24 of them ends the wait.
@@ -1431,29 +1443,7 @@ static void test_heartbeat(bool beating)
     const uint32_t brief[4] = {1u << 20, 31, 1u << 20, 24u << 20};
     memcpy(prm.wait_pause, brief, sizeof(brief));
     prm.beat_us = beating ? 1000 : 1000000;
-    prm.xchg_timeout_ms = 8000;
-    assert(p.up(prm, prm));
-    {
-        LinkState &l = p.link(0);
-        std::lock_guard<std::mutex> lock(g_link_mu);
-        l.fault = F_DELAY;
-        l.fault_at = 5;
-        l.delay_ms = 2500;
-    }
-    std::vector<Op> script(20);
-    for (Op &op : script)
-        op.n = 4096;
-    Result res[2];
-    run_both(p, script, RunOpts{}, res);
-    for (int i = 0; i < 2; ++i) {
-        ba_direct_counters c = p.counters(i);
-        assert(res[i].failed_at >= 0 || !res[i].sync_ok);
-        assert(c.error == ETIMEDOUT && c.error_seq == 3 && !p.r[i].dev.job_timed_out);
-        if (beating)
-            assert(p.r[i].dev.wait_limit == 1 && p.r[i].dev.wait_dead == 0);
-        else
-            assert(p.r[i].dev.wait_dead == 1 && p.r[i].dev.wait_limit == 0);
-    }
+    check_delayed_wait(prm, !beating);
     printf("ok host heartbeat: %s\n", beating ? "a live host's wait runs to its line limit, not shorter"
                                                : "without a beat the wait gives up after the dead-host window");
 }
