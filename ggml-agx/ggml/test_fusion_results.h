@@ -35,6 +35,14 @@ static void compare_results(ggml_context *ctx, ggml_cgraph *g, const Plan &fused
 {
     ggml_cpu_init();
     fill_inputs(ctx);
+    const bool selection_only = g->n_nodes == 1 && g->nodes[0]->op == GGML_OP_TOP_K;
+    if (selection_only) {
+        // Unique scores avoid a tie at the cutoff. The CPU may return the
+        // selected set in a different order from either GPU algorithm.
+        T scores = g->nodes[0]->src[0];
+        for (int64_t i = 0; i < ggml_nelements(scores); ++i)
+            static_cast<float *>(scores->data)[i] = float((i * 4093 + i / scores->ne[0] * 101) % scores->ne[0]);
+    }
     const auto bytes = ggml_used_mem(ctx);
     auto *host = static_cast<uint8_t *>(ggml_get_mem_buffer(ctx));
     auto *dev = fused.dev->dev;
@@ -67,7 +75,11 @@ static void compare_results(ggml_context *ctx, ggml_cgraph *g, const Plan &fused
         }
         // The router writes IDs and matching weights. ggml_top_k explicitly
         // allows any order, so compare each token's pairs in expert order.
-        if (top_k) {
+        if (selection_only) {
+            assert(top_k > 0 && out.size() % top_k == 0);
+            for (size_t i = 0; i < out.size(); i += top_k)
+                std::sort(out.begin() + i, out.begin() + i + top_k);
+        } else if (top_k) {
             const size_t n = out.size() / 2;
             assert(n % top_k == 0 && 2 * n == out.size());
             std::vector<std::pair<float, float>> pairs(top_k);
@@ -109,6 +121,10 @@ static void compare_results(ggml_context *ctx, ggml_cgraph *g, const Plan &fused
         t->buffer = buffer;
 
     assert(a.size() == ref.size() && b.size() == ref.size());
+    if (selection_only) {
+        assert(a == ref && b == ref);
+        return;
+    }
     for (size_t i = 0; i < ref.size(); ++i) {
         const float scale = std::max(1.f, std::abs(ref[i]));
         // The CPU quantizes the activation before a quantized dot product.

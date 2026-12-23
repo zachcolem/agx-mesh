@@ -21,6 +21,18 @@ import mesh
 class Commands(unittest.TestCase):
     hosts = ["--hosts", "10.0.0.1", "10.0.0.2"]
 
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.compat = Path(tmp.name) / "compatible"
+        self.compat.write_bytes(b"apple,t6000\0")
+        dt = patch.object(mesh, "DT_COMPAT", self.compat)
+        dt.start()
+        self.addCleanup(dt.stop)
+        render = patch.object(mesh, "RENDER", self.compat.parent / "render")
+        render.start()
+        self.addCleanup(render.stop)
+
     def test_pair(self):
         for rank in (0, 1):
             env, cmd = mesh.plan(mesh.parse(["rank", *self.hosts, "--index", str(rank),
@@ -58,6 +70,7 @@ class Commands(unittest.TestCase):
     def test_gpu_direct(self):
         for target, choice, direct in (("g13s", "auto", True), ("g16s", "auto", False),
                                        ("g16s", "on", True), ("g13s", "off", False)):
+            self.compat.write_bytes(b"apple,t6000\0" if target == "g13s" else b"apple,t6040\0")
             env, _ = mesh.plan(mesh.parse(["rank", *self.hosts, "--index", "0", "--link", "/dev/tb_xdma0",
                                            "--target", target, "--gpu-direct", choice]))
             self.assertEqual("GGML_AGX_COMM_DIRECT" in env, direct)
@@ -120,6 +133,7 @@ class Commands(unittest.TestCase):
 import os, sys, mesh
 from pathlib import Path
 mesh.preflight = lambda args: None
+mesh.detect_chip = lambda: mesh.CHIPS["t6000"]
 mesh.PLUGIN = Path("/nonexistent/libggml-agx.so")
 original_plan = mesh.plan
 def stub(args):
@@ -201,9 +215,9 @@ mesh.main()
         table = Path(mesh.__file__).parent / "agx-runtime" / "chips.def"
         lines = table.read_text().splitlines()
         self.assertEqual(len(mesh.TARGETS), sum(line.startswith("TARGET(") for line in lines))
-        self.assertEqual(len(mesh.SOC_TARGETS), sum(line.startswith("CHIP(") for line in lines))
+        self.assertEqual(len(mesh.CHIPS), sum(line.startswith("CHIP(") for line in lines))
         self.assertEqual(set(check_pack.FORMATS), set(mesh.TARGETS))
-        self.assertLessEqual(set(mesh.SOC_TARGETS.values()), set(mesh.TARGETS))
+        self.assertLessEqual({c.target for c in mesh.CHIPS.values()}, set(mesh.TARGETS))
 
     def test_target_selection_and_m4_autodetect(self):
         with tempfile.TemporaryDirectory() as d:
@@ -219,12 +233,13 @@ mesh.main()
             ):
                 p = Path(d) / "compatible"
                 p.write_bytes(compat)
-                self.assertEqual(mesh.detect_target(p), expected)
-            self.assertEqual(mesh.detect_target(Path(d) / "missing"), "g13s")
+                self.assertEqual(mesh.detect_chip(p).target, expected)
+            self.assertIsNone(mesh.detect_chip(Path(d) / "missing"))
 
-        # Explicit --target g14x and g16s select their own plugins and drop G13S-only flags.
+        # On a build host, preview the plugin without G13S-only flags.
+        self.compat.unlink()
         for tgt in ("g14x", "g16s"):
-            env, cmd = mesh.plan(mesh.parse(["probe", "--target", tgt]))
+            env, cmd = mesh.plan(mesh.parse(["probe", "--target", tgt, "--dry-run"]))
             self.assertEqual(env["GGML_BACKEND_PATH"], str(mesh.BUILD / tgt / "libggml-agx.so"))
             self.assertNotIn("GGML_AGX_BARRIER", env)
             self.assertNotIn("GGML_AGX_ELIDE_BARRIERS", env)
@@ -232,21 +247,19 @@ mesh.main()
             self.assertEqual(cmd, [str(mesh.BIN / "check-rms"), "AGX0"])
 
             env_rank, _ = mesh.plan(mesh.parse(["rank", *self.hosts, "--index", "0",
-                                                "--link", "/dev/tb_xdma0", "--target", tgt]))
+                                                "--link", "/dev/tb_xdma0", "--target", tgt, "--dry-run"]))
             self.assertEqual(env_rank["GGML_BACKEND_PATH"], str(mesh.BUILD / tgt / "libggml-agx.so"))
             self.assertEqual(env_rank["GGML_AGX_XDMA_DEV"], "/dev/tb_xdma0")
             self.assertNotIn("GGML_AGX_COMM_DIRECT", env_rank)
             self.assertNotIn("GGML_AGX_COMM_DEFER", env_rank)
 
-        with patch.object(mesh, "detect_target", return_value="g16s"):
-            preview = ["solo", "--model", "model.gguf", "--profile", "qwen4", "--dry-run"]
-            env_auto, _ = mesh.plan(mesh.parse(preview))
-            self.assertEqual(env_auto["GGML_BACKEND_PATH"], str(mesh.BUILD / "g16s" / "libggml-agx.so"))
-            self.assertNotIn("GGML_AGX_BARRIER", env_auto)
-            # Explicit --target g13s overrides auto-detection.
-            env_override, _ = mesh.plan(mesh.parse([*preview, "--target", "g13s"]))
-            self.assertEqual(env_override["GGML_BACKEND_PATH"], str(mesh.PLUGIN))
-            self.assertEqual(env_override["GGML_AGX_BARRIER"], "0x174")
+        self.compat.write_bytes(b"apple,t6040\0")
+        preview = ["solo", "--model", "model.gguf", "--profile", "qwen4", "--dry-run"]
+        env_auto, _ = mesh.plan(mesh.parse(preview))
+        self.assertEqual(env_auto["GGML_BACKEND_PATH"], str(mesh.BUILD / "g16s" / "libggml-agx.so"))
+        self.assertNotIn("GGML_AGX_BARRIER", env_auto)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            mesh.parse([*preview, "--target", "g13s"])
 
     def test_launch_prints_plugin_hash(self):
         import hashlib
@@ -259,6 +272,7 @@ mesh.main()
 import sys, mesh
 from pathlib import Path
 mesh.preflight = lambda args: None
+mesh.detect_chip = lambda: mesh.CHIPS["t6000"]
 mesh.PLUGIN = Path({str(fake_plugin)!r})
 orig = mesh.plan
 def stub(args):
@@ -290,6 +304,7 @@ mesh.main()
             mesh_dir = root / "agx-mesh"
             mesh_dir.mkdir()
             shutil.copy2(Path(mesh.__file__).parent / "build.sh", mesh_dir / "build.sh")
+            shutil.copy2(Path(mesh.__file__).parent / "chip_caps.py", mesh_dir / "chip_caps.py")
             for sibling in ("boltlink", "llama.cpp"):
                 (root / sibling).mkdir()
             (mesh_dir / "ggml-agx").mkdir()

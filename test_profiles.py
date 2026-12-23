@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import gguf_meta
 import mesh
@@ -45,10 +46,16 @@ class Profiles(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.model = Path(tmp.name) / "unrelated name.gguf"
+        dt = patch.object(mesh, "DT_COMPAT", Path(tmp.name) / "missing")
+        dt.start()
+        self.addCleanup(dt.stop)
+        render = patch.object(mesh, "RENDER", Path(tmp.name) / "render")
+        render.start()
+        self.addCleanup(render.stop)
 
     def plan(self, role, *extra):
-        hosts = self.hosts if role == "client" else []
-        return mesh.plan(mesh.parse([role, "--model", str(self.model), *hosts, *extra]))
+        options = self.hosts if role == "client" else ["--target", "g13s"]
+        return mesh.plan(mesh.parse([role, "--model", str(self.model), "--dry-run", *options, *extra]))
 
     def test_tuned_profile_with_mixed_metadata_in_any_order(self):
         fields = [("tokenizer.ggml.tokens", struct.pack("<IIQ", 9, 8, 2) + string("") + string("word")),
@@ -74,7 +81,9 @@ class Profiles(unittest.TestCase):
         for chip in ("g14x", "g16s"):
             env, cmd = self.plan("solo", "--target", chip)
             self.assertIn("draft-mtp", cmd)
-            self.assertFalse(any(k.startswith("GGML_AGX_") for k in env))
+            gpu = {k: v for k, v in env.items() if k.startswith("GGML_AGX_")}
+            expected = {"GGML_AGX_" + flag: "1" for flag in mesh.chip_caps.ALGORITHMS if flag != "SHARED_GATE"}
+            self.assertEqual(gpu, {"GGML_AGX_DISABLE_FUSIONS": "1"} if chip == "g14x" else expected)
 
     def assert_generic(self, *extra):
         for role in ("solo", "client"):
@@ -109,11 +118,12 @@ class Profiles(unittest.TestCase):
         self.model.write_bytes(gguf(self.qwen.items()))
         self.assert_generic("--profile", "generic")
         for target in mesh.TARGETS:
-            args = [*self.rank, "--target", target]
+            args = [*self.rank, "--target", target, "--dry-run"]
             env, cmd = mesh.plan(mesh.parse(args))
             plain, plain_cmd = mesh.plan(mesh.parse([*args, "--profile", "generic"]))
             self.assertEqual(plain_cmd, cmd)
-            self.assertEqual(plain, {k: v for k, v in env.items() if k not in mesh.gpu_settings("qwen4", target)})
+            tuning = mesh.gpu_settings("qwen4", mesh.chip_caps.preview_chip(target))
+            self.assertEqual(plain, {k: v for k, v in env.items() if k not in tuning})
             self.assertIn("GGML_AGX_XDMA_DEV", plain)
             self.assertNotIn("GGML_AGX_BARRIER", plain)
             self.assertEqual("GGML_AGX_COMM_DIRECT" in plain, target == "g13s")
@@ -122,14 +132,14 @@ class Profiles(unittest.TestCase):
         self.model.write_bytes(gguf(self.qwen.items()))
         for role in (self.rank, ["solo", "--model", str(self.model)], ["probe"]):
             for profile in ("qwen4", "generic"):
-                args = [*role, "--target", "g13s", "--profile", profile]
+                args = [*role, "--target", "g13s", "--profile", profile, "--dry-run"]
                 env, cmd = mesh.plan(mesh.parse(args))
                 self.assertNotIn("GGML_AGX_DISABLE_FUSIONS", env)
                 self.assertEqual(mesh.plan(mesh.parse([*args, "--no-fusions"])),
                                  (dict(env, GGML_AGX_DISABLE_FUSIONS="1"), cmd))
 
     def test_tuning_overrides_stay_within_selected_profile(self):
-        args = [*self.rank, "--target", "g13s"]
+        args = [*self.rank, "--target", "g13s", "--dry-run"]
         env, cmd = mesh.plan(mesh.parse(args))
         changed, same_cmd = mesh.plan(mesh.parse([*args, "--tune", "Q8_PAIR=0", "--tune", "EXPERT_GU=",
                                                 "--tune", "VERIFY_FUSE=chain,router",

@@ -40,7 +40,9 @@ The work builds on llama.cpp and ggml, Mesa, and the Aurora DRM driver. It does 
 
 ## Chip support
 
-Supporting more GPU models requires access to that hardware. 
+Run `./mesh.py capabilities` to list the chips or `./mesh.py capabilities --chip t6040`
+to see the M4 Pro's defaults and [test evidence](docs/CHIPS.md). GPU-direct
+requires agreement from every Mac in the group.
 
 | Chip | Status |
 | --- | --- |

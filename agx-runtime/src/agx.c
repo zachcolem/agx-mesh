@@ -26,6 +26,8 @@
 
 #include "agx_internal.h"
 
+#define EVIDENCE(...)
+#define CAP(...)
 #define CHIP(...)
 #define TARGET(name, magic, header) enum { name##_magic = magic };
 #include "../chips.def"
@@ -79,11 +81,13 @@ static const struct chip {
     int access;
 } chips[] = {
 #define TARGET(...)
-#define CHIP(id, generation, variant, clusters, target, access, name) \
+#define CHIP(id, generation, variant, clusters, target, access, name, evidence) \
     {id, generation, variant, clusters, &target, access},
 #include "../chips.def"
 #undef CHIP
 #undef TARGET
+#undef CAP
+#undef EVIDENCE
 };
 
 /* Contributor stubs for unsupported Apple Silicon GPUs.

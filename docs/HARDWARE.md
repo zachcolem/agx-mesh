@@ -24,7 +24,7 @@ We chose Omarchy partly for its kernel. On the M1 Pro, `linux-aurora` lets Apple
 
 To get back to macOS later, shut down and hold the power button for the startup options. From Linux, `sudo asahi-bless --next --set-boot-macos -y` followed by a reboot starts macOS once, and the restart after that returns to Linux.
 
-Omarchy supports M1, M2 and M3 Macs. M4 and newer are not supported yet; M4 is in testing on its edge channel, which is what our M4 Pro runs. All of our model results come from M1 Pros. This project does not run on M3 or Ultra chips, whatever Omarchy supports, so check [the chip table](../README.md#chip-support) before installing. See [Omarchy's Mac page](https://omarchy.org/manual/mac-support/) for the details and for removing it again.
+Omarchy supports M1, M2 and M3 Macs. M4 and newer are not supported yet; M4 is in testing on its edge channel, which is what our M4 Pro runs. The published benchmarks use M1 Pros. See [mixed-chip results](CHIPS.md#mixed-model-run) for the M4 Pro. This project does not run on M3 or Ultra chips, whatever Omarchy supports, so check [the chip table](../README.md#chip-support) before installing. See [Omarchy's Mac page](https://omarchy.org/manual/mac-support/) for the details and for removing it again.
 
 ## What each Mac needs
 
@@ -104,7 +104,7 @@ does not change its settings. Use `--dry-run` to see the resulting command.
 
 | Profile | Server | GPU |
 | --- | --- | --- |
-| `qwen4` | Three draft tokens with built-in multi-token prediction (MTP) | Measured tuning on `g13s` only |
+| `qwen4` | Three draft tokens with built-in multi-token prediction (MTP) | [Algorithms and tuning for the detected chip](CHIPS.md) |
 | `generic` | Ordinary decoding without a draft model | Backend defaults for the selected target |
 
 Automatic selection uses `qwen4` for the 35B-A3B graph with one MTP layer.
@@ -138,7 +138,9 @@ removes the expert gate override. Repeat `--tune` for multiple settings.
 Only names in the selected profile for that chip are accepted. These options
 are for comparisons. Check output against the CPU when changing them.
 
-The `qwen4` profile on `g13s` enables three groups of verification fusions.
+The `qwen4` profile enables three groups of verification fusions on M1 Pro
+and M4 Pro. On [M4 Pro](CHIPS.md#m4-pro-validation), the shared expert
+projection stays separate unless you pass `--tune SHARED_GATE=1`.
 To try just the `chain` and `router` matchers from those groups, clear
 the two extra group switches as well as setting the list.
 

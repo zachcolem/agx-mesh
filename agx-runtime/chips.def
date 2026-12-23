@@ -1,24 +1,69 @@
-/* The one list of supported GPUs. agx.c includes it, and mesh.py, build.sh and
- * check_pack.py read it as text, so keep one entry per line.
+/* One entry per line. C includes this file, and the launcher and build
+ * tools read it as text. See docs/CHIPS.md for evidence and promotion.
  *
  * TARGET(name, pack magic, pack header bytes)
- * CHIP(chip id, generation, variant, clusters, target, access, "name")
+ * EVIDENCE(key, extent of testing, pointer)
+ * CHIP(chip id, generation, variant, clusters, target, access, name, evidence)
+ * CAP(chip id, feature, policy, evidence, ...)
  *
- * The chip id is also the SoC number Linux reports: 0x6000 is apple,t6000.
- * Zero clusters accepts any count. TESTED chips have run on real hardware; the
- * README says how far each has been taken. OPT_IN chips have never been run and
- * are refused unless AGX_ALLOW_UNVALIDATED=1. Only list single-die parts whose Mesa
- * launch packet and shader encoding match the target's pack. */
+ * 0x6000 is apple,t6000 in the device tree. Zero clusters accepts any count.
+ * Only list single-die parts matching the pack's launch and shader encoding.
+ * OPT_IN requires AGX_ALLOW_UNVALIDATED=1 and the hardware self-checks.
+ * A missing capability is OFF with NO_TEST evidence. Never inherit from a pack.
+ */
 TARGET(g13s, 0x1300ab01, 156)
 TARGET(g14x, 0x1400ab01, 156)
 TARGET(g16s, 0x1600ab01, 1232)
 
-CHIP(0x6000, 13, 'S', 0, g13s, TESTED, "M1 Pro")
-CHIP(0x8103, 13, 'G', 1, g13s, OPT_IN, "M1")
-CHIP(0x6001, 13, 'C', 4, g13s, OPT_IN, "M1 Max")
-CHIP(0x8112, 14, 'G', 1, g13s, OPT_IN, "M2")
-CHIP(0x6020, 14, 'S', 2, g14x, OPT_IN, "M2 Pro")
-CHIP(0x6021, 14, 'C', 4, g14x, OPT_IN, "M2 Max")
-CHIP(0x6040, 16, 'S', 2, g16s, TESTED, "M4 Pro")
-CHIP(0x8132, 16, 'G', 1, g16s, OPT_IN, "M4")
-CHIP(0x6041, 16, 'C', 4, g16s, OPT_IN, "M4 Max")
+EVIDENCE(M1_PAIR, MODEL, "docs/CHIPS.md#m1-pro-pair")
+EVIDENCE(M4_RUN, MODEL, "docs/CHIPS.md#mixed-model-run")
+EVIDENCE(M4_DIRECT, MODEL, "docs/CHIPS.md#experimental-m4-direct")
+EVIDENCE(LINK_TEST, NO_MODEL, "docs/CHIPS.md#direct-link-test")
+EVIDENCE(M4_PROFILE, MODEL, "docs/CHIPS.md#m4-pro-validation")
+EVIDENCE(M4_FIXTURES, NO_MODEL, "docs/CHIPS.md#m4-pro-fusion-checks")
+EVIDENCE(M4_ELIDE, MODEL, "docs/CHIPS.md#barrier-stress")
+EVIDENCE(NO_TEST, UNTESTED, "docs/CHIPS.md#untested")
+
+CHIP(0x6000, 13, 'S', 0, g13s, TESTED, "M1 Pro", M1_PAIR)
+CHIP(0x8103, 13, 'G', 1, g13s, OPT_IN, "M1", NO_TEST)
+CHIP(0x6001, 13, 'C', 4, g13s, OPT_IN, "M1 Max", NO_TEST)
+CHIP(0x8112, 14, 'G', 1, g13s, OPT_IN, "M2", NO_TEST)
+CHIP(0x6020, 14, 'S', 2, g14x, OPT_IN, "M2 Pro", NO_TEST)
+CHIP(0x6021, 14, 'C', 4, g14x, OPT_IN, "M2 Max", NO_TEST)
+CHIP(0x6040, 16, 'S', 2, g16s, TESTED, "M4 Pro", M4_RUN)
+CHIP(0x8132, 16, 'G', 1, g16s, OPT_IN, "M4", NO_TEST)
+CHIP(0x6041, 16, 'C', 4, g16s, OPT_IN, "M4 Max", NO_TEST)
+
+CAP(0x6000, GPU_DIRECT, AUTO, M1_PAIR)
+CAP(0x6000, DEFER, AUTO, M1_PAIR)
+CAP(0x6000, BARRIER, AUTO, M1_PAIR)
+CAP(0x6000, ELIDE_BARRIERS, AUTO, M1_PAIR)
+CAP(0x6000, JOIN_CDM, AUTO, M1_PAIR)
+CAP(0x6000, CACHE, AUTO, M1_PAIR)
+CAP(0x6000, FUSIONS, AUTO, M1_PAIR)
+CAP(0x6000, VERIFY_FUSE, AUTO, M1_PAIR)
+CAP(0x6000, VERIFY_FUSE2, AUTO, M1_PAIR)
+CAP(0x6000, VERIFY_FUSE3, AUTO, M1_PAIR)
+CAP(0x6000, WEIGHTED8, AUTO, M1_PAIR)
+CAP(0x6000, PREFILL_HC, AUTO, M1_PAIR)
+CAP(0x6000, PREFILL_SHARED, AUTO, M1_PAIR)
+CAP(0x6000, FAST_SEL, AUTO, M1_PAIR)
+CAP(0x6000, SHARED_GATE, AUTO, M1_PAIR)
+CAP(0x6000, KERNEL_TUNING, AUTO, M1_PAIR)
+
+CAP(0x8103, KERNEL_TUNING, EXPERIMENTAL, NO_TEST)
+CAP(0x6001, KERNEL_TUNING, EXPERIMENTAL, NO_TEST)
+CAP(0x8112, KERNEL_TUNING, EXPERIMENTAL, NO_TEST)
+
+CAP(0x6040, GPU_DIRECT, EXPERIMENTAL, M4_DIRECT, LINK_TEST)
+CAP(0x6040, DEFER, EXPERIMENTAL, M4_DIRECT, LINK_TEST)
+CAP(0x6040, ELIDE_BARRIERS, EXPERIMENTAL, M4_ELIDE)
+CAP(0x6040, FUSIONS, AUTO, M4_RUN, M4_FIXTURES)
+CAP(0x6040, VERIFY_FUSE, AUTO, M4_PROFILE, M4_FIXTURES)
+CAP(0x6040, VERIFY_FUSE2, AUTO, M4_PROFILE, M4_FIXTURES)
+CAP(0x6040, VERIFY_FUSE3, AUTO, M4_PROFILE, M4_FIXTURES)
+CAP(0x6040, WEIGHTED8, AUTO, M4_PROFILE, M4_FIXTURES)
+CAP(0x6040, PREFILL_HC, AUTO, M4_PROFILE, M4_FIXTURES)
+CAP(0x6040, PREFILL_SHARED, AUTO, M4_PROFILE, M4_FIXTURES)
+CAP(0x6040, FAST_SEL, AUTO, M4_PROFILE, M4_FIXTURES)
+CAP(0x6040, SHARED_GATE, EXPERIMENTAL, M4_PROFILE, M4_FIXTURES)

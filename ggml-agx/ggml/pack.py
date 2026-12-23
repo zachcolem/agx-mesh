@@ -738,6 +738,8 @@ layout(binding = 7) """ + gdn[last:]
         gdnd = gdnd.replace(old_store, new_store)
         (root / "pending_direct.comp").write_text(gdnd)
         add("replay128_direct", "pending_direct.comp", common + " USE_SUBGROUP_ADD=1", (128, 0, 32, 32, 0, 1))
+    # Keep the original record position and default for standalone Q8OCC2 builds.
+    if os.environ.get("GGML_AGX_SHARED_GATE", os.environ.get("GGML_AGX_Q8OCC2")) == "1":
         shutil.copyfile(Path(__file__).with_name("shared_gate.comp"), root / "shared_gate.comp")
         add("prefill_shared_gate", "shared_gate.comp")
     if os.environ.get("GGML_AGX_Q8OCC3") == "1":

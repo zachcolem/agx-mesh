@@ -14,6 +14,17 @@ struct ba_device;
 struct ba_device *ba_open(unsigned code_bytes, unsigned capacity);
 int ba_drm_fd(const struct ba_device *dev);
 int ba_unvalidated(const struct ba_device *dev);
+// Eligibility on the opened device. An explicit request is still required
+// for an experimental feature. Protocol and graph checks always apply.
+enum ba_feature {
+    BA_GPU_DIRECT, BA_DEFER, BA_BARRIER, BA_ELIDE_BARRIERS, BA_JOIN_CDM,
+    BA_CACHE, BA_FUSIONS, BA_KERNEL_TUNING,
+    BA_VERIFY_FUSE, BA_VERIFY_FUSE2, BA_VERIFY_FUSE3, BA_WEIGHTED8,
+    BA_PREFILL_HC, BA_PREFILL_SHARED, BA_FAST_SEL, BA_SHARED_GATE,
+    BA_FEATURE_COUNT
+};
+enum ba_policy { BA_OFF, BA_EXPERIMENTAL, BA_AUTO, BA_PENDING };
+enum ba_policy ba_feature_policy(const struct ba_device *dev, enum ba_feature feature);
 void ba_close(struct ba_device *dev);
 void *ba_alloc(struct ba_device *dev, uint64_t va, size_t bytes, uint32_t *handle);
 void *ba_alloc_shared(struct ba_device *dev, size_t bytes, uint32_t *handle);

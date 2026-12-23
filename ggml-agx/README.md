@@ -77,10 +77,10 @@ LD_LIBRARY_PATH="$LLAMA_BUILD/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   "$LLAMA_BUILD/bin/llama-cli" --list-devices
 ```
 
-A matching render node and driver are required for execution. Only M1 Pro has
-been tested with models. See the chip table in the `agx-runtime` README for the
-chips that can be tried with `AGX_ALLOW_UNVALIDATED=1`; on those, reduced
-barriers, barrier elision, stream joining and GPU-direct communication stay off.
+A matching render node and driver are required for execution. See the
+[chip table and hardware evidence](../docs/CHIPS.md) for tested configurations.
+On chips requiring `AGX_ALLOW_UNVALIDATED=1`, reduced barriers, barrier
+elision, stream joining, the graph cache, fusions and GPU-direct stay off.
 On open, the backend runs a startup check on four kernels from the shipped pack
 (cooperative matrix, MoE expert, split/merge attention and 4-token verify, each
 with at least 128 workgroups) against a CPU reference and refuses to open on any

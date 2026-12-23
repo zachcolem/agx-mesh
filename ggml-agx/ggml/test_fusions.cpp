@@ -5,6 +5,8 @@
 #include <cassert>
 #ifdef TEST_AGX_GPU
 #include "ggml-cpu.h"
+#else
+extern "C" void ba_mock_chip(uint32_t id);
 #endif
 
 namespace {
@@ -51,10 +53,15 @@ struct Graph {
     {
         Plan p;
         p.dev = mem.owner.get();
-        p.allow_fusion = fuse;
+        p.allow_fusion = fuse && allow_fusions(p.dev->dev);
         for (int j = 0; j < g->n_nodes; ++j) {
-            if (vf_computed(g->nodes[j]))
-                assert(plan_node(p, g, j) == GGML_STATUS_SUCCESS);
+            if (!vf_computed(g->nodes[j]))
+                continue;
+            const int first = j;
+            assert(plan_node(p, g, j) == GGML_STATUS_SUCCESS);
+            // A match may consume a shorter prefix, never a skipped operation.
+            for (int k = first + 1; k <= j; ++k)
+                assert(vf_noop(g->nodes[k]) || vf_computed(g->nodes[k]));
         }
         assert(p.valid);
         return p;
@@ -74,6 +81,13 @@ struct Graph {
 #ifdef TEST_AGX_GPU
         compare_results(ctx, g, fused, plain);
 #endif
+        T last = g->nodes[g->n_nodes - 1];
+        if (!vf_noop(last)) {
+            assert(vf_computed(last));
+            last->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            plan(true);
+            last->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        }
 
         // An unavailable specialization must still produce a complete plan.
         auto removed = shaders.extract(kernel);
@@ -149,6 +163,11 @@ void chain(bool strided)
         mid = ggml_scale(a.ctx, x, 0.5f);
     }
     T y = a.add(ggml_silu(a.ctx, mid));
+    // Before disabling the final node, prove this exact graph fuses.
+    assert(a.plan(true).steps.size() == 1 && a.plan(false).steps.size() == 2);
+    y->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+    assert(a.plan(true).steps == a.plan(false).steps && a.plan(true).steps.size() == 1);
+    y->flags |= GGML_TENSOR_FLAG_COMPUTE;
     a.check(strided ? "vf2_chain5" : "vf_chain", strided ? vf2_chain5 : vf_chain, x, y, x->ne[1], mid);
 }
 
@@ -181,23 +200,62 @@ void router(bool full)
             x, y, x->ne[full ? 1 : 2], full ? sm : rows);
 }
 
-void norm(int width, bool rope = false)
+void norm(int width, bool rope = false, int heads = 1)
 {
     Graph a;
-    T x = a.f(width, 1, 4);
+    T x = a.f(width, heads, 4);
     T rms = ggml_rms_norm(a.ctx, x, 1e-5f);
     T y = ggml_mul(a.ctx, rms, a.f(width));
-    if (rope) {
+    if (!heads) {
+        a.add(y);
+        assert(ggml_is_empty(y));
+        assert(a.plan(true).steps.empty() && a.plan(false).steps.empty());
+    } else if (rope) {
         int sections[] = {8, 8, 8, 8};
         y = ggml_rope_multi(a.ctx, y, a.ids(16), nullptr, 64, sections, GGML_ROPE_TYPE_MROPE,
                             2048, 10000.f, 1.f, 0.f, 1.f, 32.f, 1.f);
         a.check("vf3_norm_rope", vf3_norm_rope, x, a.add(y), x->ne[0], rms);
-    } else if (width == 64) {
+    } else if (width < 2048) {
         a.check("vf_norm", vf_norm, x, a.add(y), x->ne[0], rms);
     } else {
+#ifdef BA_G16
+        assert(false && "wide RMS kernels require the g13s pack");
+#else
         auto match = [](Plan &p, const ggml_cgraph *g, int &j) { return rms_mul(p, g, j); };
         a.check(width == 2048 ? "rms2048_mul" : "rms_wide_mul", match, x, a.add(y), x->ne[0], rms);
+#endif
     }
+}
+
+void uneven_thirds()
+{
+    // Whole-head thirds, before rotating the rank order between layers.
+    // Qwen4 has two KV heads (0/1/1) and 32 recurrent value heads (10/11/11).
+    for (int rank = 0; rank < 3; ++rank) {
+        auto share = [rank](int heads) { return (rank + 1) * heads / 3 - rank * heads / 3; };
+        printf("testing thirds rank=%d kv=%d recurrent=%d\n", rank, share(2), share(32));
+        norm(256, false, share(2));
+        norm(128, false, share(32));
+    }
+}
+
+void radix_selection(int width)
+{
+    Graph a;
+    a.add(ggml_top_k(a.ctx, a.f(width, 2), 2048));
+    printf("testing selection_radix width=%d\n", width);
+    auto &shaders = a.mem.owner->shaders;
+    auto fast = a.plan(true);
+    assert(fast.steps.size() == 1 && fast.steps[0].kernel == &shaders.at("selection_radix"));
+    // --no-fusions intentionally leaves algorithm choices alone. Remove the
+    // specialized shader temporarily to exercise the bitonic fallback.
+    auto removed = shaders.extract("selection_radix");
+    auto plain = a.plan(true);
+    shaders.insert(std::move(removed));
+    assert(plain.steps.size() == 1 && plain.steps[0].kernel == &shaders.at("selection"));
+#ifdef TEST_AGX_GPU
+    compare_results(a.ctx, a.g, fast, plain);
+#endif
 }
 
 void scale_silu(bool q8)
@@ -209,7 +267,12 @@ void scale_silu(bool q8)
     ggml_set_output(scale);
     T view = ggml_view_2d(a.ctx, scale, 16, 4, scale->nb[1], 16);
     T y = a.add(ggml_silu(a.ctx, view));
-    a.check(q8 ? "mv_q8_0_vf3_uk4f4" : "vf_scale_silu", q8 ? vf3_q8_hc_silu : vf_scale_silu,
+#ifdef BA_G16
+    const char *projection = "mv_q8_0_vf3_hc_silu";
+#else
+    const char *projection = "mv_q8_0_vf3_uk4f4";
+#endif
+    a.check(q8 ? projection : "vf_scale_silu", q8 ? vf3_q8_hc_silu : vf_scale_silu,
             x, y, x->ne[1], mm);
 }
 
@@ -290,14 +353,29 @@ void hc(int tokens, bool combined)
             combined ? vf3_hc_post_gain : +match, x, post, x->ne[0], sig);
 }
 
-void shared(int tokens, bool projection = false)
+enum class Projection { Absent, Fused, Separate };
+
+void shared(int tokens, Projection mode = Projection::Absent)
 {
     Graph a;
     T x = a.f(2048, tokens);
+    const bool projection = mode != Projection::Absent;
     T raw = projection ? ggml_mul_mat(a.ctx, a.f(2048), a.f(2048, tokens)) : a.f(1, tokens);
     T sig = ggml_sigmoid(a.ctx, raw);
     T product = ggml_mul(a.ctx, x, sig);
     T y = a.add(ggml_add(a.ctx, a.f(2048, tokens), product));
+    if (mode == Projection::Separate) {
+        // Turning the projection off must leave the three-op fusion available.
+        auto &shaders = a.mem.owner->shaders;
+        auto plan = a.plan(true);
+        assert(plan.steps.size() == 2);
+        assert(plan.steps[0].kernel != &shaders.at("prefill_shared_gate"));
+        assert(plan.steps[1].kernel == &shaders.at("prefill_shared"));
+#ifdef TEST_AGX_GPU
+        compare_results(a.ctx, a.g, plan, a.plan(false));
+#endif
+        return;
+    }
     auto match = [](Plan &p, const ggml_cgraph *g, int &j) {
         return prefill_gate(p, g, j, g->nodes[j]->ne[1] <= 16 ? VF_SHARED : 0u);
     };
@@ -327,6 +405,7 @@ void sum8(int tokens, bool weighted)
     a.check(weighted ? "weighted8" : "sum8", match, x, a.add(y), x->ne[1], weighted ? root : first);
 }
 
+#ifndef BA_G16
 void swiglu(bool routed)
 {
     Graph a;
@@ -392,6 +471,7 @@ void replay()
     a.add(ggml_view_1d(a.ctx, out, ggml_nelements(q), 0));
     a.check("replay128_direct", gdn_replay_direct, q, write, q->ne[0], state);
 }
+#endif
 } // namespace
 
 int main(int argc, char **argv)
@@ -404,9 +484,37 @@ int main(int argc, char **argv)
         return 0;
     }
     setbuf(stdout, nullptr);
+#ifndef TEST_AGX_GPU
+    // Same pack, different chip. Force the production planner to
+    // lower a known match as two operations even with the matcher enabled.
+    if (group == "chip-off") {
+#ifdef BA_G16
+        ba_mock_chip(0x6041);
+#else
+        ba_mock_chip(0x6001);
+#endif
+    }
+#endif
     assert(registry());
     auto device = acquire();
     assert(device);
+    if (group == "chip-off" || group == "flag-off") {
+        assert(!allow_fusions(device->dev));
+        if (group == "chip-off")
+            assert(!device->verify_mask);
+        Graph a;
+        a.add(ggml_mul(a.ctx, ggml_rms_norm(a.ctx, a.f(64, 1, 4), 1e-5f), a.f(64)));
+        auto plan = a.plan(true);
+        assert(plan.steps.size() == 2);
+        assert(plan.steps[0].kernel != &device->shaders.at("vf_norm"));
+        return 0;
+    }
+    assert(allow_fusions(device->dev) && device->verify_mask == vf_mask());
+    if (group == "gate-off") {
+        printf("testing separate projection with prefill_shared\n");
+        shared(4, Projection::Separate);
+        return 0;
+    }
     inplace_reader();
     if (group == "3") {
         assert(vf_mask() == all);
@@ -428,18 +536,25 @@ int main(int argc, char **argv)
         router(false);
         scale_silu(false);
         norm(64);
+        uneven_thirds();
+        radix_selection(2387);
+        radix_selection(9998);
+#ifndef BA_G16
         norm(2048);
         norm(3072);
+#endif
         for (int n : {4, 256}) {
             hc(n, false);
             shared(n);
             sum8(n, true);
         }
         sum8(4, false);
-        shared(4, true);
+        shared(4, Projection::Fused);
+#ifndef BA_G16
         swiglu(true);
         swiglu(false);
         q8_pair();
         replay();
+#endif
     }
 }

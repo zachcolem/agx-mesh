@@ -10,7 +10,14 @@
 #include <sys/mman.h>
 
 static struct backend target = {.magic = BA_MAGIC, .usc_base = BA_BASE};
-static struct agx ctx = {.backend = &target, .max_commands = AGX_MAX_COMMANDS};
+#ifdef BA_G13
+#define MOCK_CHIP 0x6000
+#elif defined(BA_G16)
+#define MOCK_CHIP 0x6040
+#else
+#define MOCK_CHIP 0x6020
+#endif
+static struct agx ctx = {.backend = &target, .chip_id = MOCK_CHIP, .max_commands = AGX_MAX_COMMANDS};
 static uint8_t *code, *grid, *args;
 static uint32_t *stream;
 static unsigned submits, scratches, releases;
@@ -124,6 +131,45 @@ int agx_drain(struct agx *device)
     return rc;
 }
 
+#ifndef BA_RETIRE_TEST
+void ba_mock_chip(uint32_t id)
+{
+    ctx.chip_id = id;
+}
+
+static void check_policies(void)
+{
+    struct ba_device *dev = ba_open(256, 2);
+    assert(dev && ba_feature_policy(dev, BA_FEATURE_COUNT) == BA_OFF);
+    for (unsigned f = 0; f < BA_FEATURE_COUNT; ++f) {
+        enum ba_policy expected = BA_OFF;
+#ifdef BA_G13
+        expected = BA_AUTO;
+#elif defined(BA_G16)
+        if (f == BA_GPU_DIRECT || f == BA_DEFER || f == BA_ELIDE_BARRIERS || f == BA_SHARED_GATE)
+            expected = BA_EXPERIMENTAL;
+        if (f == BA_FUSIONS || f == BA_VERIFY_FUSE || f == BA_VERIFY_FUSE2 || f == BA_VERIFY_FUSE3 ||
+            f == BA_WEIGHTED8 || f == BA_PREFILL_HC || f == BA_PREFILL_SHARED || f == BA_FAST_SEL)
+            expected = BA_AUTO;
+#endif
+        assert(ba_feature_policy(dev, f) == expected);
+    }
+    ba_close(dev);
+    // Even if a fake driver accepts an unknown ID, never borrow another
+    // chip's capabilities. The opt-in guard also wins over a known ID.
+    for (int unvalidated = 0; unvalidated <= 1; ++unvalidated) {
+        ctx.chip_unvalidated = unvalidated;
+        ba_mock_chip(unvalidated ? MOCK_CHIP : 0xffff);
+        dev = ba_open(256, 2);
+        assert(dev);
+        for (unsigned f = 0; f < BA_FEATURE_COUNT; ++f)
+            assert(ba_feature_policy(dev, f) == BA_OFF);
+        ba_close(dev);
+    }
+    ctx.chip_unvalidated = 0;
+}
+#endif
+
 #ifdef BA_RETIRE_TEST
 unsigned ba_calls(void)
 {
@@ -149,6 +195,7 @@ unsigned ba_released(void)
 
 int main(void)
 {
+    check_policies();
     struct ba_device *dev = ba_open(256, 2);
     assert(dev && ba_run(dev) < 0);
     assert(!ba_prepare_scratch(dev) && !ba_prepare_scratch(dev) && scratches == 1);
@@ -212,11 +259,13 @@ int main(void)
     assert(ba_open(256, 2) == NULL);
     target.magic = BA_MAGIC;
     puts("PASS native G16S command encoding, replay and buffer lifecycle (mock GPU)");
+    return 0;
 }
 #elif defined(BA_G14X)
 
 int main(void)
 {
+    check_policies();
     assert(!unsetenv("GGML_AGX_BARRIER") && !unsetenv("GGML_AGX_FULL_BARRIER"));
     assert(!unsetenv("GGML_AGX_JOIN_CDM"));
     assert(!ba_open(0, 1) && !ba_open(1, 65537));
@@ -309,6 +358,7 @@ int main(void)
     ctx.chip_unvalidated = 0;
     assert(!unsetenv("GGML_AGX_BARRIER") && !unsetenv("GGML_AGX_JOIN_CDM"));
     puts("PASS native G14X command encoding, replay and buffer lifecycle (mock GPU)");
+    return 0;
 }
 #else
 static void check_masks(struct ba_kernel kernel, struct ba_args args)
@@ -439,6 +489,7 @@ static void check_unvalidated(struct ba_kernel kernel, struct ba_args args)
 
 int main(void)
 {
+    check_policies();
     assert(!unsetenv("GGML_AGX_BARRIER") && !unsetenv("GGML_AGX_FULL_BARRIER"));
     assert(!unsetenv("GGML_AGX_JOIN_CDM"));
     assert(!ba_open(0, 1) && !ba_open(1, 65537));
@@ -531,5 +582,6 @@ int main(void)
     check_elide(kernel, a);
     check_unvalidated(kernel, a);
     puts("PASS native ggml command encoding, replay, reset and buffer lifecycle (mock GPU)");
+    return 0;
 }
 #endif

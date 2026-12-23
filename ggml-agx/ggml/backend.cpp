@@ -103,9 +103,12 @@ struct Step {
                !memcmp(&args, &other.args, sizeof(args));
     }
 };
+static unsigned permitted_verify_mask(const ba_device *dev);
 struct Device {
     std::mutex mutex;
     ba_device *dev = nullptr;
+    unsigned verify_mask = 0;
+    bool permits(ba_feature feature) const { return ba_feature_policy(dev, feature) != BA_OFF; }
     std::map<std::string, ba_kernel> shaders;
     std::map<u64, size_t> ranges;
     std::vector<Step> recording;
@@ -365,13 +368,21 @@ struct Device {
             const char *early = getenv("GGML_AGX_EARLY_CUT");
             early_cut = early && !strcmp(early, "1");
             capacity = graph_slots + max_steps;
-            fprintf(stderr, "AGX graph cache %s (%zu graph + %zu control slots)\n",
-                    cached ? "LRU" : "marker", graph_slots, max_steps);
         }
 #endif
         dev = ba_open(end - cur + 65536, capacity);
         if (!dev)
             return false;
+        verify_mask = permitted_verify_mask(dev);
+        if (!permits(BA_CACHE)) {
+            // A later marker file must not reactivate the cache either.
+            cached = early_cut = false;
+            cache_marker.clear();
+            early_marker.clear();
+        } else if (cached || !cache_marker.empty()) {
+            fprintf(stderr, "AGX graph cache %s (%zu graph + %zu control slots)\n",
+                    cached ? "LRU" : "marker", graph_slots, max_steps);
+        }
         while (cur < end) {
             if (size_t(end - cur) < 32 + sizeof(ba_kernel) || cur[31])
                 return false;
@@ -1582,7 +1593,7 @@ bool Plan::node(Tensor t)
         ba_args args = {{addr(a), addr(t)}, {k, u32(t->ne[0])}, {rows, 1, 1}, 0};
         // Falls back to the bitonic kernel when the pack was built without it.
         if (fast_sel && strcmp(fast_sel, "0") != 0 && t->ne[0] <= 2048 && k <= 16384 &&
-            (!dev || dev->shaders.count("selection_radix")))
+            (!dev || (dev->permits(BA_FAST_SEL) && dev->shaders.count("selection_radix"))))
             return emit("selection_radix", args);
         return emit("selection", args);
     }
@@ -2113,7 +2124,7 @@ static bool shared_gate_fused(Plan &p, const ggml_cgraph *graph, int &j)
         const char *e = getenv("GGML_AGX_SHARED_GATE");
         return e && !strcmp(e, "1");
     }();
-    if (!on || !p.dev->shaders.count("prefill_shared_gate") || !graph->use_counts ||
+    if (!on || !p.dev->permits(BA_SHARED_GATE) || !p.dev->shaders.count("prefill_shared_gate") || !graph->use_counts ||
         !graph->visited_hash_set.size || j + 3 >= graph->n_nodes)
         return false;
     Tensor mm = graph->nodes[j], sig = graph->nodes[j + 1], mul = graph->nodes[j + 2], dst = graph->nodes[j + 3];
@@ -2159,7 +2170,8 @@ static bool prefill_gate(Plan &p, const ggml_cgraph *graph, int &j, unsigned ver
     };
     static const bool prefill_hc = enabled("GGML_AGX_PREFILL_HC");
     static const bool prefill_shared = enabled("GGML_AGX_PREFILL_SHARED");
-    const bool hc = verify ? (verify & 1) != 0 : prefill_hc, shared = verify ? (verify & 2) != 0 : prefill_shared;
+    const bool hc = verify ? (verify & 1) != 0 : prefill_hc && p.dev->permits(BA_PREFILL_HC);
+    const bool shared = verify ? (verify & 2) != 0 : prefill_shared && p.dev->permits(BA_PREFILL_SHARED);
     const int64_t lo = verify ? 1 : 256, hi = verify ? 16 : 1024;
     if ((!hc && !shared) || !graph->use_counts || !graph->visited_hash_set.size || j+2 >= graph->n_nodes)
         return false;
@@ -2264,7 +2276,7 @@ static ggml_status plan_node(Plan &p, const ggml_cgraph *graph, int &j)
         } else {
             static const char *weight_opt = getenv("GGML_AGX_WEIGHTED8");
             if (weight_opt && !strcmp(weight_opt, "1") && t->op == GGML_OP_MUL && j + 15 < graph->n_nodes &&
-                graph->nodes[j + 9]->op == GGML_OP_ADD && sum_eight(p, graph, j + 9, true)) {
+                p.dev->permits(BA_WEIGHTED8) && graph->nodes[j + 9]->op == GGML_OP_ADD && sum_eight(p, graph, j + 9, true)) {
                 j += 15;
                 done = true;
             } else if (t->op == GGML_OP_ADD && sum_eight(p, graph, j)) {
@@ -2280,6 +2292,12 @@ static ggml_status plan_node(Plan &p, const ggml_cgraph *graph, int &j)
         return GGML_STATUS_FAILED;
     }
     return GGML_STATUS_SUCCESS;
+}
+
+static bool allow_fusions(const ba_device *dev)
+{
+    static const char *disable = getenv("GGML_AGX_DISABLE_FUSIONS");
+    return ba_feature_policy(dev, BA_FUSIONS) == BA_AUTO && (!disable || strcmp(disable, "1"));
 }
 
 static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
@@ -2301,11 +2319,10 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
         return std::chrono::duration<double, std::micro>(Clock::now() - from).count();
     };
     const u64 t_compute = timeline.file ? Timeline::now() : 0;
-    const bool elide = be_enabled() && !ba_unvalidated(d->dev);
-    static const char *disable = getenv("GGML_AGX_DISABLE_FUSIONS");
+    const bool elide = be_enabled() && d->permits(BA_ELIDE_BARRIERS);
     Plan p;
     p.dev = d.get();
-    p.allow_fusion = !disable || strcmp(disable, "1");
+    p.allow_fusion = allow_fusions(d->dev);
     p.steps.reserve(ggml_graph_n_nodes(graph));
     std::vector<BeFootprint> fps;
     if (elide)
@@ -2652,7 +2669,8 @@ bool ba_defer(ggml_backend_t backend, bool enable)
     if (!b)
         return false;
     std::lock_guard<std::mutex> lock(b->owner->mutex);
-    if (!b->async || b->owner->failed || (!enable && !b->owner->cut()))
+    if (!b->async || b->owner->failed || (enable && !b->owner->permits(BA_DEFER)) ||
+        (!enable && !b->owner->cut()))
         return false;
     b->defer = enable;
     return true;
@@ -2720,8 +2738,8 @@ bool ba_staging_alloc(ggml_backend_t backend, size_t bytes, ba_mapping *out)
         return false;
     // The GPU polls cache lines the CPU writes here, which has only been proven
     // on tested chips. Refusing makes both ranks agree on host staging.
-    if (ba_unvalidated(d.dev)) {
-        fprintf(stderr, "[ggml-agx] GPU-direct communication is off: this chip is untested\n");
+    if (!d.permits(BA_GPU_DIRECT)) {
+        fprintf(stderr, "[ggml-agx] GPU-direct communication is off for this chip\n");
         return false;
     }
     u32 handle;

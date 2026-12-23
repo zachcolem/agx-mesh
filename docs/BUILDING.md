@@ -45,27 +45,32 @@ JOBS=2 ./build.sh all g13s
 | `./build.sh runtime g13s` | Build and test agx-runtime and BoltLink userspace. |
 | `./build.sh pack g13s` | Compile shaders for the M1 Pro using the pinned Mesa compiler. |
 | `./build.sh plugin g13s` | Validate the pack, link and register `build/g13s/libggml-agx.so`. |
-| `./build.sh test-fusions` | Exercise the planner with the g13s pack after the tools, runtime and pack phases. |
-| `./build.sh test-fusions-gpu` | Optional M1 Pro test. Run the matching graphs on the GPU and compare with the CPU. |
-| `./build.sh check` | Run launcher and sampling tests, both page sizes of the driver simulator, mocked ggml communication and the fusion tests when the g13s pack is present. |
+| `./build.sh test-fusions` | Exercise the planner after building tools, runtime and pack. Defaults to `g13s`. Pass `g16s` for M4 Pro. |
+| `./build.sh test-fusions-gpu` | Optional M1 Pro or M4 Pro test. Detect the chip, run matching graphs on the GPU and compare with the CPU. |
+| `./build.sh check` | Run launcher and sampling tests, both page sizes of the driver simulator, mocked ggml communication and the fusion tests when the selected `g13s` or `g16s` pack is present. |
 | `./build.sh module` | Separate, optional kernel build. Requires headers for the target kernel. |
 
-The default target is `g13s`. For an M2 Pro or M2 Max, which nobody has tried, repeat the runtime, pack and plugin phases with `g14x`. For an M4, use `g16s`. `mesh.py` picks the right one for the chip, or accepts `--target`. Each target has its own kernel pack.
+The default build target is `g13s`. For an M2 Pro or M2 Max, which nobody has tried, repeat the runtime, pack and plugin phases with `g14x`. For an M4, use `g16s`. Each target has its own kernel pack. On a Mac, `mesh.py` detects the chip and rejects a conflicting `--target`. On a build host, use `./mesh.py probe --target g16s --dry-run` to preview the settings. See [chip capabilities](CHIPS.md) for the defaults.
 
 ## Checking a fusion
 
-Run `./build.sh test-fusions` on a Linux build host. The tests construct
-ggml graphs, plan each one with fusion on and off, then check the matcher
-with changed shapes, types, readers and overlapping buffers. They also
-remove the specialized kernel to exercise the fallback. The mock loads
-the pack and records dispatches without executing GPU instructions.
+Run `./build.sh test-fusions g13s` or `./build.sh test-fusions g16s` on a
+Linux build host. Each positive case must dispatch the expected fused kernel
+and use fewer dispatches than its unfused control. The tests also exercise
+uneven three-way splits, including an empty KV share, and require the planner
+to stop before a final operation with its compute flag cleared. Other cases
+change the shape, type, readers and overlapping buffers or remove a shader
+to check fallback. The mock records dispatches without running GPU instructions.
 
-On an M1 Pro running Linux, stop other GPU work, [run the probe](HARDWARE.md#check-each-machine-first)
-and run `./build.sh test-fusions-gpu`. This separate test takes the same
-GPU reservation as the launcher. It runs each matching graph with and without
-fusion on identical inputs, then compares both results with ggml on the CPU.
-It uses full barriers and needs no model or cable. The malformed graphs only
-reach the matcher. Neither `check` nor `all` starts this hardware test.
+On an M1 Pro or M4 Pro running Linux, stop other GPU work,
+[run the probe](HARDWARE.md#check-each-machine-first) and run
+`./build.sh test-fusions-gpu`. The command detects the chip before reserving
+the GPU. An explicit target such as `./build.sh test-fusions-gpu g16s` must
+agree with the detected chip. The test uses full barriers, runs the fused
+and separate plans on identical inputs and compares both with ggml on the
+CPU. It also compares radix and bitonic top-k selection with the exact CPU
+index sets. Malformed graphs only reach the matcher. This test needs no
+model or cable. Neither `check` nor `all` starts it.
 
 When adding a pattern, include a small graph in
 [`test_fusions.cpp`](../ggml-agx/ggml/test_fusions.cpp). Identify which

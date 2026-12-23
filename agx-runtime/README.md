@@ -37,14 +37,17 @@ target because the kernel descriptor and command layouts differ.
 
 ## Runtime requirements
 
-[chips.def](chips.def) is the list the code uses. A chip that fits an existing target needs one line there.
+[chips.def](chips.def) lists the chips and their individual capabilities.
+A chip that fits an existing target starts with a single opt-in entry.
+`ba_feature_policy` reports what the opened device permits. See the
+[policy and test evidence](../docs/CHIPS.md) for each feature.
 
 | Target | Chip | Status |
 | --- | --- | --- |
 | `g13s` | M1 Pro | Tested |
 | `g13s` | M1, M1 Max, M2 | Never run. Refused unless `AGX_ALLOW_UNVALIDATED=1` |
 | `g14x` | M2 Pro, M2 Max | Never run. Refused unless `AGX_ALLOW_UNVALIDATED=1` |
-| `g16s` | M4 Pro | Experimental. No model results published |
+| `g16s` | M4 Pro | Experimental. The [three-Mac accuracy checks](../docs/CHIPS.md#m4-pro-validation) used a patched RPC client. |
 | `g16s` | M4, M4 Max | Never run. Refused unless `AGX_ALLOW_UNVALIDATED=1` |
 | none | M1 Ultra, M2 Ultra, M3, M5, M6 | Always refused (contributor stubs in `src/agx.c`) |
 

@@ -8,6 +8,25 @@ export LLAMA_BUILD="$here/build/llama"
 plugin=$here/ggml-agx
 export JOBS=${JOBS:-2}
 target=${2:-g13s}
+if [[ ${1:-} = test-fusions-gpu ]]; then
+    target=$(python3 -B - "${2:-auto}" <<'PY'
+import platform, sys
+import mesh
+
+if sys.platform != "linux" or platform.machine() != "aarch64":
+    sys.exit("GPU fusion tests require an M1 Pro or M4 Pro running Linux")
+try:
+    chip = mesh.detect_chip()
+except (OSError, ValueError) as error:
+    sys.exit(str(error))
+if not chip or not chip.enabled("FUSIONS"):
+    sys.exit("GPU fusion tests require a chip with fusions enabled")
+if sys.argv[1] not in ("auto", chip.target):
+    sys.exit(f"Detected {chip.name}. Run ./build.sh test-fusions-gpu {chip.target}")
+print(chip.target)
+PY
+    )
+fi
 targets=$(sed -n 's/^TARGET(\([a-z0-9]*\),.*/\1/p' "$AGX_RUNTIME/chips.def" | paste -sd' ' -)
 [[ " $targets " = *" $target "* ]] || { echo "Expected one of: $targets" >&2; exit 2; }
 [[ "$base" = /* && "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "Use an absolute MESH_ROOT and positive JOBS" >&2; exit 2; }
@@ -66,7 +85,11 @@ runtime() {
     make -C "$BOLTLINK" -j"$JOBS" all test
 }
 # Keep a previously built pack from being attributed to a newer toolchain.
+pack_algorithms() {
+    (cd "$here" && python3 -B -c 'import chip_caps; print(*chip_caps.ALGORITHMS)')
+}
 pack_inputs() {
+    pack_algorithms
     file_sha256 "$AGX_RUNTIME/mesa.lock"
     file_sha256 "$AGX_RUNTIME/uapi.sha256"
     file_sha256 "$pack_path"
@@ -77,12 +100,15 @@ check_pack_inputs() {
         { echo "Missing or stale kernel pack. Run ./build.sh pack $target" >&2; return 1; }
 }
 pack() (
+    # All packs include the general algorithms. The chip table controls use.
+    # Keep chip-specific tile and occupancy variants separate.
+    algorithms=$(pack_algorithms)
+    for flag in $algorithms; do export "GGML_AGX_$flag=1"; done
     cd "$plugin"
     if [[ "$target" = g13s ]]; then
-        export GGML_AGX_WEIGHTED8=1 GGML_AGX_PREFILL_HC=1 GGML_AGX_PREFILL_SHARED=1
-        export GGML_AGX_VERIFY_FUSE=1 GGML_AGX_FAST_SEL=1 GGML_AGX_Q8_U1=1
+        export GGML_AGX_Q8_U1=1
         export GGML_AGX_MM_TILES='kq:128:64:32:32:16:k kqw:256:64:64:32:16:k'
-        export GGML_AGX_VERIFY_FUSE2=1 GGML_AGX_VERIFY_FUSE3=1 GGML_AGX_REGCMAT=1
+        export GGML_AGX_REGCMAT=1
         export GGML_AGX_Q8OCC=1 GGML_AGX_Q8OCC2=1 GGML_AGX_Q8OCC3=1
     fi
     ./generate.sh "$target"
@@ -158,16 +184,15 @@ write_buildinfo() {
     } > "$out"
 }
 test_fusions() {
-    [[ "$target" = g13s ]] || { echo "The planner fixtures use the g13s kernel pack" >&2; return 1; }
+    [[ "$target" = g13s || "$target" = g16s ]] ||
+        { echo "The planner fixtures require g13s or g16s" >&2; return 1; }
     check_pack_inputs
     if [[ ${1:-mock} = gpu ]]; then
         python3 -B - "$plugin/ggml/test_fusions.sh" <<'PY'
-import os, platform, sys
+import os, sys
 from pathlib import Path
 import mesh
 
-if sys.platform != "linux" or platform.machine() != "aarch64" or mesh.detect_target() != "g13s":
-    sys.exit("GPU fusion tests require a g13s Mac running Linux")
 mesh.reserve_gpu(Path.home() / ".hw.lock")
 os.execv(sys.argv[1], [sys.argv[1], "gpu"])
 PY
@@ -178,7 +203,7 @@ PY
 check() {
     python3 -B -m unittest
     ctest --test-dir "$LLAMA_BUILD" --output-on-failure -R '^test-sampling$'
-    if [[ "$target" = g13s && -f "$pack_path" ]]; then
+    if [[ ("$target" = g13s || "$target" = g16s) && -f "$pack_path" ]]; then
         test_fusions
     fi
     if [[ -n ${SMOKE_MODEL:-} ]]; then

@@ -9,6 +9,7 @@
 
 struct ba_device {
     struct agx *ctx;
+    enum ba_policy policy[BA_FEATURE_COUNT];
     unsigned capacity, code_size, code_cursor, count, words, first, next_fence;
     int narrow, control;
     size_t arena_size, stream_size, join_offset;
@@ -30,6 +31,33 @@ int ba_drm_fd(const struct ba_device *dev)
 int ba_unvalidated(const struct ba_device *dev)
 {
     return dev->ctx->chip_unvalidated;
+}
+
+static void load_policies(struct ba_device *dev)
+{
+    // calloc leaves every feature off. Trust only the chip ID returned by
+    // the driver, even if a launcher requested a different set of options.
+#define TARGET(...)
+#define CHIP(...)
+#define EVIDENCE(...)
+#define CAP(id, feature, mode, ...) \
+    if (dev->ctx->chip_id == (id)) dev->policy[BA_##feature] = BA_##mode;
+#include "../chips.def"
+#undef CAP
+#undef EVIDENCE
+#undef CHIP
+#undef TARGET
+    if (ba_unvalidated(dev)) {
+        // Existing self-checks allow explicit kernel choices only.
+        for (unsigned f = 0; f < BA_FEATURE_COUNT; ++f)
+            if (f != BA_KERNEL_TUNING || dev->policy[f] != BA_EXPERIMENTAL)
+                dev->policy[f] = BA_OFF;
+    }
+}
+
+enum ba_policy ba_feature_policy(const struct ba_device *dev, enum ba_feature feature)
+{
+    return dev && (unsigned)feature < BA_FEATURE_COUNT ? dev->policy[feature] : BA_OFF;
 }
 
 void ba_close(struct ba_device *dev)
@@ -82,6 +110,7 @@ struct ba_device *ba_open(unsigned code_bytes, unsigned capacity)
                         "Rebuild it for the matching target (g13s, g14x, or g16s).\n", built);
         goto fail;
     }
+    load_policies(dev);
     dev->capacity = capacity;
     dev->arena_size = dev->code_size = pages(code_bytes);
     dev->arena = agx_map_bo(dev->ctx, BA_PROGRAM_VA, dev->arena_size, DRM_ASAHI_BIND_READ);
@@ -94,8 +123,8 @@ struct ba_device *ba_open(unsigned code_bytes, unsigned capacity)
     // Unvalidated chips always keep full barriers and unjoined streams.
     const char *mask = getenv("GGML_AGX_BARRIER");
     if (mask && !strcmp(mask, "0x174") && !getenv("GGML_AGX_FULL_BARRIER")) {
-        if (dev->ctx->chip_unvalidated) {
-            fprintf(stderr, "AGX keeping full barriers on unvalidated GPU (ignoring GGML_AGX_BARRIER=0x174)\n");
+        if (dev->policy[BA_BARRIER] == BA_OFF) {
+            fprintf(stderr, "AGX keeping full barriers on this GPU (ignoring GGML_AGX_BARRIER=0x174)\n");
         } else {
             dev->narrow = 1;
             fprintf(stderr, "AGX G13S graph barrier 0x174 (experimental)\n");
@@ -103,8 +132,8 @@ struct ba_device *ba_open(unsigned code_bytes, unsigned capacity)
     }
     const char *join = getenv("GGML_AGX_JOIN_CDM");
     if (join && !strcmp(join, "1")) {
-        if (dev->ctx->chip_unvalidated) {
-            fprintf(stderr, "AGX keeping separate CDM streams on unvalidated GPU (ignoring GGML_AGX_JOIN_CDM=1)\n");
+        if (dev->policy[BA_JOIN_CDM] == BA_OFF) {
+            fprintf(stderr, "AGX keeping separate CDM streams on this GPU (ignoring GGML_AGX_JOIN_CDM=1)\n");
         } else {
             dev->join_offset = dev->stream_size;
             dev->stream_size += pages(AGX_FENCE_SLOTS * BA_JOIN_BYTES);
@@ -283,7 +312,7 @@ int ba_record_ex(struct ba_device *dev, const struct ba_kernel *k, const struct 
 {
     if (dev->count >= dev->capacity || k->launch_words != BA_DISPATCH_WORDS)
         return -1;
-    if (!keep_barrier && dev->ctx->chip_unvalidated)
+    if (!keep_barrier && dev->policy[BA_ELIDE_BARRIERS] == BA_OFF)
         return -1;
     // Validate before overwriting the previous termination record.
     for (unsigned i = 0; i < 3; i++) {

@@ -91,9 +91,18 @@ static unsigned vf_mask()
     return mask;
 }
 
-static bool vf_on(unsigned bit)
+// Intersect the requested groups with the opened chip once. A group can
+// never be enabled indirectly by a comma list or a higher-numbered wave.
+static unsigned permitted_verify_mask(const ba_device *dev)
 {
-    return (vf_mask() & bit) != 0;
+    unsigned allowed = 0;
+    if (ba_feature_policy(dev, BA_VERIFY_FUSE) != BA_OFF)
+        allowed |= VF_ALL;
+    if (ba_feature_policy(dev, BA_VERIFY_FUSE2) != BA_OFF)
+        allowed |= VF2_ALL;
+    if (ba_feature_policy(dev, BA_VERIFY_FUSE3) != BA_OFF)
+        allowed |= VF3_ALL;
+    return vf_mask() & allowed;
 }
 
 static bool vf_tokens(int64_t n)
@@ -1449,7 +1458,7 @@ static bool verify_fuse_match(Plan &p, const ggml_cgraph *graph, int &j);
 // first and last node and the shape of the last.
 static bool verify_fuse(Plan &p, const ggml_cgraph *graph, int &j)
 {
-    if (!vf_mask() || !graph->use_counts || !graph->visited_hash_set.size)
+    if (!p.dev->verify_mask || !graph->use_counts || !graph->visited_hash_set.size)
         return false;
     static const bool log = getenv("GGML_AGX_VERIFY_FUSE_LOG") != nullptr;
     const int first = j;
@@ -1468,12 +1477,13 @@ static bool verify_fuse(Plan &p, const ggml_cgraph *graph, int &j)
 
 static bool verify_fuse_match(Plan &p, const ggml_cgraph *graph, int &j)
 {
+    const auto vf_on = [&](unsigned bit) { return (p.dev->verify_mask & bit) != 0; };
     Tensor t = graph->nodes[j];
     switch (t->op) {
     case GGML_OP_UNARY:
         if (vf_on(VF3_HC_POST_GAIN) && vf3_hc_post_gain(p, graph, j))
             return true;
-        if ((vf_mask() & (VF_HC | VF_SHARED)) && prefill_gate(p, graph, j, vf_mask() & (VF_HC | VF_SHARED)))
+        if (vf_on(VF_HC | VF_SHARED) && prefill_gate(p, graph, j, p.dev->verify_mask & (VF_HC | VF_SHARED)))
             return true;
         break;
     case GGML_OP_MUL_MAT:

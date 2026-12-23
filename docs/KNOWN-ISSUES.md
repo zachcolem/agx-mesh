@@ -4,7 +4,7 @@ Practical limits verified in the current code. See [the hardware guide](HARDWARE
 
 ## Unsupported Macs still list `AGX0`
 
-`ggml-agx` registers one `AGX0` device unconditionally when `libggml-agx.so` loads, without opening `/dev/dri/renderD128` or inspecting the GPU (`ggml/backend.cpp`). Chip checks run only when the backend opens the device. As a result, `llama-cli --list-devices` still prints `AGX0` on unsupported Macs or machines without an Apple GPU; the refusal message appears when `./mesh.py probe` or inference opens the backend.
+`ggml-agx` registers one `AGX0` device unconditionally when `libggml-agx.so` loads, without opening `/dev/dri/renderD128` or inspecting the GPU (`ggml/backend.cpp`). As a result, `llama-cli --list-devices` still prints `AGX0` on unsupported Macs or machines without an Apple GPU. `mesh.py` checks the device tree before launch and the runtime checks the driver when the backend opens.
 
 ## Workers have no password or encryption
 
@@ -12,11 +12,16 @@ Neither `ggml-rpc-server` (TCP port `50055`, plus bootstrap port `51055` on rank
 
 That alone does not hide the ports. By default Linux can accept traffic for a Mac's Thunderbolt address even when it arrives over Wi-Fi, so someone on the same network could still reach a worker while it runs. [Turn on a firewall](HARDWARE.md#block-the-worker-ports-everywhere-else) on every Mac. Starting `ggml-rpc-server` by hand skips the launcher's check.
 
-## No model has been run on more than two Macs
+## Mixed-chip accuracy depends on the build
 
-`mesh.py` and the backend accept more, and the Thunderbolt link has been tested between three, but no model has been run that way yet. A mix of chips, such as M1 Pro and M4 Pro, has not shared a model either. Compare its replies with a CPU run before relying on them.
+Two M1 Pros and an M4 Pro [ran Qwen4 together](CHIPS.md#mixed-model-run).
+With two KV heads and three workers, one worker can get an empty share.
+The pinned RPC client then falls back to TCP for that reduction even if
+all workers negotiated direct mode. The [three-Mac CPU comparisons](CHIPS.md#m4-pro-validation)
+used an unpublished llama.cpp patch for this case. Accuracy on three Macs
+with the pinned runtime remains unverified.
 
-`mesh.py` turns on GPU-direct transfers only for the `g13s` target. If any Mac in the group uses another target, every Mac falls back to staging transfers through the CPU, which is slower. The worker logs say so. `--gpu-direct on` tries the faster path on other chips. It has not been tested there with a model.
+GPU-direct is automatic on M1 Pro and [experimental on M4 Pro](CHIPS.md#experimental-m4-direct). On the M4 Pro, `--gpu-direct on` offers direct mode. All ranks must agree or the whole group stages through the CPU. Check the worker logs for `mode=direct` or `mode=host-staged`. On [untested chips](CHIPS.md#untested), the runtime blocks direct mode even with `AGX_ALLOW_UNVALIDATED=1`.
 
 ## Thunderbolt interface names and addresses do not survive a reboot
 

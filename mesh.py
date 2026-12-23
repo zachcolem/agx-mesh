@@ -7,11 +7,12 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import shlex
 import subprocess
 import sys
 
+import chip_caps
+from chip_caps import CHIPS, TARGETS
 import gguf_meta
 
 BUILD = Path(__file__).resolve().parent / "build"
@@ -36,33 +37,30 @@ NETWORKS = [ipaddress.ip_network(s) for s in
             ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")]
 
 
-def chip_table(path=Path(__file__).resolve().parent / "agx-runtime" / "chips.def"):
-    """Targets in order, and the target for each SoC name Linux reports."""
-    text = path.read_text()
-    targets = re.findall(r"^TARGET\((\w+),", text, re.M)
-    chips = re.findall(r"^CHIP\(0x(\w+), \d+, '\w', \d+, (\w+),", text, re.M)
-    return targets, {f"apple,t{chip}": target for chip, target in chips}
-
-
-TARGETS, SOC_TARGETS = chip_table()
-
-
-def detect_target(path=DT_COMPAT):
-    """Unknown chips get g13s, whose runtime then refuses them with a reason."""
+def detect_chip(path=None):
     try:
-        names = path.read_bytes().split(b"\x00")
-    except OSError:
-        return "g13s"
-    for name in names:
-        target = SOC_TARGETS.get(name.decode("ascii", errors="ignore"))
-        if target:
-            return target
-    return "g13s"
+        names = (path or DT_COMPAT).read_bytes().decode("ascii").split("\0")
+    except FileNotFoundError:
+        return None
+    # Never let a second, compatible family ID hide an unsupported chip.
+    socs = {name.removeprefix("apple,") for name in names if name.startswith("apple,t")}
+    if len(socs) != 1 or not socs.issubset(CHIPS):
+        raise ValueError(f"unsupported or ambiguous Apple chip ({', '.join(sorted(socs)) or 'missing SoC ID'})")
+    return CHIPS[socs.pop()]
 
 
-def resolve_target(a):
-    choice = getattr(a, "target", "auto")
-    return detect_target() if choice == "auto" else choice
+def resolve_chip(args):
+    chip = detect_chip()
+    args.preview = chip is None
+    if args.preview:
+        if not args.dry_run or args.target == "auto" or (platform.machine() == "aarch64" and RENDER.exists()):
+            raise ValueError("cannot detect this Mac's chip. On a build host use --dry-run with an explicit --target.")
+        return chip_caps.preview_chip(args.target)
+    if args.target not in ("auto", chip.target):
+        raise ValueError(f"--target {args.target} conflicts with detected {chip.name} ({chip.soc}), which uses {chip.target}")
+    if chip.access == "OPT_IN" and os.environ.get("AGX_ALLOW_UNVALIDATED") != "1":
+        raise ValueError(f"{chip.name} ({chip.soc}) is untested. Set AGX_ALLOW_UNVALIDATED=1 to try it with self-checks.")
+    return chip
 
 
 def model_profile(model, choice):
@@ -133,6 +131,8 @@ def check_link(a):
 def parse(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="role", required=True)
+    caps = modes.add_parser("capabilities", help="show per-chip defaults and test evidence without opening a GPU")
+    caps.add_argument("--chip", choices=CHIPS, help="show all capabilities of one SoC, e.g. t6040")
     for role in ("rank", "client", "solo", "probe"):
         mode = modes.add_parser(role)
         mode.add_argument("--dry-run", action="store_true", help="print this process's settings and command")
@@ -159,7 +159,7 @@ def parse(argv):
             mode.add_argument("--link", nargs="+", type=Path, required=True,
                               help="local BoltLink character device for each cable used, in any order")
             mode.add_argument("--gpu-direct", choices=("auto", "on", "off"), default="auto",
-                              help="let the GPU use the link's buffers directly (default: only on g13s, where it is tested)")
+                              help="offer direct link buffers (auto on M1 Pro). All ranks must agree")
             mode.add_argument("--trace-dir", type=Path, help="create a new private directory for one diagnostic run")
         elif role != "probe":
             mode.add_argument("--model", type=Path, required=True, help="GGUF model or first shard")
@@ -169,6 +169,8 @@ def parse(argv):
             mode.add_argument("--split", nargs="+", type=int, metavar="SHARE",
                               help="relative share of the model for each host (default: equal)")
     args = parser.parse_args(argv)
+    if args.role == "capabilities":
+        return args
     if args.role in ("rank", "client"):
         count = len(args.hosts)
         if count < 2:
@@ -202,33 +204,60 @@ def parse(argv):
         except (OSError, ValueError) as error:
             parser.error(f"cannot select a profile for {args.model}: {error}")
     if args.role != "client":
-        args.target = resolve_target(args)
-        args.tuning = gpu_settings(args.profile, args.target)
-        # Accept explicit profile overrides only. Transport, plugin paths
-        # and inherited GGML_* variables stay under the launcher's control.
-        for override in args.tune:
-            name, sep, value = override.partition("=")
-            key = "GGML_AGX_" + name
-            if not sep or key not in args.tuning:
-                parser.error(f"--tune needs NAME=VALUE from the {args.profile} profile for {args.target}")
-            args.tuning[key] = value
+        try:
+            args.chip = resolve_chip(args)
+            args.target = args.chip.target
+            args.tuning = gpu_settings(args.profile, args.chip, args.tune)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        if args.role == "rank" and args.gpu_direct == "on" and args.chip.policy("GPU_DIRECT") == "OFF":
+            parser.error(f"--gpu-direct on is unavailable on {args.chip.name}. "
+                         "The runtime requires tested GPU access to CPU-written link buffers.")
     return args
 
 
-def gpu_settings(profile, target):
-    """Keep measured tuning separate from the transport and server options."""
+# Measured choices for particular kernels and command encodings. A shared
+# pack makes kernel variants available for manual testing on opt-in chips.
+TUNING = {
+    ("qwen4", "g13s"): {
+        "BARRIER": {"BARRIER": "0x174"},
+        "JOIN_CDM": {"JOIN_CDM": "1"},
+        "ELIDE_BARRIERS": {"ELIDE_BARRIERS": "1"},
+        "CACHE": {"CACHE": "1", "EARLY_CUT": "1"},
+        "FUSIONS": {"Q8_PAIR": "1", "VF3_Q8": "uk4f4", "EXPERT_GU": "pf32", "Q8_GU": "uk2f32"},
+        "KERNEL_TUNING": {
+            "Q8_VERIFY": "1", "EXPERTS_W4": "1", "RMS8192": "1",
+            "F32_VERIFY": "1", "BF16_VERIFY": "1", "MM_TILE": "kq:64:32:id,kqw:64:64:mm",
+            "REGCMAT": "hfma4", "Q6_DOWN_OCC": "phfma",
+            "Q8V_SEL": "2048:32:k4h1:1:4,2048:2048:uvh2:2:4,2048:6144:uvh4:4:4",
+        },
+    },
+}
+
+
+def gpu_settings(profile, chip, overrides=()):
+    # The generic profile remains the control. Algorithm eligibility is
+    # independent of shader tiles, precision and per-chip parameter choices.
+    groups = {}
+    if profile == "qwen4":
+        # Experimental algorithms are selectable with --tune but never automatic.
+        groups = {flag: {flag: "1"} for flag in chip_caps.ALGORITHMS if chip.policy(flag) != "OFF"}
+    groups.update(TUNING.get((profile, chip.target), {}))
     settings = {}
-    match profile, target:
-        case "qwen4", "g13s":
-            for flag in ("JOIN_CDM Q8_VERIFY Q8_PAIR EXPERTS_W4 CACHE EARLY_CUT WEIGHTED8 "
-                         "PREFILL_HC PREFILL_SHARED VERIFY_FUSE FAST_SEL VERIFY_FUSE2 VERIFY_FUSE3 "
-                         "ELIDE_BARRIERS SHARED_GATE RMS8192 F32_VERIFY BF16_VERIFY").split():
-                settings["GGML_AGX_" + flag] = "1"
-            settings.update(GGML_AGX_BARRIER="0x174", GGML_AGX_MM_TILE="kq:64:32:id,kqw:64:64:mm",
-                            GGML_AGX_REGCMAT="hfma4", GGML_AGX_VF3_Q8="uk4f4", GGML_AGX_EXPERT_GU="pf32",
-                            GGML_AGX_Q8_GU="uk2f32", GGML_AGX_Q6_DOWN_OCC="phfma",
-                            GGML_AGX_Q8V_SEL="2048:32:k4h1:1:4,2048:2048:uvh2:2:4,2048:6144:uvh4:4:4")
-    return settings
+    for feature, flags in groups.items():
+        if chip.enabled(feature) and (feature != "FUSIONS" or chip.enabled("KERNEL_TUNING")):
+            settings.update(flags)
+    for override in overrides:
+        name, sep, value = override.partition("=")
+        feature = next((f for f, flags in groups.items() if name in flags), None)
+        if not sep or feature is None:
+            raise ValueError(f"--tune needs NAME=VALUE from the {profile} profile for {chip.target}")
+        # An opt-in chip may try individual kernel choices. It may never
+        # override a native restriction on synchronization, caching or fusing.
+        if value and chip.policy(feature) == "OFF":
+            raise ValueError(f"--tune {name} requires {feature}, disabled on {chip.name}")
+        settings[name] = value
+    return {"GGML_AGX_" + key: value for key, value in settings.items() if value}
 
 
 def plan(a):
@@ -236,15 +265,18 @@ def plan(a):
     target = getattr(a, "target", None)
     if target is not None:
         settings["GGML_BACKEND_PATH"] = str(plugin_for(target))
-        settings.update((k, v) for k, v in a.tuning.items() if v)
-        if a.no_fusions:
+        settings.update(a.tuning)
+        if a.no_fusions or not a.chip.enabled("FUSIONS"):
             settings["GGML_AGX_DISABLE_FUSIONS"] = "1"
     if a.role == "probe":
         cmd = [str(BIN / "check-rms"), "AGX0"]
     elif a.role == "rank":
         settings.update(GGML_AGX_XDMA_DEV=",".join(map(str, a.link)), GGML_AGX_COMM_STATS="1")
-        if a.gpu_direct == "on" or (a.gpu_direct == "auto" and target == "g13s"):
-            settings.update(GGML_AGX_COMM_DIRECT="1", GGML_AGX_COMM_DEFER="1")
+        if a.gpu_direct == "on" or (a.gpu_direct == "auto" and a.chip.policy("GPU_DIRECT") == "AUTO"):
+            settings["GGML_AGX_COMM_DIRECT"] = "1"
+            defer = a.chip.policy("DEFER")
+            if defer == "AUTO" or (a.gpu_direct == "on" and defer == "EXPERIMENTAL"):
+                settings["GGML_AGX_COMM_DEFER"] = "1"
         if a.trace_dir:
             settings.update(GGML_AGX_COMM_STATS="2",
                             GGML_AGX_TIMELINE=str(a.trace_dir.resolve() / "timeline.txt"))
@@ -286,7 +318,7 @@ def preflight(a):
     if sys.platform != "linux" or platform.machine() != "aarch64":
         raise SystemExit("Hardware launch requires Apple Silicon running Linux")
     if a.role != "client":
-        target = resolve_target(a)
+        target = a.target
         if not plugin_for(target).is_file():
             raise SystemExit(f"Build the {target} plugin first")
         devices = [RENDER] + (a.link if a.role == "rank" else [])
@@ -315,9 +347,39 @@ def reserve_gpu(path):
     return fd
 
 
+def explain_gpu(args, settings):
+    chip = args.chip
+    if args.dry_run:
+        source = "offline --target preview" if args.preview else "detected"
+        print(f"[agx-mesh] {source} {chip.name} ({chip.soc}, {chip.target})", file=sys.stderr)
+    if chip.access == "OPT_IN":
+        print(f"[agx-mesh] WARNING {chip.name} is untested. Automatic tuning is off. "
+              "Explicit kernel overrides are untested on this chip.", file=sys.stderr)
+    for policy, notice in (("PENDING", "pending validation on this build"), ("EXPERIMENTAL", "experimental")):
+        active = [flag for flag in chip_caps.ALGORITHMS if chip.policy(flag) == policy
+                  and settings.get("GGML_AGX_" + flag, "0") != "0"]
+        if active:
+            print(f"[agx-mesh] {chip.name} settings are {notice} ({', '.join(active)}).", file=sys.stderr)
+    if args.role != "rank":
+        return
+    if len(args.hosts) == 2 and len(args.link) == 2:
+        decision = "a striped two-cable pair always uses host staging"
+    elif "GGML_AGX_COMM_DIRECT" in settings:
+        decision = (f"this rank offers GPU-direct ({chip.policy('GPU_DIRECT').lower()}). "
+                    "All ranks must agree on direct mode and buffer sizes or the group uses host staging")
+    else:
+        decision = f"GPU-direct is off on this rank ({chip.name}, --gpu-direct {args.gpu_direct}). The group uses host staging"
+    print(f"[agx-mesh] {decision}. Check worker logs for mode=direct or mode=host-staged.", file=sys.stderr)
+
+
 def main():
     args = parse(sys.argv[1:])
+    if args.role == "capabilities":
+        chip_caps.describe(args.chip)
+        return
     settings, cmd = plan(args)
+    if args.role != "client":
+        explain_gpu(args, settings)
     if args.role == "client" and args.profile != "qwen4":
         print(f"[agx-mesh] Use --profile {args.profile} on every rank.", file=sys.stderr)
     if args.dry_run:
