@@ -45,10 +45,34 @@ JOBS=2 ./build.sh all g13s
 | `./build.sh runtime g13s` | Build and test agx-runtime and BoltLink userspace. |
 | `./build.sh pack g13s` | Compile shaders for the M1 Pro using the pinned Mesa compiler. |
 | `./build.sh plugin g13s` | Validate the pack, link and register `build/g13s/libggml-agx.so`. |
-| `./build.sh check` | Run launcher and sampling tests, both page sizes of the driver simulator and mocked ggml communication tests. |
+| `./build.sh test-fusions` | Exercise the planner with the g13s pack after the tools, runtime and pack phases. |
+| `./build.sh test-fusions-gpu` | Optional M1 Pro test. Run the matching graphs on the GPU and compare with the CPU. |
+| `./build.sh check` | Run launcher and sampling tests, both page sizes of the driver simulator, mocked ggml communication and the fusion tests when the g13s pack is present. |
 | `./build.sh module` | Separate, optional kernel build. Requires headers for the target kernel. |
 
 The default target is `g13s`. For an M2 Pro or M2 Max, which nobody has tried, repeat the runtime, pack and plugin phases with `g14x`. For an M4, use `g16s`. `mesh.py` picks the right one for the chip, or accepts `--target`. Each target has its own kernel pack.
+
+## Checking a fusion
+
+Run `./build.sh test-fusions` on a Linux build host. The tests construct
+ggml graphs, plan each one with fusion on and off, then check the matcher
+with changed shapes, types, readers and overlapping buffers. They also
+remove the specialized kernel to exercise the fallback. The mock loads
+the pack and records dispatches without executing GPU instructions.
+
+On an M1 Pro running Linux, stop other GPU work, [run the probe](HARDWARE.md#check-each-machine-first)
+and run `./build.sh test-fusions-gpu`. This separate test takes the same
+GPU reservation as the launcher. It runs each matching graph with and without
+fusion on identical inputs, then compares both results with ggml on the CPU.
+It uses full barriers and needs no model or cable. The malformed graphs only
+reach the matcher. Neither `check` nor `all` starts this hardware test.
+
+When adding a pattern, include a small graph in
+[`test_fusions.cpp`](../ggml-agx/ggml/test_fusions.cpp). Identify which
+intermediate the kernel omits and which outputs it still writes. Check
+that a read through the original tensor cannot observe a missing in-place
+write. Then [compare with fusion disabled](HARDWARE.md#choosing-model-settings)
+on the target Mac and repeat the [CPU accuracy check](BENCHMARKS.md).
 
 ## Updating Mesa or the driver headers
 

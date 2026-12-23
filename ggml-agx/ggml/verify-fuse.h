@@ -2,9 +2,10 @@
 // Fused small-op chains for verify and decode widths (1 to 16 tokens).
 // Included once by backend.cpp after Plan and the prefill fusions.
 //
-// GGML_AGX_VERIFY_FUSE=1 (or "all") enables every pattern; a comma list
-// selects some: hc, shared, weighted, router, hcpre, norm, chain. The
-// pack needs GGML_AGX_VERIFY_FUSE=1 at generation. Every pattern keeps
+// GGML_AGX_VERIFY_FUSE=1, 2 or 3 enables groups through that number.
+// A comma list selects individual patterns by the names in vf_mask().
+// GGML_AGX_VERIFY_FUSE2 and GGML_AGX_VERIFY_FUSE3 add entire groups, so
+// leave both unset when testing a subset. Every pattern keeps
 // the unfused per-element expressions and their FP32 rounding (see
 // verify.comp), refuses observable intermediates and checks that no
 // output overlaps an input another workgroup still reads.
@@ -111,8 +112,14 @@ static int64_t vf_width(Tensor t)
 static bool vf_hidden(const ggml_cgraph *graph, int j, int uses)
 {
     Tensor t = graph->nodes[j];
-    return (t->flags & GGML_TENSOR_FLAG_COMPUTE) && !(t->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-           ggml_node_get_use_count(graph, j) == uses;
+    if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE))
+        return false;
+    // The router and RoPE matchers also cover the producer of a reshape.
+    // A computed in-place view, however, can be read through its original
+    // tensor without adding a use of the view. Keep ggml's guard for it.
+    if (t->op == GGML_OP_RESHAPE)
+        return !(t->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(graph, j) == uses;
+    return ggml_node_has_n_uses(graph, j, uses);
 }
 
 static bool vf_computed(Tensor t)
@@ -1393,7 +1400,7 @@ static bool vf3_q8_hc_silu(Plan &p, const ggml_cgraph *graph, int &j)
     if ((!use_uk && experiment) || !p.dev->shaders.count(kname) || j + 3 >= graph->n_nodes)
         return false;
     Tensor mm = graph->nodes[j], scale = graph->nodes[j + 1], view = graph->nodes[j + 2], silu = graph->nodes[j + 3];
-    if (mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1] || mm->src[2] || !vf_hidden(graph, j, 1))
+    if (mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1] || has_matmul_scales(mm) || !vf_hidden(graph, j, 1))
         return false;
     Tensor w = mm->src[0], x = mm->src[1];
     const int64_t n = w->ne[1];

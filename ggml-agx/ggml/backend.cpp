@@ -735,6 +735,14 @@ struct Plan {
 #endif
 };
 
+// ggml_mul_mat_ext puts its optional scales after the two operands.
+// ggml_mul_mat_id_ext inserts expert IDs before those scales. Fused and
+// standalone projections must agree on which inputs they can consume.
+static bool has_matmul_scales(Tensor t)
+{
+    return (t->op == GGML_OP_MUL_MAT && t->src[2]) || t->src[3] || t->src[4];
+}
+
 bool Plan::node(Tensor t)
 {
     if (ggml_is_empty(t) || t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
@@ -749,7 +757,7 @@ bool Plan::node(Tensor t)
     if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) {
         bool id = t->op == GGML_OP_MUL_MAT_ID;
         // No implicit scales or unaligned descriptor bases for packed matvec.
-        if ((!id && c) || t->src[3] || t->src[4] || a->view_offs % 16 || b->view_offs % 16 ||
+        if (has_matmul_scales(t) || a->view_offs % 16 || b->view_offs % 16 ||
             t->view_offs % 16 || (id && (c->view_offs % 16)))
             return false;
         if (!fmt || b->type != GGML_TYPE_F32 || t->type != GGML_TYPE_F32 || k % 4 ||
@@ -1870,6 +1878,7 @@ static bool expert_gu_swiglu(Plan &p, const ggml_cgraph *graph, int &j)
         return false;
     Tensor n0 = graph->nodes[j], n1 = graph->nodes[j + 1], glu = graph->nodes[j + 2];
     if (n0->op != GGML_OP_MUL_MAT_ID || n1->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU ||
+        has_matmul_scales(n0) || has_matmul_scales(n1) ||
         ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->op_params[1] != 0 ||
         !ggml_node_has_n_uses(graph, j, 1) || !ggml_node_has_n_uses(graph, j + 1, 1) ||
         !(glu->flags & GGML_TENSOR_FLAG_COMPUTE))
@@ -1934,6 +1943,7 @@ static bool q8_gu_swiglu(Plan &p, const ggml_cgraph *graph, int &j)
         return false;
     Tensor n0 = graph->nodes[j], n1 = graph->nodes[j + 1], glu = graph->nodes[j + 2];
     if (n0->op != GGML_OP_MUL_MAT || n1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU ||
+        has_matmul_scales(n0) || has_matmul_scales(n1) ||
         ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->op_params[1] != 0 ||
         !ggml_node_has_n_uses(graph, j, 1) || !ggml_node_has_n_uses(graph, j + 1, 1) ||
         !(glu->flags & GGML_TENSOR_FLAG_COMPUTE))
@@ -2116,7 +2126,7 @@ static bool shared_gate_fused(Plan &p, const ggml_cgraph *graph, int &j)
         !(dst->flags & GGML_TENSOR_FLAG_COMPUTE))
         return false;
     Tensor wg = mm->src[0], x = mm->src[1], expert = mul->src[0], routed = dst->src[0];
-    if (!wg || !x || !expert || !routed || mm->src[2])
+    if (!wg || !x || !expert || !routed || has_matmul_scales(mm))
         return false;
     const u32 n = x->ne[1];
     if (n < 1 || n > 16)

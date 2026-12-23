@@ -138,6 +138,18 @@ removes the expert gate override. Repeat `--tune` for multiple settings.
 Only names in the selected profile for that chip are accepted. These options
 are for comparisons. Check output against the CPU when changing them.
 
+The `qwen4` profile on `g13s` enables three groups of verification fusions.
+To try just the `chain` and `router` matchers from those groups, clear
+the two extra group switches as well as setting the list.
+
+```sh
+./mesh.py solo --model "$MODEL" --dry-run \
+  --tune VERIFY_FUSE=chain,router --tune VERIFY_FUSE2= --tune VERIFY_FUSE3=
+```
+
+See [`vf_mask()`](../ggml-agx/ggml/verify-fuse.h) for the available names.
+The list leaves separate controls such as `Q8_PAIR` and `PREFILL_HC` alone.
+
 ## Single-Mac baseline
 
 Model weights are not included in these repositories. Download the Qwen4-35B-A3B UD-Q4_K_XL GGUF shards externally, keep all shard files in the same directory, and pass the first shard (e.g. `*-00001-of-00002.gguf`) as `MODEL`.

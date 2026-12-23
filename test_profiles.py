@@ -132,10 +132,12 @@ class Profiles(unittest.TestCase):
         args = [*self.rank, "--target", "g13s"]
         env, cmd = mesh.plan(mesh.parse(args))
         changed, same_cmd = mesh.plan(mesh.parse([*args, "--tune", "Q8_PAIR=0", "--tune", "EXPERT_GU=",
-                                                "--tune", "VERIFY_FUSE=chain,router"]))
+                                                "--tune", "VERIFY_FUSE=chain,router",
+                                                "--tune", "VERIFY_FUSE2=", "--tune", "VERIFY_FUSE3="]))
         self.assertEqual(same_cmd, cmd)
         expected = env | {"GGML_AGX_Q8_PAIR": "0", "GGML_AGX_VERIFY_FUSE": "chain,router"}
-        del expected["GGML_AGX_EXPERT_GU"]
+        for name in ("EXPERT_GU", "VERIFY_FUSE2", "VERIFY_FUSE3"):
+            del expected["GGML_AGX_" + name]
         self.assertEqual(changed, expected)
         self.assertEqual(mesh.plan(mesh.parse(args)), (env, cmd))
         for extra in (["--tune", "Q8_PAIR"], ["--tune", "XDMA_DEV=bad"], ["--tune", "UNKNOWN=1"],

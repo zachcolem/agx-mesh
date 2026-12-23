@@ -157,9 +157,30 @@ write_buildinfo() {
         printf 'plugin_sha256=%s\n' "$(file_sha256 "$plugin_out/libggml-agx.so")"
     } > "$out"
 }
+test_fusions() {
+    [[ "$target" = g13s ]] || { echo "The planner fixtures use the g13s kernel pack" >&2; return 1; }
+    check_pack_inputs
+    if [[ ${1:-mock} = gpu ]]; then
+        python3 -B - "$plugin/ggml/test_fusions.sh" <<'PY'
+import os, platform, sys
+from pathlib import Path
+import mesh
+
+if sys.platform != "linux" or platform.machine() != "aarch64" or mesh.detect_target() != "g13s":
+    sys.exit("GPU fusion tests require a g13s Mac running Linux")
+mesh.reserve_gpu(Path.home() / ".hw.lock")
+os.execv(sys.argv[1], [sys.argv[1], "gpu"])
+PY
+    else
+        "$plugin/ggml/test_fusions.sh"
+    fi
+}
 check() {
     python3 -B -m unittest
     ctest --test-dir "$LLAMA_BUILD" --output-on-failure -R '^test-sampling$'
+    if [[ "$target" = g13s && -f "$pack_path" ]]; then
+        test_fusions
+    fi
     if [[ -n ${SMOKE_MODEL:-} ]]; then
         python3 cpu_smoke.py "$SMOKE_MODEL" "$LLAMA_BUILD/bin"
     fi
@@ -174,7 +195,9 @@ case ${1:-all} in
     plugin) link_plugin ;;
     module) make -C "$BOLTLINK" module ;;
     buildinfo) check_pack_inputs; write_buildinfo ;;
+    test-fusions) test_fusions ;;
+    test-fusions-gpu) test_fusions gpu ;;
     check) check ;;
     all) verify refresh; tools; runtime; pack; link_plugin; check ;;
-    *) echo "Usage: ./build.sh [verify|tools|runtime|pack|plugin|module|check|all] [${targets// /|}]" >&2; exit 2 ;;
+    *) echo "Usage: ./build.sh [verify|tools|runtime|pack|plugin|module|test-fusions|test-fusions-gpu|check|all] [${targets// /|}]" >&2; exit 2 ;;
 esac
