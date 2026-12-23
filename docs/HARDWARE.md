@@ -29,7 +29,7 @@ Omarchy supports M1, M2 and M3 Macs. M4 and newer are not supported yet; M4 is i
 ## What each Mac needs
 
 - Apple Silicon arm64 Linux with the Aurora DRM driver exposing `/dev/dri/renderD128` and `/sys/dev/char/226:128/device/gpu_mem_limit_pct` (Aurora DRM 1.0.0 here). [Installing Omarchy](#install-linux-on-each-mac) gives you this.
-- To join Macs together: Thunderbolt 3/4 or USB4 data cables (not USB-only cables), matching kernel headers with `CONFIG_USB4=y` and `RING_FLAG_NO_INTERRUPT` in `include/linux/thunderbolt.h` (older kernels such as Debian 6.12 lack this flag and cannot build `tb_xdma.ko`), and private IPv4 addresses configured on the Thunderbolt interfaces.
+- To join Macs together: Thunderbolt 3/4 or USB4 data cables (not USB-only cables), matching kernel headers with `CONFIG_USB4=y`, and private IPv4 addresses configured on the Thunderbolt interfaces.
 - Model weights are not included. Plan disk space for the GGUF shards on the coordinator (about 36 GB for Qwen4-35B-A3B UD-Q4_K_XL) and for each other Mac's share of the model (cached under `$XDG_CACHE_HOME`).
 
 ## Check each machine first
@@ -113,13 +113,13 @@ The single-Mac configuration uses memory mapping, lazy reads, eight context chec
 
 Stop the solo test first. Connect the two Macs with one Thunderbolt 3/4 or USB4 data cable. A USB-only cable will not create an XDomain peer. Two Macs on one cable is the only arrangement that has run a model. For more, see [More than two Macs](#more-than-two-macs).
 
-1. **Check kernel headers and build/load `tb_xdma.ko` on every Mac.** Follow the sibling `boltlink/README.md` for module details. First verify the headers for the running kernel have the required Thunderbolt flag:
+1. **Check kernel headers and build/load `tb_xdma.ko` on every Mac.** Follow the sibling `boltlink/README.md` for module details. First check the running kernel's headers for the Thunderbolt flag we use on Macs:
 
 ```sh
 grep -F RING_FLAG_NO_INTERRUPT "/lib/modules/$(uname -r)/build/include/linux/thunderbolt.h"
 ```
 
-If that prints nothing, this kernel cannot build `tb_xdma.ko`. Otherwise build and load the module on **every** Mac with matching options (`e2e` must match at both ends of a cable; `e2e=0` is the default, or pass `e2e=1` everywhere):
+If that prints nothing, the driver still builds but falls back to polling after the first interrupt, which we have not tested on a Mac. `linux-aurora` is built with Clang, so the module must be too: install `clang`, `lld` and `llvm`, and the build picks them up. A module built with GCC can crash the Mac when it loads. Build and load the module on **every** Mac with matching options (`e2e` must match at both ends of a cable; `e2e=0` is the default, or pass `e2e=1` everywhere):
 
 ```sh
 ./build.sh module                    # or KDIR=/path/to/kernel/build ./build.sh module
