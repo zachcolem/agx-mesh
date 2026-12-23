@@ -166,7 +166,7 @@ The single-Mac configuration uses memory mapping, lazy reads, eight context chec
 
 ## Two Macs
 
-Stop the solo test first. Connect the two Macs with one Thunderbolt 3/4 or USB4 data cable. A USB-only cable will not create an XDomain peer. Two Macs on one cable is the only arrangement that has run a model. For more, see [More than two Macs](#more-than-two-macs).
+Stop the solo test first. Connect the two Macs with one Thunderbolt 3/4 or USB4 data cable. A USB-only cable will not create an XDomain peer. Two M1 Pros on one cable is the arrangement we have tested most. For more, see [More than two Macs](#more-than-two-macs).
 
 1. **Check kernel headers and build/load `tb_xdma.ko` on every Mac.** Follow the sibling `boltlink/README.md` for module details. First check the running kernel's headers for the Thunderbolt flag we use on Macs:
 
@@ -264,28 +264,28 @@ Stop the coordinator first with Ctrl-C, then the workers. If a peer exits unexpe
 
 ### More than two Macs
 
-`mesh.py` and the backend accept more than two Macs, but no model has been run that way, so treat this as a starting point. Cable three Macs in a ring: each Mac to the next, and the last back to the first. The order around the ring is the order you pass to `--hosts`. Four Macs need two or three cables each. Load the module, find the devices and open the firewall on every Mac as above.
+Three Macs, two M1 Pros and an M4 Pro, have [run a model together](CHIPS.md#mixed-model-run). Four or more have not. With the pinned llama.cpp, three were much slower than two on Qwen4, so do this for a model that needs the memory. Cable three Macs in a ring: each Mac to the next, and the last back to the first. The order around the ring is the order you pass to `--hosts`. Four Macs need two or three cables each. Load the module, find the devices and open the firewall on every Mac as above.
 
-**Give each Mac one private IPv4 address and use it on all of its cables.** Each cable creates a `thunderbolt*` interface without an IPv4 address. Name the Mac at the other end as the `peer`, so traffic takes the right cable. This is a ring of three:
+**Give each Mac one private IPv4 address and use it on all of its cables.** Each cable creates a `thunderbolt*` interface without an IPv4 address. Add a route to the Mac at the other end, so traffic takes the right cable. (Don't use `ip addr add ... peer ...`: Omarchy's `arp_ignore=1` setting leaves those addresses unanswered.) This is a ring of three:
 
 ```sh
 # Mac A (10.0.0.1): thunderbolt0 goes to B, thunderbolt1 goes to C
-sudo ip addr add 10.0.0.1 peer 10.0.0.2 dev thunderbolt0 && sudo ip link set thunderbolt0 up
-sudo ip addr add 10.0.0.1 peer 10.0.0.3 dev thunderbolt1 && sudo ip link set thunderbolt1 up
+sudo ip link set thunderbolt0 up && sudo ip addr add 10.0.0.1/32 dev thunderbolt0 && sudo ip route add 10.0.0.2/32 dev thunderbolt0 src 10.0.0.1
+sudo ip link set thunderbolt1 up && sudo ip addr add 10.0.0.1/32 dev thunderbolt1 && sudo ip route add 10.0.0.3/32 dev thunderbolt1 src 10.0.0.1
 
 # Mac B (10.0.0.2): thunderbolt0 goes to A, thunderbolt1 goes to C
-sudo ip addr add 10.0.0.2 peer 10.0.0.1 dev thunderbolt0 && sudo ip link set thunderbolt0 up
-sudo ip addr add 10.0.0.2 peer 10.0.0.3 dev thunderbolt1 && sudo ip link set thunderbolt1 up
+sudo ip link set thunderbolt0 up && sudo ip addr add 10.0.0.2/32 dev thunderbolt0 && sudo ip route add 10.0.0.1/32 dev thunderbolt0 src 10.0.0.2
+sudo ip link set thunderbolt1 up && sudo ip addr add 10.0.0.2/32 dev thunderbolt1 && sudo ip route add 10.0.0.3/32 dev thunderbolt1 src 10.0.0.2
 
 # Mac C (10.0.0.3): thunderbolt0 goes to A, thunderbolt1 goes to B
-sudo ip addr add 10.0.0.3 peer 10.0.0.1 dev thunderbolt0 && sudo ip link set thunderbolt0 up
-sudo ip addr add 10.0.0.3 peer 10.0.0.2 dev thunderbolt1 && sudo ip link set thunderbolt1 up
+sudo ip link set thunderbolt0 up && sudo ip addr add 10.0.0.3/32 dev thunderbolt0 && sudo ip route add 10.0.0.1/32 dev thunderbolt0 src 10.0.0.3
+sudo ip link set thunderbolt1 up && sudo ip addr add 10.0.0.3/32 dev thunderbolt1 && sudo ip route add 10.0.0.2/32 dev thunderbolt1 src 10.0.0.3
 
 # From each Mac, check every other one (expect dev thunderbolt*)
 ping -c 3 10.0.0.2 && ip route get 10.0.0.2
 ```
 
-Interface numbers can differ on your Macs. If a ping fails, swap the two interfaces on that Mac. Every worker must be able to reach the first Mac, and the first Mac must be able to reach every worker. In a ring of more than three, some are not directly cabled to it and need routes through a neighbour, which has not been tested.
+Interface numbers can differ on your Macs. `cat /sys/class/net/thunderbolt0/device/../device_name` prints the name of the Mac on that cable. If you mixed them up, delete the address and route and swap the two interfaces. These settings are lost when a cable is unplugged or a Mac restarts. Every worker must be able to reach the first Mac, and the first Mac must be able to reach every worker. In a ring of more than three, some are not directly cabled to it and need routes through a neighbour, which has not been tested.
 
 Then pass every address and both devices on each Mac:
 
