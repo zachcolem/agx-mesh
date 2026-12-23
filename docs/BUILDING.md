@@ -47,10 +47,15 @@ JOBS=2 ./build.sh all g13s
 | `./build.sh plugin g13s` | Validate the pack, link and register `build/g13s/libggml-agx.so`. |
 | `./build.sh test-fusions` | Exercise the planner after building tools, runtime and pack. Defaults to `g13s`. Pass `g16s` for M4 Pro. |
 | `./build.sh test-fusions-gpu` | Optional M1 Pro or M4 Pro test. Detect the chip, run matching graphs on the GPU and compare with the CPU. |
-| `./build.sh check` | Run launcher and sampling tests, both page sizes of the driver simulator, mocked ggml communication and the fusion tests when the selected `g13s` or `g16s` pack is present. |
+| `./build.sh check` | Run launcher and sampling tests, both page sizes of the driver simulator and mocked ggml communication. With a pack, check fusions on `g13s` or `g16s`, or both launch formats and unfused fallback on `g15s`. |
 | `./build.sh module` | Separate, optional kernel build. Requires headers for the target kernel. |
 
 The default build target is `g13s`. For an M2 Pro or M2 Max, which nobody has tried, repeat the runtime, pack and plugin phases with `g14x`. For an M4, use `g16s`. Each target has its own kernel pack. On a Mac, `mesh.py` detects the chip and rejects a conflicting `--target`. On a build host, use `./mesh.py probe --target g16s --dry-run` to preview the settings. See [chip capabilities](CHIPS.md) for the defaults.
+
+For **M3 Pro only**, `JOBS=2 ./build.sh all g15s` builds the untested target
+and runs offline tests. Both launch formats are in one pack. No firmware
+option is needed. Read [the M3 notes](TESTING-YOUR-MAC.md#m3) before deciding
+whether to run the GPU check. GPU fusion tests are disabled on this chip.
 
 ## Checking a fusion
 

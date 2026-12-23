@@ -7,6 +7,9 @@
 #include "ggml-cpu.h"
 #else
 extern "C" void ba_mock_chip(uint32_t id);
+#ifdef BA_G15S
+extern "C" const uint32_t *ba_mock_g15_layout(int hal200);
+#endif
 #endif
 
 namespace {
@@ -218,7 +221,7 @@ void norm(int width, bool rope = false, int heads = 1)
     } else if (width < 2048) {
         a.check("vf_norm", vf_norm, x, a.add(y), x->ne[0], rms);
     } else {
-#ifdef BA_G16
+#ifdef BA_AGX3
         assert(false && "wide RMS kernels require the g13s pack");
 #else
         auto match = [](Plan &p, const ggml_cgraph *g, int &j) { return rms_mul(p, g, j); };
@@ -267,7 +270,7 @@ void scale_silu(bool q8)
     ggml_set_output(scale);
     T view = ggml_view_2d(a.ctx, scale, 16, 4, scale->nb[1], 16);
     T y = a.add(ggml_silu(a.ctx, view));
-#ifdef BA_G16
+#ifdef BA_AGX3
     const char *projection = "mv_q8_0_vf3_hc_silu";
 #else
     const char *projection = "mv_q8_0_vf3_uk4f4";
@@ -405,7 +408,7 @@ void sum8(int tokens, bool weighted)
     a.check(weighted ? "weighted8" : "sum8", match, x, a.add(y), x->ne[1], weighted ? root : first);
 }
 
-#ifndef BA_G16
+#ifndef BA_AGX3
 void swiglu(bool routed)
 {
     Graph a;
@@ -472,6 +475,48 @@ void replay()
     a.check("replay128_direct", gdn_replay_direct, q, write, q->ne[0], state);
 }
 #endif
+#if defined(BA_G15S) && !defined(TEST_AGX_GPU)
+void check_g15s_pack(Device &device)
+{
+    for (unsigned f = 0; f < BA_FEATURE_COUNT; ++f)
+        assert(!device.permits(static_cast<ba_feature>(f)));
+    auto backend = create(buft.device, nullptr);
+    ba_mapping mapping{};
+    assert(backend && ba_async_enable(backend));
+    assert(!ba_defer(backend, true) && !ba_staging_alloc(backend, PAGE_BYTES, &mapping));
+    backend->iface.free(backend);
+
+    // Encode every real shader in both layouts. No mock shader arithmetic.
+    ba_args args{};
+    for (auto &address : args.buffers)
+        address = BA_BUFFERS_VA;
+    for (int hal200 : {0, 1}) {
+        const uint32_t *stream = ba_mock_g15_layout(hal200);
+        for (const auto &entry : device.shaders) {
+            const auto &k = entry.second;
+            for (unsigned slot : {0u, (1u << BA_SLOT_BITS) - 1}) {
+                args.groups[0] = 7;
+                args.groups[1] = slot ? 1 : 3;
+                args.groups[2] = slot ? 1 : 2;
+                assert(!ba_begin(device.dev, slot));
+                assert(ba_record_ex(device.dev, &k, &args, 0) < 0);
+                assert(!ba_record(device.dev, &k, &args));
+                const uint32_t *d = stream + slot * BA_LAUNCH_WORDS;
+                const uint64_t va = BA_GRID_VA + slot * BA_USC_BYTES;
+                const bool one_d = d[5] == 1 && d[6] == 1;
+                const uint32_t expected = hal200 && one_d ? k.launch[0] & ~0xe0000u : k.launch[0];
+                assert(d[0] == expected && d[2] == (uint32_t)(va >> 6));
+                assert(d[3] == (hal200 ? 0x40000000u | (uint32_t)(va >> 40) : 0x40u));
+                for (unsigned i = 0; i < 3; ++i)
+                    assert(d[4 + i] == args.groups[i] * k.launch[7 + i]);
+                assert(d[10] == 0x600215fe && d[11] == 0x40000000);
+            }
+        }
+    }
+    ba_reset(device.dev);
+    printf("Checked %zu G15S kernels across both launch formats (mock GPU)\n", device.shaders.size());
+}
+#endif
 } // namespace
 
 int main(int argc, char **argv)
@@ -485,10 +530,11 @@ int main(int argc, char **argv)
     }
     setbuf(stdout, nullptr);
 #ifndef TEST_AGX_GPU
-    // Same pack, different chip. Force the production planner to
-    // lower a known match as two operations even with the matcher enabled.
+    // Force a known match to stay separate even with the matcher requested.
     if (group == "chip-off") {
-#ifdef BA_G16
+#ifdef BA_G15S
+        ba_mock_chip(0x6030);
+#elif defined(BA_G16)
         ba_mock_chip(0x6041);
 #else
         ba_mock_chip(0x6001);
@@ -499,6 +545,10 @@ int main(int argc, char **argv)
     auto device = acquire();
     assert(device);
     if (group == "chip-off" || group == "flag-off") {
+#if defined(BA_G15S) && !defined(TEST_AGX_GPU)
+        assert(vf_mask() == all);
+        check_g15s_pack(*device);
+#endif
         assert(!allow_fusions(device->dev));
         if (group == "chip-off")
             assert(!device->verify_mask);
@@ -539,7 +589,7 @@ int main(int argc, char **argv)
         uneven_thirds();
         radix_selection(2387);
         radix_selection(9998);
-#ifndef BA_G16
+#ifndef BA_AGX3
         norm(2048);
         norm(3072);
 #endif
@@ -550,7 +600,7 @@ int main(int argc, char **argv)
         }
         sum8(4, false);
         shared(4, Projection::Fused);
-#ifndef BA_G16
+#ifndef BA_AGX3
         swiglu(true);
         swiglu(false);
         q8_pair();

@@ -12,6 +12,8 @@
 static struct backend target = {.magic = BA_MAGIC, .usc_base = BA_BASE};
 #ifdef BA_G13
 #define MOCK_CHIP 0x6000
+#elif defined(BA_G15S)
+#define MOCK_CHIP 0x6030
 #elif defined(BA_G16)
 #define MOCK_CHIP 0x6040
 #else
@@ -190,6 +192,93 @@ void ba_fail_waits(int count)
 unsigned ba_released(void)
 {
     return releases;
+}
+#elif defined(BA_G15S)
+
+/* For the offline planner test. Device selection itself is exercised by
+ * test-chips with the real feature word and mocked DRM ioctls. */
+const uint32_t *ba_mock_g15_layout(int hal200)
+{
+    target.g15_hal200_launch = hal200;
+    return stream;
+}
+
+static void test_launch(int hal200)
+{
+    const unsigned last = (1u << BA_SLOT_BITS) - 1;
+    target.g15_hal200_launch = hal200;
+    ctx.chip_unvalidated = 1;
+    struct ba_device *dev = ba_open(256, last + 1);
+    assert(dev && ba_unvalidated(dev));
+    for (unsigned f = 0; f < BA_FEATURE_COUNT; ++f)
+        assert(ba_feature_policy(dev, f) == BA_OFF);
+    struct ba_kernel k = {
+        .magic = BA_MAGIC, .code_size = 8, .mask = 1, .launch_words = BA_DISPATCH_WORDS,
+        .launch = {0x2007b, (uint32_t)(BA_GRID_VA >> 32) << 16, (uint32_t)(BA_GRID_VA >> 6),
+                   0x40, 0, 0, 0, 32, 1, 1, 0x600215fe},
+        .hal200_prefix = {0x2007b, (uint32_t)(BA_GRID_VA >> 38) << 22, (uint32_t)(BA_GRID_VA >> 6),
+                          0x40000000u | (uint32_t)(BA_GRID_VA >> 40)},
+        .launch_1d = 0x7b, .arg_offset = 16, .end_words = {0x40000000},
+    };
+    for (unsigned i = 0; i < BA_SLOT_BITS; ++i)
+        k.arg_bits[i] = UINT64_C(1) << (20 + i);
+    struct ba_kernel bad = k;
+    bad.magic = 0x1600ab01u;
+    assert(ba_upload(dev, &bad, "kernel1") < 0);
+    bad = k;
+    bad.launch[10] = 0x60001560;
+    assert(ba_upload(dev, &bad, "kernel1") < 0);
+    bad = k;
+    bad.end_words[0] = 0;
+    assert(ba_upload(dev, &bad, "kernel1") < 0);
+    bad = k;
+    bad.launch_1d = k.launch[0];
+    assert(ba_upload(dev, &bad, "kernel1") < 0);
+    for (unsigned i = 0; i < BA_GLOBAL_WORD; ++i) {
+        bad = k;
+        bad.launch[i] ^= 1;
+        assert(ba_upload(dev, &bad, "kernel1") < 0);
+        bad = k;
+        bad.hal200_prefix[i] ^= 1;
+        assert(ba_upload(dev, &bad, "kernel1") < 0);
+    }
+    assert(!ba_upload(dev, &k, "kernel1"));
+    struct ba_args a = {.buffers = {BA_BUFFERS_VA}, .groups = {7, 3, 2}};
+    assert(ba_record_ex(dev, &k, &a, 0) < 0);
+    assert(!ba_record(dev, &k, &a));
+    assert(!memcmp(stream, hal200 ? k.hal200_prefix : k.launch, sizeof(k.hal200_prefix)));
+    assert(stream[4] == 224 && stream[5] == 3 && stream[6] == 2);
+    assert(stream[10] == 0x600215fe && stream[11] == 0x40000000);
+    a.groups[1] = a.groups[2] = 1;
+    assert(!ba_record(dev, &k, &a));
+    assert(stream[10] == 0x600215fe && stream[11] == (hal200 ? k.launch_1d : k.launch[0]));
+    assert(stream[21] == 0x600215fe && stream[22] == 0x40000000);
+    assert(!ba_run(dev) && submitted_bytes == 92);
+    assert(!ba_begin(dev, last) && !ba_record(dev, &k, &a));
+    const uint32_t *d = stream + last * BA_LAUNCH_WORDS;
+    assert(d[0] == (hal200 ? k.launch_1d : k.launch[0]));
+    assert(d[2] == (uint32_t)((BA_GRID_VA + last * BA_USC_BYTES) >> 6));
+    assert(d[3] == (hal200 ? k.hal200_prefix[3] : 0x40));
+    assert(d[10] == 0x600215fe && d[11] == 0x40000000);
+    uint64_t word;
+    memcpy(&word, grid + last * BA_USC_BYTES + k.arg_offset, sizeof(word));
+    assert(word == (uint64_t)last << 20 && !memcmp(args + last * 256, &a, sizeof(a)));
+    assert(ba_record(dev, &k, &a) < 0);
+    ba_close(dev);
+}
+
+int main(void)
+{
+    check_policies();
+    assert(!setenv("GGML_AGX_BARRIER", "0x174", 1));
+    assert(!setenv("GGML_AGX_JOIN_CDM", "1", 1));
+    assert(!setenv("GGML_AGX_ELIDE_BARRIERS", "1", 1));
+    test_launch(0);
+    test_launch(1);
+    target.magic = 0x1600ab01u;
+    assert(!ba_open(256, 2));
+    puts("PASS G15S legacy and HAL200 launch templates, full barriers and IOTO slots (mock GPU)");
+    return 0;
 }
 #elif defined(BA_G16)
 

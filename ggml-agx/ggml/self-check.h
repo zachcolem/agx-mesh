@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Startup GPU-vs-CPU verification of four real kernels from the shipped pack
 // (cooperative matrix, MoE expert, split+merge GQA attention, and 4-token verify).
-// Each stage launches >= 128 workgroups (more than any M1/M2/M4 core count),
+// Each stage launches >= 128 workgroups (more than any supported GPU core count),
 // seeds output buffers with quiet NaNs, surrounds outputs with guard words, and
 // compares every output against a double-precision CPU reference.
 //
@@ -412,7 +412,7 @@ static bool sc_run_verify(ba_device *dev, const std::map<std::string, ba_kernel>
                           uint8_t *base, u64 va_base, size_t buf_bytes)
 {
     // On G13S packs use the dedicated 4-token verify kernel (ROWS=4, 512/4 = 128 wg);
-    // on G16S packs fall back to mv_q8_0_tile4_2 (ROWS=2, 256/2 = 128 wg).
+    // on AGX3 packs fall back to mv_q8_0_tile4_2 (ROWS=2, 256/2 = 128 wg).
     const char *kname = "mv_q8_0_verify_256";
     u32 rows = 512, tile = 4;
     auto it = shaders.find(kname);

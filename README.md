@@ -48,9 +48,10 @@ requires agreement from every Mac in the group.
 | --- | --- |
 | M1 Pro | Tested extensively. |
 | M1, M1 Max, M2, M2 Pro, M2 Max | Testing required. Refused unless you set `AGX_ALLOW_UNVALIDATED=1` |
+| M3 Pro | **Never run on hardware.** Opt-in [`g15s` build](docs/CHIPS.md#m3-pro) for testing only. |
 | M4 Pro | Experimental (`g16s`). |
 | M4, M4 Max | Never run (`g16s`). Refused unless you set `AGX_ALLOW_UNVALIDATED=1` |
-| M1 Ultra, M2 Ultra, M3, M5, M6 | Unsupported for now |
+| M1 Ultra, M2 Ultra, base M3, M3 Max, M3 Ultra, M5, M6 | Unsupported for now |
 
 On never-run chips, startup runs a check against CPU references before opening. That still does not replace checking real model output against a CPU run before relying on it.
 

@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: MIT
-// G16S uses Mesa's G17P HAL200 launch layout and an IOTO uniform loader.
+// AGX3 IOTO loaders. G15S firmware can use either of two CDM launch layouts.
 #include "asahi/compiler/agx3_compute_program.h"
 #include "asahi/genxml/agx3_cmdstream.h"
 #include "asahi/lib/agx3_code_container_core.h"
 
-static void emit_g16(const struct agx_shader_part *part, unsigned mask, const uint16_t *wg)
+static void dispatch(const struct agx3_compute_program *program,
+                     const struct agx3_compute_direct_grid *grid, uint32_t *words)
+{
+    struct agx3_compute_dispatch_sink sink = {
+        .data = (uint8_t *)words, .capacity = BA_DISPATCH_WORDS * sizeof(*words),
+    };
+    REQUIRE(agx3_g17p_native_compute_dispatch_append_with_barrier(program, grid, 5, &sink));
+    REQUIRE(sink.length == sink.capacity);
+}
+
+static void emit_agx3(const struct agx_shader_part *part, unsigned mask, const uint16_t *wg)
 {
     const struct agx_shader_info *info = &part->info;
-    const enum agx_chip chip = AGX_CHIP_G17P;
+    const enum agx_chip chip = BA_CHIP;
     const uint8_t *binary = part->binary;
     size_t block = agx3_code_block_size(info->main_size);
     size_t size = AGX3_CONTAINER_LEAD_SIZE + block;
@@ -16,7 +26,7 @@ static void emit_g16(const struct agx_shader_part *part, unsigned mask, const ui
     REQUIRE(!info->main_offset || info->main_offset == AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE);
     uint8_t *image = calloc(1, size);
     REQUIRE(image);
-    agx3_build_container_lead(image, chip, M4_CORES_PER_CLUSTER);
+    agx3_build_container_lead(image, chip, AGX3_CORES_PER_CLUSTER);
     REQUIRE(agx3_build_code_block(image + AGX3_CONTAINER_LEAD_SIZE, block, binary + info->main_offset,
                                   info->main_size, info->main_size, info->main_offset ? binary : NULL,
                                   false));
@@ -70,16 +80,30 @@ static void emit_g16(const struct agx_shader_part *part, unsigned mask, const ui
         .local_size = {wg[0], wg[1], wg[2]},
         .dimensions = 3,
     };
-    struct agx3_compute_dispatch_sink sink = {.data = (uint8_t *)k.launch, .capacity = sizeof(k.launch)};
-    REQUIRE(agx3_g17p_native_compute_dispatch_append_with_barrier(&program.launch, &grid, 5, &sink));
-    REQUIRE(sink.length == BA_DISPATCH_WORDS * 4);
+    dispatch(&program.launch, &grid, k.launch);
+#ifdef BA_G15S
+    // Ask Mesa for both encodings. Share the grid and the strong G15
+    // barrier only while Mesa produces the same tail for both.
+    REQUIRE(!program.launch.g15_hal200_launch);
+    struct agx3_compute_program legacy = program.launch;
+    program.launch.g15_hal200_launch = true;
+    uint32_t hal200[BA_DISPATCH_WORDS];
+    dispatch(&program.launch, &grid, hal200);
+    REQUIRE(!memcmp(hal200 + BA_GLOBAL_WORD, k.launch + BA_GLOBAL_WORD,
+                    sizeof(hal200) - sizeof(k.hal200_prefix)));
+    memcpy(k.hal200_prefix, hal200, sizeof(k.hal200_prefix));
+#endif
     if (wg[1] == 1 && wg[2] == 1) {
-        uint32_t other[BA_LAUNCH_WORDS];
-        sink.data = (uint8_t *)other;
-        sink.length = 0;
+        uint32_t other[BA_DISPATCH_WORDS];
         grid.size[1] = grid.size[2] = 1;
-        REQUIRE(agx3_g17p_native_compute_dispatch_append_with_barrier(&program.launch, &grid, 5, &sink));
+        dispatch(&program.launch, &grid, other);
         k.launch_1d = other[0];
+#ifdef BA_G15S
+        REQUIRE(!memcmp(other + 1, hal200 + 1, sizeof(k.hal200_prefix) - 4));
+        // The legacy subkernel bits must survive a one-dimensional launch.
+        dispatch(&legacy, &grid, other);
+        REQUIRE(!memcmp(other, k.launch, sizeof(k.hal200_prefix)));
+#endif
     }
     // The last slot must reproduce a fresh Mesa loader byte for byte.
     struct agx3_g17p_compute_program check;

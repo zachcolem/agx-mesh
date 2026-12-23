@@ -14,6 +14,7 @@ struct shader {
 
 struct backend {
     uint32_t magic;
+    int g15_hal200_launch;
     uint64_t usc_base, text_va, data_va;
     struct blob helper, end;
     struct shader add, matvec, q4;

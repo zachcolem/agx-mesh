@@ -356,8 +356,8 @@ struct Device {
     {
         const uint8_t *cur = _binary_pack_bin_start, *end = _binary_pack_bin_end;
         size_t capacity = max_steps;
-#ifndef BA_G16
-        // G16S encodes only 13 slot bits. Leave its mappings unchanged.
+#ifndef BA_AGX3
+        // AGX3 loaders encode only 13 slot bits. Keep the original mappings.
         if (const char *marker = getenv("GGML_AGX_CACHE_MARKER"))
             cache_marker = marker;
         const char *option = getenv("GGML_AGX_CACHE");
@@ -698,7 +698,7 @@ struct Plan {
         return true;
     }
     bool node(Tensor t);
-#ifndef BA_G16
+#ifndef BA_AGX3
     bool pair_q8(const ba_args &next, size_t bytes)
     {
         static const char *option = getenv("GGML_AGX_Q8_PAIR");
@@ -863,7 +863,7 @@ bool Plan::node(Tensor t)
             !(args.buffers[0] % 4) && !(args.buffers[1] % 16) &&
             ((k == 2048 && (a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K)) ||
              ((k == 256 || k == 512) && (a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K)))) {
-#ifdef BA_G16
+#ifdef BA_AGX3
             const u32 block = k == 2048 && a->type == GGML_TYPE_Q5_K ? 1 : 2;
 #else
             const u32 block = k == 2048 ? 1 : (k == 512 ? 4 : 8);
@@ -886,7 +886,7 @@ bool Plan::node(Tensor t)
                     }
                 }
                 static const bool grouped = getenv("GGML_AGX_GROUP_EXPERTS") != nullptr;
-#ifdef BA_G16
+#ifdef BA_AGX3
                 const u32 tile = k == 512 && a->type == GGML_TYPE_Q5_K ? 4 : 2;
 #else
                 // Two gate/up rows amortize activation loads across routed slots.
@@ -909,7 +909,7 @@ bool Plan::node(Tensor t)
                         }
                     }
                 }
-#ifndef BA_G16
+#ifndef BA_AGX3
                 // Exact four-token tensor-rank shapes only. The explicit
                 // grouped selector and unaligned-header fallback take priority.
                 static const char *w4 = getenv("GGML_AGX_EXPERTS_W4");
@@ -1015,7 +1015,7 @@ bool Plan::node(Tensor t)
             const bool q8 = a->type == GGML_TYPE_Q8_0 && tokens >= 2 &&
                             (k == 256 || k == 512 || k == 2048 || k == 4096 || k == 8192);
             bool wide_head = tokens == 4;
-#ifndef BA_G16
+#ifndef BA_AGX3
             wide_head = wide_head || tokens == 1;
 #endif
             const RegCmatCfg &rc = regcmat_cfg();
@@ -1034,7 +1034,7 @@ bool Plan::node(Tensor t)
                 }
             }
             if (q8 && tokens == 4 && rc.q8 && (k == 256 || k == 512 || k == 2048 || k == 8192)) {
-#ifndef BA_G16
+#ifndef BA_AGX3
                 if (k == 2048 && (n == 256 || n == 512) && pair_q8(args, ggml_row_size(a->type, k) * n))
                     return true;
 #endif
@@ -1113,7 +1113,7 @@ bool Plan::node(Tensor t)
                                         ggml_row_size(a->type, k) * n * (4 / x.cols));
                         }
                 }
-#ifdef BA_G16
+#ifdef BA_AGX3
                 const u32 tile = 2;
 #else
                 static const char *verify = getenv("GGML_AGX_Q8_VERIFY");
@@ -1151,8 +1151,8 @@ bool Plan::node(Tensor t)
                 args.groups[1] = 1;
                 return emit(shader + "_tile4_" + std::to_string(tile), args, ggml_row_size(a->type, k) * n);
             }
-            // A narrow output with a long dot product needs more groups on G16S.
-#ifdef BA_G16
+            // A narrow output with a long dot product needs more groups with the AGX3 pack.
+#ifdef BA_AGX3
             const bool narrow = k == 8192 && n < 512;
 #else
             const bool narrow = false;
@@ -1831,7 +1831,7 @@ static bool sum_eight(Plan &p, const ggml_cgraph *graph, int first, bool weighte
     return p.emit("sum8", args);
 }
 
-#ifndef BA_G16
+#ifndef BA_AGX3
 // A contiguous [2048, 4] gain can repeat across tokens. Keep the same
 // reduction and FP32 normalization order, then scale before writing.
 static bool rms_mul(Plan &p, const ggml_cgraph *graph, int first)
@@ -2265,7 +2265,7 @@ static ggml_status plan_node(Plan &p, const ggml_cgraph *graph, int &j)
         } else if (t->op == GGML_OP_GATED_DELTA_NET && gdn_replay_direct(p, graph, j)) {
             done = true;
         }
-#ifndef BA_G16
+#ifndef BA_AGX3
         else if (t->op == GGML_OP_RMS_NORM && rms_mul(p, graph, j)) {
             ++j;
             done = true;
@@ -2615,7 +2615,9 @@ static ggml_backend_reg_t registry()
     dev.reg = &reg;
     auto &i = dev.iface;
     i.get_name = [](ggml_backend_dev_t) { return "AGX0"; };
-#ifdef BA_G16
+#ifdef BA_G15S
+    i.get_description = [](ggml_backend_dev_t) { return "Apple G15S kernels (untested, native Aurora DRM)"; };
+#elif defined(BA_G16)
     i.get_description = [](ggml_backend_dev_t) { return "Apple G16S kernels (native Aurora DRM)"; };
 #elif defined(BA_G14X)
     i.get_description = [](ggml_backend_dev_t) { return "Apple G14X kernels (native Aurora DRM)"; };

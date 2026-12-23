@@ -7,9 +7,9 @@ int main(void)
         fputs("ba_open accepted an invalid size\n", stderr);
         return 1;
     }
-#ifdef BA_G16
+#ifdef BA_AGX3
     if (ba_open(1, (1u << BA_SLOT_BITS) + 1)) {
-        fputs("ba_open accepted too many g16s slots\n", stderr);
+        fputs("ba_open accepted too many AGX3 slots\n", stderr);
         return 1;
     }
 #endif

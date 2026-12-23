@@ -7,15 +7,22 @@
 #include <stdint.h>
 
 /* Fixed addresses in a private GPU VM. G13S leaves its USC base unmapped.
- * T6040 uses a helper page at the base of the 4 GiB executable window. */
+ * T6030 and T6040 use a helper page at the base of the 4 GiB executable
+ * window. Both Aurora G15S backends admit this range in a 42-bit VM. */
 #define USC_BASE UINT64_C(0x1100000000)
 #define TEXT_VA (USC_BASE + 0x4000)
 #define DATA_VA UINT64_C(0x1200010000)
-#define M4_USC_BASE UINT64_C(0x10000000000)
-#define M4_TEXT_VA (M4_USC_BASE + 0x8000)
-#define M4_DATA_VA (M4_USC_BASE + UINT64_C(0x100010000))
-#define M4_CORES_PER_CLUSTER 10u
-#define M4_CLUSTERS 2u
+#define AGX3_USC_BASE UINT64_C(0x10000000000)
+#define AGX3_TEXT_VA (AGX3_USC_BASE + 0x8000)
+#define AGX3_DATA_VA (AGX3_USC_BASE + UINT64_C(0x100010000))
+#define AGX3_CORES_PER_CLUSTER 10u
+#define AGX3_PRO_CLUSTERS 2u
+/* Existing consumers and checked-in programs use these names. */
+#define M4_USC_BASE AGX3_USC_BASE
+#define M4_TEXT_VA AGX3_TEXT_VA
+#define M4_DATA_VA AGX3_DATA_VA
+#define M4_CORES_PER_CLUSTER AGX3_CORES_PER_CLUSTER
+#define M4_CLUSTERS AGX3_PRO_CLUSTERS
 #define PAGE_BYTES 16384u
 #define ROWS 1024u
 #define COLS 32u

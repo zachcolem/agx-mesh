@@ -91,6 +91,25 @@ class Capabilities(unittest.TestCase):
                 self.assertEqual(cmd, self.launch(*args, "--gpu-direct", "off")[0])
                 self.launch(*args, "--gpu-direct", "on", error="unavailable")
 
+    def test_g15s_requires_t6030_and_cannot_borrow_a_tested_policy(self):
+        os.environ["AGX_ALLOW_UNVALIDATED"] = "1"
+        args = [*self.rank, "--dry-run"]
+        for soc in ("t8122", "t6031", "t6034", "t6032"):
+            self.compat.write_text("apple," + soc + "\0")
+            self.launch(*args, "--target", "g15s", error="error:")
+        self.compat.write_bytes(b"apple,j516s\0apple,t6030\0")
+        chip = mesh.detect_chip()
+        self.assertEqual((chip.target, chip.access, chip.evidence.coverage), ("g15s", "OPT_IN", "UNTESTED"))
+        self.assertTrue(all(chip.policy(f) == "OFF" for f in chip_caps.FEATURES))
+        cmd, err = self.launch(*args)
+        self.assertIn("Kernel overrides are disabled", err)
+        self.assertIn("GGML_AGX_DISABLE_FUSIONS=1", cmd)
+        self.assertEqual(cmd, self.launch(*args, "--target", "g15s", "--no-fusions", "--gpu-direct", "off")[0])
+        self.launch(*args, "--target", "g16s", error="conflicts with detected M3 Pro")
+        self.launch(*args, "--gpu-direct", "on", error="unavailable")
+        for flag in ("VERIFY_FUSE=1", "ELIDE_BARRIERS=1", "Q8_VERIFY=1", "SHARED_GATE=1"):
+            self.launch(*args, "--tune", flag, error="--tune needs")
+
     def test_override_is_honoured_or_explained(self):
         self.compat.write_bytes(b"apple,t6001\0")
         args = [*self.rank, "--dry-run", "--tune", "Q8_VERIFY=1"]

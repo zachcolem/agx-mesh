@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#if (defined(BA_G13) + defined(BA_G14X) + defined(BA_G16)) != 1
-#error "Define exactly one of BA_G13, BA_G14X, and BA_G16"
+#if (defined(BA_G13) + defined(BA_G14X) + defined(BA_G15S) + defined(BA_G16)) != 1
+#error "Define exactly one of BA_G13, BA_G14X, BA_G15S, and BA_G16"
 #endif
 
 #include "layout.h"

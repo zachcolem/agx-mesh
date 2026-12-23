@@ -205,6 +205,9 @@ check() {
     ctest --test-dir "$LLAMA_BUILD" --output-on-failure -R '^test-sampling$'
     if [[ ("$target" = g13s || "$target" = g16s) && -f "$pack_path" ]]; then
         test_fusions
+    elif [[ "$target" = g15s && -f "$pack_path" ]]; then
+        check_pack_inputs
+        "$plugin/ggml/test_fusions.sh" mock
     fi
     if [[ -n ${SMOKE_MODEL:-} ]]; then
         python3 cpu_smoke.py "$SMOKE_MODEL" "$LLAMA_BUILD/bin"

@@ -158,7 +158,7 @@ static void emit(const char *name, const char *suffix, const void *ptr, size_t s
 
 /* Like Mesa's G17P stream validator, use the absolute instruction length
  * for fields the decoder has not yet named. Require a final stop. */
-static void check_m4_code(const uint8_t *bytes, size_t size)
+static void check_agx3b_code(const uint8_t *bytes, size_t size)
 {
     for (size_t pos = 0; pos < size;) {
         uint32_t buf[16] = {0};
@@ -203,11 +203,30 @@ static void emit_grid(const char *name, enum operation op, unsigned idx,
         puts("    {0},\n};");
 }
 
-static void generate_m4(const char *name, enum operation op, size_t offset,
+static void generate_agx3_dispatches(const char *name, enum operation op,
+                                     struct agx3_compute_program launch)
+{
+    const unsigned count = grids(name, op);
+    for (unsigned idx = 0; idx < count; ++idx) {
+        const unsigned threads = threads_for(op, idx);
+        struct agx3_compute_direct_grid grid = {
+            .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+            .size = {threads, 1, 1}, .local_size = {local_size(op), 1, 1}, .dimensions = 1,
+        };
+        uint8_t data[AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE];
+        struct agx3_compute_dispatch_sink sink = { .data = data, .capacity = sizeof(data) };
+        /* Strong memory barrier between dependent in-place updates. */
+        if (!agx3_g17p_native_compute_dispatch_append_with_barrier(&launch, &grid, 5, &sink))
+            exit(1);
+        emit_grid(name, op, idx, data, sink.length);
+    }
+}
+
+static void generate_agx3(const char *name, enum operation op, size_t offset,
                         const struct agx_shader_part *part)
 {
     const struct agx_shader_info *info = &part->info;
-    const uint64_t va = M4_TEXT_VA + offset;
+    const uint64_t va = AGX3_TEXT_VA + offset;
     const uint8_t *binary = part->binary;
     uint8_t image[sizeof(((struct decode_slot *)0)->code)] = {0};
     size_t block = agx3_code_block_size(info->main_size);
@@ -217,7 +236,7 @@ static void generate_m4(const char *name, enum operation op, size_t offset,
         fprintf(stderr, "unsupported AGX3 code layout for %s\n", name);
         exit(1);
     }
-    agx3_build_container_lead(image, chip, M4_CORES_PER_CLUSTER);
+    agx3_build_container_lead(image, chip, AGX3_CORES_PER_CLUSTER);
     if (!agx3_build_code_block(image + AGX3_CONTAINER_LEAD_SIZE, block,
                                binary + info->main_offset, info->main_size, info->main_size,
                                info->main_offset ? binary : NULL, false))
@@ -230,7 +249,7 @@ static void generate_m4(const char *name, enum operation op, size_t offset,
     };
     struct agx3_g17p_compute_program_desc desc = {
         .program_va = op >= DECODE ? va + offsetof(struct decode_slot, ioto) :
-                      M4_TEXT_VA + offsetof(struct image, ioto) +
+                      AGX3_TEXT_VA + offsetof(struct image, ioto) +
                       (op == F32_MATVEC) * sizeof(((struct image *)0)->ioto[0]),
         .shader_va = va + offsetof(struct program, code) +
                      AGX3_CONTAINER_LEAD_SIZE + AGX3_CODE_BLOCK_ENTRY_OFFSET,
@@ -248,19 +267,13 @@ static void generate_m4(const char *name, enum operation op, size_t offset,
     }
     emit(name, "ioto", program.bytes, program.length);
 
-    const unsigned count = grids(name, op);
-    for (unsigned idx = 0; idx < count; ++idx) {
-        const unsigned threads = threads_for(op, idx);
-        struct agx3_compute_direct_grid grid = {
-            .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
-            .size = {threads, 1, 1}, .local_size = {local_size(op), 1, 1}, .dimensions = 1,
-        };
-        uint8_t data[AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE];
-        struct agx3_compute_dispatch_sink sink = { .data = data, .capacity = sizeof(data) };
-        /* Strong memory barrier between dependent in-place updates. */
-        if (!agx3_g17p_native_compute_dispatch_append_with_barrier(&program.launch, &grid, 5, &sink))
-            exit(1);
-        emit_grid(name, op, idx, data, sink.length);
+    generate_agx3_dispatches(name, op, program.launch);
+    if (chip == AGX_CHIP_G15S) {
+        // Both firmware layouts use exactly the same code and IOTO loader.
+        program.launch.g15_hal200_launch = true;
+        const char *alternate = op == F32_ADD ? "g15s_hal200_add" :
+                                op == F32_MATVEC ? "g15s_hal200_matvec" : "g15s_hal200_q4";
+        generate_agx3_dispatches(alternate, op, program.launch);
     }
 }
 
@@ -279,9 +292,9 @@ static void generate(const char *name, enum operation op, size_t offset)
         exit(1);
     }
     fprintf(stderr, "%s: %u bytes, %u half-registers\n", name, info->binary_size, info->nr_gprs);
-    if (chip == AGX_CHIP_G17P) {
-        check_m4_code((uint8_t *)part.binary + info->main_offset, info->main_size);
-        generate_m4(name, op, offset, &part);
+    if (chip == AGX_CHIP_G17P || chip == AGX_CHIP_G15S) {
+        check_agx3b_code((uint8_t *)part.binary + info->main_offset, info->main_size);
+        generate_agx3(name, op, offset, &part);
         free(part.binary);
         return;
     }
@@ -352,34 +365,39 @@ static void generate_g14x_image(void)
     dispatch_only = false;
 }
 
-static void generate_m4_image(void)
+static void generate_agx3_image(void)
 {
-    puts("/* Generated by generate.c for T6040. Regenerate after layout changes. */");
-    printf("_Static_assert(ROWS == %u && COLS == %u && M4_TEXT_VA == %#llxULL && "
-           "M4_USC_BASE == %#llxULL, \"T6040 grid/VA\");\n",
-           ROWS, COLS, (unsigned long long)M4_TEXT_VA, (unsigned long long)M4_USC_BASE);
-    printf("_Static_assert(M4_CORES_PER_CLUSTER == %u && M4_CLUSTERS == %u && PAGE_BYTES == %u,"
-           " \"T6040 topology\");\n", M4_CORES_PER_CLUSTER, M4_CLUSTERS, PAGE_BYTES);
+    const bool g15 = chip == AGX_CHIP_G15S;
+    const char *soc = g15 ? "T6030" : "T6040";
+    const char *layout = g15 ? "AGX3" : "M4";
+    printf("/* Generated by generate.c for %s. Regenerate after layout changes. */\n", soc);
+    printf("_Static_assert(ROWS == %u && COLS == %u && %s_TEXT_VA == %#llxULL && "
+           "%s_USC_BASE == %#llxULL, \"%s grid/VA\");\n",
+           ROWS, COLS, layout, (unsigned long long)AGX3_TEXT_VA,
+           layout, (unsigned long long)AGX3_USC_BASE, soc);
+    printf("_Static_assert(%s_CORES_PER_CLUSTER == %u && %s == %u && PAGE_BYTES == %u,"
+           " \"%s topology\");\n", layout, AGX3_CORES_PER_CLUSTER,
+           g15 ? "AGX3_PRO_CLUSTERS" : "M4_CLUSTERS", AGX3_PRO_CLUSTERS, PAGE_BYTES, soc);
     printf("_Static_assert(offsetof(struct image, matvec) == %zu && "
            "offsetof(struct program, code) == %zu && offsetof(struct image, ioto) == %zu && "
-           "sizeof(((struct image *)0)->ioto[0]) == %zu, \"T6040 layout\");\n",
+           "sizeof(((struct image *)0)->ioto[0]) == %zu, \"%s layout\");\n",
            offsetof(struct image, matvec), offsetof(struct program, code),
-           offsetof(struct image, ioto), sizeof(((struct image *)0)->ioto[0]));
+           offsetof(struct image, ioto), sizeof(((struct image *)0)->ioto[0]), soc);
     uint8_t page[PAGE_BYTES] = {0};
-    agx3_build_usc_base_page(page, sizeof(page), chip, M4_CORES_PER_CLUSTER, M4_CLUSTERS);
+    agx3_build_usc_base_page(page, sizeof(page), chip, AGX3_CORES_PER_CLUSTER, AGX3_PRO_CLUSTERS);
     size_t len = sizeof(page);
     while (len && !page[len - 1])
         --len;
     if (!len)
         exit(1);
-    emit("m4_usc", "base", page, len);
-    generate("m4_add", F32_ADD, offsetof(struct image, add));
-    generate("m4_matvec", F32_MATVEC, offsetof(struct image, matvec));
-    generate("m4_q4", Q4_MATVEC, offsetof(struct image, add));
+    emit(g15 ? "g15s_usc" : "m4_usc", "base", page, len);
+    generate(g15 ? "g15s_add" : "m4_add", F32_ADD, offsetof(struct image, add));
+    generate(g15 ? "g15s_matvec" : "m4_matvec", F32_MATVEC, offsetof(struct image, matvec));
+    generate(g15 ? "g15s_q4" : "m4_q4", Q4_MATVEC, offsetof(struct image, add));
     uint8_t end[AGX3_CDM_STREAM_TERMINATE_SIZE];
     if (!agx3_cdm_stream_terminate_pack(chip, end))
         exit(1);
-    emit("m4_cdm", "end", end, sizeof(end));
+    emit(g15 ? "g15s_cdm" : "m4_cdm", "end", end, sizeof(end));
 }
 
 static void generate_decoder(const char *prefix)
@@ -465,11 +483,11 @@ int main(int argc, char **argv)
     } else if (argc == 2 && !strcmp(argv[1], "g14x")) {
         chip = AGX_CHIP_G14X;
         generate_g14x_image();
-    } else if (argc == 2 && !strcmp(argv[1], "t6040")) {
-        chip = AGX_CHIP_G17P;
+    } else if (argc == 2 && (!strcmp(argv[1], "t6030") || !strcmp(argv[1], "t6040"))) {
+        chip = !strcmp(argv[1], "t6030") ? AGX_CHIP_G15S : AGX_CHIP_G17P;
         /* AGX3 reserves the low uniforms for hardware, including shared memory. */
         first_uniform = AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
-        generate_m4_image();
+        generate_agx3_image();
     } else {
         return 2;
     }

@@ -14,8 +14,9 @@ arch=${GGML_AGX_TARGET:-g13s}
 case $arch in
     g13s) target=-DBA_G13 ;;
     g14x) target=-DBA_G14X ;;
+    g15s) target=-DBA_G15S ;;
     g16s) target=-DBA_G16 ;;
-    *) die "Unknown GGML_AGX_TARGET '$arch' (expected g13s, g14x, or g16s)" ;;
+    *) die "Unknown GGML_AGX_TARGET '$arch' (expected g13s, g14x, g15s, or g16s)" ;;
 esac
 archive=$AGX_RUNTIME/build/$arch/libagx-runtime.a
 [ -f "$archive" ] || die "Missing runtime archive $archive"

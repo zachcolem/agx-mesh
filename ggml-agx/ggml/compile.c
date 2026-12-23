@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Offline compute compiler for ggml storage-buffer shaders on G13S, G14X, or G16S.
+// Offline compute compiler for ggml storage-buffer shaders on AGX2 and AGX3.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,10 +22,14 @@
         }                                                                                                \
     } while (0)
 
-#ifdef BA_G16
-#include "compile16.h"
+#ifdef BA_AGX3
 #define BA_FIRST AGX_ABI_AGX3_PRECOMP_ARG_HALFS
+#ifdef BA_G15S
+#define BA_CHIP AGX_CHIP_G15S
+#else
 #define BA_CHIP AGX_CHIP_G17P
+#endif
+#include "compile-agx3.h"
 #elif defined(BA_G14X)
 #define BA_FIRST 0
 #define BA_CHIP AGX_CHIP_G14X
@@ -128,7 +132,7 @@ static nir_shader *translate(const uint32_t *words, size_t count, unsigned *spec
     // Honeykrisp uses hardware SIMD matrix operations on AGX2 with full
     // subgroups. Our cooperative variants use fixed workgroups of 128.
     if (s->info.workgroup_size[0] % 32 == 0 &&
-        agx_nir_lower_cmat(s, true, BA_CHIP != AGX_CHIP_G17P, false, false)) {
+        agx_nir_lower_cmat(s, true, agx_chip_isa(BA_CHIP) == AGX_ISA_AGX2, false, false)) {
         nir_lower_compute_system_values(s, NULL);
         nir_opt_cse(s);
         nir_opt_copy_prop_vars(s);
@@ -193,8 +197,8 @@ int main(int argc, char **argv)
             info->main_offset + info->main_size <= info->binary_size && !info->scratch_size &&
             !info->preamble_scratch_size && !info->has_preamble && !info->rodata.size_16 &&
             !info->imageblock_stride && info->push_count == BA_PUSH);
-#ifdef BA_G16
-    emit_g16(&part, mask, s->info.workgroup_size);
+#ifdef BA_AGX3
+    emit_agx3(&part, mask, s->info.workgroup_size);
 #else
     struct ba_kernel blob = {.magic = BA_MAGIC, .mask = mask, .code_size = info->binary_size};
     struct agx_usc_builder u = agx_usc_builder(blob.usc, sizeof(blob.usc));

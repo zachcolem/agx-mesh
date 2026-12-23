@@ -3,6 +3,7 @@
 #include "agx.h"
 #include "native.h"
 #include "native_g14x.h"
+#include "native_g15s.h"
 #include "native_m4.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -53,6 +54,19 @@ static const struct backend g14x = {
     .q4 = { .code = BLOB(q4_code), .loader = BLOB(q4_usc) },
     .grids = g14x_q4_grids,
 };
+/* The two T6030 launch layouts share all code, loaders and addresses. */
+#define G15S_BACKEND(prefix, hal200) { \
+    .magic = g15s_magic, .g15_hal200_launch = hal200, \
+    .usc_base = AGX3_USC_BASE, .text_va = AGX3_TEXT_VA, .data_va = AGX3_DATA_VA, \
+    .helper = BLOB(g15s_usc_base), .end = BLOB(g15s_cdm_end), \
+    .add = { BLOB(g15s_add_code), BLOB(g15s_add_ioto), BLOB(prefix##_add_dispatch) }, \
+    .matvec = { BLOB(g15s_matvec_code), BLOB(g15s_matvec_ioto), BLOB(prefix##_matvec_dispatch) }, \
+    .q4 = { .code = BLOB(g15s_q4_code), .loader = BLOB(g15s_q4_ioto) }, \
+    .grids = prefix##_q4_grids, \
+}
+static const struct backend g15s = G15S_BACKEND(g15s, 0);
+static const struct backend g15s_hal200 = G15S_BACKEND(g15s_hal200, 1);
+#undef G15S_BACKEND
 static const struct backend g16s = {
     .magic = g16s_magic,
     .usc_base = M4_USC_BASE, .text_va = M4_TEXT_VA, .data_va = M4_DATA_VA,
@@ -132,16 +146,26 @@ static const struct unsupported_chip_stub unsupported_chip_stubs[] = {
         .todo = "needs cross-die CDM barrier coherency (unk_24/unk_26) verified on hardware before enabling g14x",
     },
 
-    /* M3 / M3 Pro / M3 Max / M3 Ultra (G15G/S/C/D):
-     * Dynamic-caching AGX generation between AGX2 (M1/M2) and AGX3B/HAL200 (M4).
-     * Neither the AGX2 packs (g13s/g14x) nor the HAL200 pack (g16s) match G15.
-     * To contribute: hook up upstream Aurora DRM + Mesa G15 compute support,
-     * add a dedicated g15 target/pack across agx-runtime, ggml-agx, and
-     * agx-mesh, and validate on hardware. */
+    /* G15S has its own untested target. The other variants cannot inherit it. */
+    {
+        .generation = 15, .variant = 'G',
+        .name = "M3 (G15G)",
+        .todo = "needs verified G15G instruction scheduling and VM layout",
+    },
+    {
+        .generation = 15, .variant = 'C',
+        .name = "M3 Max (G15C)",
+        .todo = "needs a four-cluster helper page and a qualified driver and pack",
+    },
+    {
+        .generation = 15, .variant = 'D',
+        .name = "M3 Ultra (G15D, dual-die)",
+        .todo = "needs cross-die scheduling and memory visibility checks",
+    },
     {
         .generation = 15,
         .name = "M3 family (G15)",
-        .todo = "needs upstream Aurora DRM + Mesa G15 compute support and a new g15 target/pack",
+        .todo = "only T6030 with two clusters has an opt-in G15S target",
     },
 
     /* M5 / M6 and newer (gpu_generation >= 17, HAL >= 300):
@@ -188,16 +212,21 @@ static const struct chip *find_chip(const struct drm_asahi_params_global *p)
 /* A known SoC can still have a driver interface we cannot encode. */
 static int compatible_abi(const struct backend *b, const struct drm_asahi_params_global *p)
 {
-    const unsigned usc = b == &g16s ? 3 : 2;
+    const int g15 = b->magic == g15s_magic;
+    const unsigned usc = g15 || b == &g16s ? 3 : 2;
     const unsigned hal = b == &g16s ? DRM_ASAHI_GPU_HAL_200 : DRM_ASAHI_GPU_HAL_LEGACY;
     if (p->usc_generation != usc || p->gpu_hal_generation != hal) {
         fprintf(stderr, "Refusing incompatible Aurora ABI for chip=0x%x: expected usc=%u hal=%u, got usc=%u hal=%u\n",
                 p->chip_id, usc, hal, p->usc_generation, p->gpu_hal_generation);
         return 0;
     }
-    if (b == &g16s && p->num_cores_per_cluster != M4_CORES_PER_CLUSTER) {
+    if (g15 && p->num_dies != 1) {
+        fprintf(stderr, "Refusing G15S: expected one die, got %u\n", p->num_dies);
+        return 0;
+    }
+    if (usc == 3 && p->num_cores_per_cluster != AGX3_CORES_PER_CLUSTER) {
         fprintf(stderr, "Refusing chip=0x%x: expected %u cores per cluster, got %u\n",
-                p->chip_id, M4_CORES_PER_CLUSTER, p->num_cores_per_cluster);
+                p->chip_id, AGX3_CORES_PER_CLUSTER, p->num_cores_per_cluster);
         return 0;
     }
     return 1;
@@ -222,6 +251,7 @@ _Static_assert(offsetof(struct image, add) == 0 && offsetof(struct program, args
                "generated shader arguments moved");
 
 _Static_assert(sizeof(m4_usc_base) <= 0x340u && 0x350u <= PAGE_BYTES, "USC base page overflow");
+_Static_assert(sizeof(g15s_usc_base) <= 0x340u, "G15S USC base page overflow");
 
 static void init_helper(struct agx *ctx)
 {
@@ -285,8 +315,8 @@ static int encode(struct agx *ctx)
     im->matvec.args = (struct arguments){
         b->data_va + offsetof(struct tensors, weights), b->data_va + offsetof(struct tensors, x), y,
     };
-    if (install_shader(&im->add, b == &g16s ? im->ioto[0] : NULL, &b->add) ||
-        install_shader(&im->matvec, b == &g16s ? im->ioto[1] : NULL, &b->matvec))
+    if (install_shader(&im->add, ctx->helper ? im->ioto[0] : NULL, &b->add) ||
+        install_shader(&im->matvec, ctx->helper ? im->ioto[1] : NULL, &b->matvec))
         return -1;
     ctx->lengths[ADD] = encode_stream(im->single, sizeof(im->single), b, b->add.dispatch, 0);
     ctx->lengths[ADD_CHAIN] = encode_stream(im->chain, sizeof(im->chain), b, b->add.dispatch, BATCH - 1);
@@ -561,9 +591,14 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
         }
         goto fail;
     }
-    const struct backend *b = ctx->backend = chip->backend;
+    const struct backend *b = chip->backend;
     if (!compatible_abi(b, &p))
         goto fail;
+    /* Both T6030 firmware families report HAL_LEGACY. Only the kernel
+     * feature selects the launch, for startup checks and ggml alike. */
+    if (b == &g15s && (p.features & DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH))
+        b = &g15s_hal200;
+    ctx->backend = b;
     if (chip->access == OPT_IN && !allow_unvalidated()) {
         fprintf(stderr,
                 "Refusing %s on unvalidated GPU chip=0x%x G%u%c (%ux%u, usc=%u, hal=%u). "
@@ -586,6 +621,10 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
         goto fail;
     }
     ctx->chip_unvalidated = chip->access == OPT_IN;
+    if (b->magic == g15s_magic)
+        fprintf(stderr, "AGX G15S untested, %s compute launch (kernel feature bit 47 %s)\n",
+                b->g15_hal200_launch ? "HAL200" : "legacy",
+                b->g15_hal200_launch ? "set" : "clear");
     ctx->chip_id = p.chip_id;
     ctx->gpu_generation = p.gpu_generation;
     ctx->gpu_variant = p.gpu_variant;
@@ -1565,7 +1604,8 @@ int agx_q4_supported(unsigned rows, unsigned cols)
      * 256-element strides. Limit matrix size to the largest Qwen3 head. */
     return cols && !(cols % (8 * Q4_LANES)) && cols <= Q4_MAX_COLS &&
            (uint64_t)rows * cols <= Q4_MAX_ROWS * 5120u &&
-           find_grid(&g13s, rows) && find_grid(&g16s, rows);
+           find_grid(&g13s, rows) && find_grid(&g15s, rows) &&
+           find_grid(&g15s_hal200, rows) && find_grid(&g16s, rows);
 }
 
 /* A single caller owns the queue. The largest input and output share

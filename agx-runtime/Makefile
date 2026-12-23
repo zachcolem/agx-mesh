@@ -10,10 +10,12 @@ ifeq ($(TARGET),g13s)
 target_macro := -DBA_G13
 else ifeq ($(TARGET),g14x)
 target_macro := -DBA_G14X
+else ifeq ($(TARGET),g15s)
+target_macro := -DBA_G15S
 else ifeq ($(TARGET),g16s)
 target_macro := -DBA_G16
 else
-$(error Unknown TARGET "$(TARGET)". Choose g13s, g14x, or g16s)
+$(error Unknown TARGET "$(TARGET)". Choose g13s, g14x, g15s, or g16s)
 endif
 
 builddir := $(OUT)/$(TARGET)
@@ -86,6 +88,7 @@ check-native:
 	./generator/generate.sh "$(OUT)/native"
 	cmp "$(OUT)/native/native.h" src/native.h
 	cmp "$(OUT)/native/native_g14x.h" src/native_g14x.h
+	cmp "$(OUT)/native/native_g15s.h" src/native_g15s.h
 	cmp "$(OUT)/native/native_m4.h" src/native_m4.h
 
 clean:

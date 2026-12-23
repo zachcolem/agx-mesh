@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Rebuild native.h, native_g14x.h and native_m4.h with the pinned Mesa compiler. Writes only below the output directory.
+# Rebuild the native programs with the pinned Mesa compiler. Writes only below the output directory.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 AGX_RUNTIME=$root
@@ -25,4 +25,5 @@ build_mesa src/asahi/agx-runtime/agx-native-gen
 gen=$build/src/asahi/agx-runtime/agx-native-gen
 "$gen" g13x > "$out/native.h" 2> "$out/native.txt" || { cat "$out/native.txt" >&2; exit 1; }
 "$gen" g14x > "$out/native_g14x.h" 2> "$out/native_g14x.txt" || { cat "$out/native_g14x.txt" >&2; exit 1; }
+"$gen" t6030 > "$out/native_g15s.h" 2> "$out/native_g15s.txt" || { cat "$out/native_g15s.txt" >&2; exit 1; }
 "$gen" t6040 > "$out/native_m4.h" 2> "$out/native_m4.txt" || { cat "$out/native_m4.txt" >&2; exit 1; }

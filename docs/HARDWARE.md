@@ -24,7 +24,7 @@ We chose Omarchy partly for its kernel. On the M1 Pro, `linux-aurora` lets Apple
 
 To get back to macOS later, shut down and hold the power button for the startup options. From Linux, `sudo asahi-bless --next --set-boot-macos -y` followed by a reboot starts macOS once, and the restart after that returns to Linux.
 
-Omarchy supports M1, M2 and M3 Macs. M4 and newer are not supported yet; M4 is in testing on its edge channel, which is what our M4 Pro runs. The published benchmarks use M1 Pros. See [mixed-chip results](CHIPS.md#mixed-model-run) for the M4 Pro. This project does not run on M3 or Ultra chips, whatever Omarchy supports, so check [the chip table](../README.md#chip-support) before installing. See [Omarchy's Mac page](https://omarchy.org/manual/mac-support/) for the details and for removing it again.
+Omarchy supports M1, M2 and M3 Macs. M4 and newer are not supported yet; M4 is in testing on its edge channel, which is what our M4 Pro runs. The published benchmarks use M1 Pros. See [mixed-chip results](CHIPS.md#mixed-model-run) for the M4 Pro. Only the [M3 Pro](CHIPS.md#m3-pro) has an opt-in M3 build. It has never run on hardware. Base M3, M3 Max and all Ultra chips remain unsupported. Check [the chip table](../README.md#chip-support) before installing. See [Omarchy's Mac page](https://omarchy.org/manual/mac-support/) for the details and for removing it again.
 
 ## What each Mac needs
 

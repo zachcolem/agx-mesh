@@ -353,8 +353,9 @@ def explain_gpu(args, settings):
         source = "offline --target preview" if args.preview else "detected"
         print(f"[agx-mesh] {source} {chip.name} ({chip.soc}, {chip.target})", file=sys.stderr)
     if chip.access == "OPT_IN":
-        print(f"[agx-mesh] WARNING {chip.name} is untested. Automatic tuning is off. "
-              "Explicit kernel overrides are untested on this chip.", file=sys.stderr)
+        overrides = ("Explicit kernel overrides are untested on this chip."
+                     if chip.policy("KERNEL_TUNING") == "EXPERIMENTAL" else "Kernel overrides are disabled.")
+        print(f"[agx-mesh] WARNING {chip.name} is untested. Automatic tuning is off. {overrides}", file=sys.stderr)
     for policy, notice in (("PENDING", "pending validation on this build"), ("EXPERIMENTAL", "experimental")):
         active = [flag for flag in chip_caps.ALGORITHMS if chip.policy(flag) == policy
                   and settings.get("GGML_AGX_" + flag, "0") != "0"]

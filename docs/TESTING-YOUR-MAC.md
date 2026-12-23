@@ -7,7 +7,8 @@ So far we have only run this on the M1 Pro and M4 Pro. If you have another Apple
 | Your chip | What we need |
 | --- | --- |
 | M1, M1 Max, M2, M2 Pro, M2 Max, M4, M4 Max | The code exists but has never run on these. Do all four steps. |
-| M3, M3 Pro, M3 Max | Steps 1 and 2. Read [the M3 section](#m3) first. |
+| M3 Pro | Steps 1 and 2. Step 3 is optional with the untested [M3 Pro build](#m3). |
+| M3, M3 Max | Steps 1 and 2. Read [the M3 section](#m3) first. |
 | M1 Ultra, M2 Ultra | Steps 1 and 2. These join two chips, which our GPU code does not handle yet. |
 | M3 Ultra, M5 and newer | Step 1 for now. Do step 2 only if you already run Linux on it. |
 | M1 Pro, M4 Pro | Already tested. Reports of problems are welcome. |
@@ -50,16 +51,16 @@ If you also have a second Mac and a Thunderbolt or USB4 data cable, tell us whic
 
 ## M3
 
-The M3 needs its own instructions because it matches nothing else we support. Its GPU runs a different instruction set from the M1 and M2, and it can't use our M4 code either. The kernel and compiler we build on have support for it. We still have to write our part, so **step 3 will refuse to run**. Please don't edit the chip table to force it.
+**This project has never run on M3 hardware.** The M3 Pro (T6030) has an opt-in [`g15s` build](BUILDING.md). Start with the read-only report. If you choose to run step 3, save your work first. The Mac could freeze. Send the probe output and GPU log before trying a model. All other M3 variants refuse the probe. Please don't edit the chip table to force it.
 
-The M3 also has two ways to start GPU work, and its firmware decides which one it accepts. Two M3 Macs of the same model can differ, which is why step 2 matters so much here. Include these lines from the report:
+Two M3 Macs of the same model can accept different compute launch formats. The runtime reads the format from the driver. On an M3 Pro, the probe should say `legacy` if the report says `old`, or `HAL200` if it says `new`. Please include these lines from the report so we can check which format your Mac uses.
 
 - `os-fw-version` and `system-fw-version`
 - `GPU features` and `M3 launch format`
 
 | Chip | How useful right now |
 | --- | --- |
-| M3 Pro | The best one to start with. |
+| M3 Pro | The best one to start with. We have a build ready to try. |
 | M3 | Useful. Its GPU may need extra care that the M3 Pro's doesn't. |
 | M3 Max | Useful, but its Linux graphics support is very new. |
 | M3 Ultra | Too early. Its Linux graphics support isn't finished. |

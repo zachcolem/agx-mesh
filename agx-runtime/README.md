@@ -19,6 +19,7 @@ target architecture.
 ```sh
 make TARGET=g13s UAPI=/path/to/pinned/include/drm-uapi
 make TARGET=g14x UAPI=/path/to/pinned/include/drm-uapi
+make TARGET=g15s UAPI=/path/to/pinned/include/drm-uapi
 make TARGET=g16s UAPI=/path/to/pinned/include/drm-uapi
 ```
 
@@ -32,7 +33,7 @@ The build produces `build/<target>/libagx-runtime.a` by default. Add the
 runtime's `include/` directory to the consumer's include path, include
 `<agx-runtime/runtime.h>`, and link the archive after the consumer's object
 files. Compile the consumer with `-DBA_G13` for `g13s`, `-DBA_G14X` for `g14x`,
-or `-DBA_G16` for `g16s`. The archive, caller, and kernel data must agree on the
+`-DBA_G15S` for `g15s`, or `-DBA_G16` for `g16s`. The archive, caller, and kernel data must agree on the
 target because the kernel descriptor and command layouts differ.
 
 ## Runtime requirements
@@ -47,9 +48,10 @@ A chip that fits an existing target starts with a single opt-in entry.
 | `g13s` | M1 Pro | Tested |
 | `g13s` | M1, M1 Max, M2 | Never run. Refused unless `AGX_ALLOW_UNVALIDATED=1` |
 | `g14x` | M2 Pro, M2 Max | Never run. Refused unless `AGX_ALLOW_UNVALIDATED=1` |
+| `g15s` | M3 Pro | Never run. Refused unless `AGX_ALLOW_UNVALIDATED=1`. [Two launch formats](../docs/CHIPS.md#m3-pro). |
 | `g16s` | M4 Pro | Experimental. The [three-Mac accuracy checks](../docs/CHIPS.md#m4-pro-validation) used a patched RPC client. |
 | `g16s` | M4, M4 Max | Never run. Refused unless `AGX_ALLOW_UNVALIDATED=1` |
-| none | M1 Ultra, M2 Ultra, M3, M5, M6 | Always refused (contributor stubs in `src/agx.c`) |
+| none | All Ultras, base M3, M3 Max, M5, M6 | Always refused (contributor stubs in `src/agx.c`) |
 
 The never-run chips are listed because Mesa's source gives them the same shader
 encoding and launch packet as a target pack we can build (`g14x` adds the two
@@ -59,10 +61,9 @@ when the device opens, compares two small GPU programs with the CPU. **Those
 programs do not cover the model kernels.** Compare model output with a CPU run
 before trusting it, and please report what you find.
 
-M1 Ultra, M2 Ultra, M3, and M5+ remain refused; see `unsupported_chip_stubs[]`
-in [src/agx.c](src/agx.c) for what each needs from contributors (cross-die
-barrier verification for the Ultras; upstream Aurora DRM + Mesa support and a
-new target/pack for M3 and M5+).
+See `unsupported_chip_stubs[]` in [src/agx.c](src/agx.c) for the outstanding
+work on other chips. A matching instruction set alone cannot establish that
+the launch format, helper page and memory barriers are safe.
 
 `ba_open` expects an accessible Aurora render node at `/dev/dri/renderD128`
 and a driver that supports the required VM and queue interfaces. For ggml
@@ -82,12 +83,12 @@ execution, and inter-device transport are handled by consumers.
 ## Checks
 
 Run `make check TARGET=g13s UAPI=/path/to/headers` and repeat with
-`TARGET=g14x` and `TARGET=g16s` on Linux. Each checks the headers in C11 and C++17, links the
+`TARGET=g14x`, `TARGET=g15s` and `TARGET=g16s` on Linux. Each checks the headers in C11 and C++17, links the
 static archive and checks invalid open arguments, then tests the command
 encoder with a fake VM and submit path. These checks require no render node.
-`make check-headers TARGET=g13s` (and `g14x` / `g16s`) also works on macOS
+`make check-headers TARGET=g13s` (and `g14x`, `g15s` or `g16s`) also works on macOS
 without the driver headers. Run `make check-mock TARGET=g13s UAPI=/path/to/headers`
-(or `TARGET=g14x` / `TARGET=g16s`) to exercise the command encoder on macOS with the pinned
+(or `TARGET=g14x`, `TARGET=g15s` or `TARGET=g16s`) to exercise the command encoder on macOS with the pinned
 UAPI headers.
 
 ## Writing a consumer
@@ -118,14 +119,14 @@ never be submitted to hardware.
 This library was extracted from a larger research tree. The driver, command
 encoder and layout headers come from there. The UAPI headers are pinned by [uapi.sha256](uapi.sha256).
 
-`src/native.h`, `src/native_g14x.h`, and `src/native_m4.h` are generated GPU programs, checked in
+`src/native.h`, `src/native_g14x.h`, `src/native_g15s.h` and `src/native_m4.h` are generated GPU programs, checked in
 so that ordinary builds need no shader compiler. Their source is
 [generator/](generator), a small program that builds each kernel with Mesa's
 Asahi compiler pinned in [mesa.lock](mesa.lock).
 It also contains decoder kernels from the research tree that this library
 does not use.
 
-To rebuild all three headers and compare them with the checked-in copies, run
+To rebuild all four headers and compare them with the checked-in copies, run
 `make check-native` on Linux with the Mesa build packages listed in the
 [`ggml-agx` README](../ggml-agx/README.md). The first run downloads and builds part of Mesa.
 

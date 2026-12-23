@@ -7,6 +7,7 @@
 #include "agx-runtime/runtime.h"
 #include "native.h"
 #include "native_g14x.h"
+#include "native_g15s.h"
 #include "native_m4.h"
 #include <asahi_drm.h>
 #include <assert.h>
@@ -36,7 +37,7 @@ enum fault_mode {
 struct mock_state {
     struct drm_asahi_params_global params;
     enum fault_mode fault;
-    int m4;
+    int agx3;
     int g14x;
     int drm_minor;
     unsigned handle;
@@ -53,7 +54,7 @@ static void reset_mock(uint32_t chip_id, uint32_t gen, uint32_t var, uint32_t us
 {
     memset(&mock, 0, sizeof(mock));
     mock.fault = fault;
-    mock.m4 = (gen == 16);
+    mock.agx3 = (gen == 15 || gen == 16);
     mock.g14x = (gen == 14 && (var == 'S' || var == 'C'));
     mock.params = (struct drm_asahi_params_global){
         .chip_id = chip_id,
@@ -61,14 +62,43 @@ static void reset_mock(uint32_t chip_id, uint32_t gen, uint32_t var, uint32_t us
         .gpu_variant = var,
         .usc_generation = usc,
         .gpu_hal_generation = hal,
+        .num_dies = 1,
         .num_clusters_total = clusters,
         .num_cores_per_cluster = cores,
         .max_commands_per_submission = 4,
         .vm_start = 0x4000,
-        .vm_end = mock.m4 ? ((1ULL << 42) - 0x8000ULL) : 0x7fffff8000ULL,
+        .vm_end = mock.agx3 ? ((1ULL << 42) - 0x8000ULL) : 0x7fffff8000ULL,
         .memory_limit = 24ULL << 30,
         .client_memory_limit = 20ULL << 30,
     };
+}
+
+static void reset_g15(int hal200, enum fault_mode fault)
+{
+    reset_mock(0x6030, 15, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, fault);
+    /* Keep the DRM version and HAL fixed. Adjacent bits must have no effect. */
+    mock.params.features = (UINT64_C(1) << 46) | (UINT64_C(1) << 48);
+    if (hal200)
+        mock.params.features |= UINT64_C(1) << 47;
+}
+
+static void check_g15_dispatch(const uint8_t *data, unsigned index, unsigned threads)
+{
+    const uint64_t va = AGX3_TEXT_VA + offsetof(struct image, ioto) +
+                        index * sizeof(((struct image *)0)->ioto[0]);
+    uint32_t w[11];
+    memcpy(w, data, sizeof(w));
+    if (mock.params.features & (UINT64_C(1) << 47)) {
+        assert(!(w[0] & 0xe0000u));
+        assert(w[1] == (uint32_t)(va >> 38) << 22);
+        assert(w[3] == (0x40000000u | (uint32_t)(va >> 40)));
+    } else {
+        assert(w[0] & 0xe0000u);
+        assert(w[1] == (uint32_t)(va >> 32) << 16 && w[3] == 0x40);
+    }
+    assert(w[2] == (uint32_t)(va >> 6));
+    assert(w[4] == threads && w[5] == 1 && w[6] == 1);
+    assert(w[7] == 64 && w[8] == 1 && w[9] == 1 && w[10] == 0x600215feu);
 }
 
 static int execute_mock(int fd, struct drm_asahi_submit *sub)
@@ -76,16 +106,16 @@ static int execute_mock(int fd, struct drm_asahi_submit *sub)
     struct drm_asahi_cmd_header *h = (void *)(uintptr_t)sub->cmdbuf;
     struct drm_asahi_cmd_compute *cmd = (void *)(h + 1);
     assert(h->cmd_type == DRM_ASAHI_CMD_COMPUTE && h->size == 128);
-    const uint64_t text = mock.m4 ? M4_TEXT_VA : TEXT_VA;
-    const size_t tail = mock.m4 ? sizeof(m4_cdm_end) : sizeof(cdm_end);
-    const size_t stride = mock.m4 ? sizeof(m4_add_dispatch)
+    const uint64_t text = mock.agx3 ? AGX3_TEXT_VA : TEXT_VA;
+    const size_t tail = mock.agx3 ? sizeof(m4_cdm_end) : sizeof(cdm_end);
+    const size_t stride = mock.agx3 ? sizeof(m4_add_dispatch)
                         : mock.g14x ? sizeof(g14x_add_dispatch) : sizeof(add_dispatch);
 
     uint8_t *page = mmap(NULL, PAGE_BYTES, PROT_READ, MAP_SHARED, fd, 0);
     struct tensors *t = mmap(NULL, sizeof(*t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE_BYTES);
     assert(page != MAP_FAILED && t != MAP_FAILED);
 
-    if (mock.m4) {
+    if (mock.agx3) {
         uint8_t *helper = mmap(NULL, PAGE_BYTES, PROT_READ, MAP_SHARED, fd, HELPER_OFFSET);
         assert(helper != MAP_FAILED);
         memcpy(mock.helper_copy, helper, PAGE_BYTES);
@@ -95,7 +125,18 @@ static int execute_mock(int fd, struct drm_asahi_submit *sub)
 
     const uint8_t *p = page + (cmd->cdm_ctrl_stream_base - text);
     const uint8_t *end = page + (cmd->cdm_ctrl_stream_end - text) - tail;
-    assert(!memcmp(end, mock.m4 ? m4_cdm_end : cdm_end, tail));
+    assert(!memcmp(end, mock.agx3 ? m4_cdm_end : cdm_end, tail));
+    if (mock.params.gpu_generation == 15) {
+        const struct image *im = (const void *)page;
+        assert(!cmd->flags && h->cdm_barrier == 0 && h->vdm_barrier == DRM_ASAHI_BARRIER_NONE);
+        assert(stride == 44 && (size_t)(end - p) == (p == im->linear_bias ? 2 : BATCH) * stride);
+        assert(!memcmp(im->ioto[0], g15s_add_ioto, sizeof(g15s_add_ioto)));
+        assert(!memcmp(im->ioto[1], g15s_matvec_ioto, sizeof(g15s_matvec_ioto)));
+        assert(!memcmp(im->add.code, g15s_add_code, sizeof(g15s_add_code)));
+        assert(!memcmp(im->matvec.code, g15s_matvec_code, sizeof(g15s_matvec_code)));
+        for (const uint8_t *d = p; d < end; d += stride)
+            check_g15_dispatch(d, d == im->linear_bias, ROWS);
+    }
     if (mock.g14x) {
         assert((size_t)(end - p) % stride == 0);
         for (const uint8_t *d = p; d < end; d += stride) {
@@ -302,6 +343,44 @@ int main(void)
         agx_close(ctx);
     }
 
+    /* One T6030 pack, two launch layouts. Exercise built-ins and Q4 separately. */
+    for (int hal200 = 0; hal200 <= 1; ++hal200) {
+        reset_g15(hal200, FAULT_NONE);
+        assert(!unsetenv("AGX_ALLOW_UNVALIDATED"));
+        assert(!agx_open(path) && !mock.handle && !mock.submits);
+        assert(!setenv("AGX_ALLOW_UNVALIDATED", "1", 1));
+        for (int dies = 0; dies <= 2; dies += 2) {
+            mock.params.num_dies = dies;
+            assert(!agx_open(path) && !mock.handle && !mock.submits);
+        }
+        reset_g15(hal200, FAULT_NONE);
+        mock.params.gpu_hal_generation = DRM_ASAHI_GPU_HAL_200;
+        assert(!agx_open(path) && !mock.handle && !mock.submits);
+        reset_g15(hal200, FAULT_NONE);
+        mock.params.vm_end = AGX3_USC_BASE;
+        assert(!agx_open(path) && !mock.handle && !mock.submits);
+        reset_g15(hal200, FAULT_NONE);
+        ctx = agx_open(path);
+        assert(ctx && ctx->chip_unvalidated && ctx->backend->magic == 0x1500ab01u);
+        assert(ctx->backend->g15_hal200_launch == hal200 && mock.submits == 2);
+        assert(mock.saw_helper && !memcmp(mock.helper_copy, g15s_usc_base, sizeof(g15s_usc_base)));
+        for (size_t i = sizeof(g15s_usc_base); i < PAGE_BYTES; ++i)
+            assert(!mock.helper_copy[i]);
+        agx_close(ctx);
+        reset_g15(hal200, FAULT_NONE);
+        ctx = agx_q4_create(path);
+        assert(ctx && ctx->chip_unvalidated && mock.submits == 2);
+        assert(!memcmp(ctx->text->ioto[0], g15s_q4_ioto, sizeof(g15s_q4_ioto)));
+        assert(!memcmp(ctx->text->add.code, g15s_q4_code, sizeof(g15s_q4_code)));
+        const struct q4_grid *grid = ctx->backend->grids;
+        assert(grid->rows);
+        for (; grid->rows; ++grid) {
+            assert(grid->length == 44 && agx_q4_supported(grid->rows, 256));
+            check_g15_dispatch(grid->bytes, 0, grid->rows / 4 * Q4_LANES);
+        }
+        agx_close(ctx);
+    }
+
     /* 3. Self-check rejects no-op, wrong math, dropped barriers, and guard/input corruption. */
     assert(setenv("AGX_ALLOW_UNVALIDATED", "1", 1) == 0);
     enum fault_mode faults[] = {
@@ -314,6 +393,11 @@ int main(void)
 
         reset_mock(0x6021, 14, 'C', 2, DRM_ASAHI_GPU_HAL_LEGACY, 4, 10, faults[i]);
         assert(agx_open(path) == NULL && mock.submits >= 1);
+
+        for (int hal200 = 0; hal200 <= 1; ++hal200) {
+            reset_g15(hal200, faults[i]);
+            assert(agx_open(path) == NULL && mock.submits >= 1);
+        }
 
         reset_mock(0x6041, 16, 'C', 3, DRM_ASAHI_GPU_HAL_200, 4, 10, faults[i]);
         assert(agx_open(path) == NULL && mock.submits >= 1);
@@ -329,7 +413,15 @@ int main(void)
         {0x6040, 16, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, "incompatible Aurora ABI"},
         {0x6022, 14, 'D', 2, DRM_ASAHI_GPU_HAL_LEGACY, 8, 10, "M2 Ultra"},
         {0x6002, 13, 'D', 2, DRM_ASAHI_GPU_HAL_LEGACY, 8, 8, "M1 Ultra"},
-        {0x6030, 15, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, "M3 family"},
+        {0x6030, 15, 'S', 2, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, "expected usc=3"},
+        {0x6030, 15, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 1, 10, "two clusters"},
+        {0x6030, 15, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 9, "cores per cluster"},
+        {0x6030, 15, 'C', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, "M3 Max"},
+        {0x8122, 15, 'G', 3, DRM_ASAHI_GPU_HAL_LEGACY, 1, 10, "scheduling"},
+        {0x8122, 15, 'G', 3, DRM_ASAHI_GPU_HAL_200, 1, 10, "scheduling"},
+        {0x6031, 15, 'C', 3, DRM_ASAHI_GPU_HAL_LEGACY, 4, 10, "M3 Max"},
+        {0x6034, 15, 'C', 3, DRM_ASAHI_GPU_HAL_LEGACY, 4, 10, "M3 Max"},
+        {0x6032, 15, 'D', 3, DRM_ASAHI_GPU_HAL_LEGACY, 8, 10, "M3 Ultra"},
         {0x8142, 17, 'G', 3, 300, 1, 10, "M5+ family"},
         {0x6001, 14, 'G', 2, DRM_ASAHI_GPU_HAL_LEGACY, 1, 10, NULL}, /* chip ID and GPU disagree */
         {0x6020, 14, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, NULL}, /* G14X: wrong USC gen */

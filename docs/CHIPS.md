@@ -246,8 +246,7 @@ enabling elision on M4 Pro.
 
 ## Untested
 
-Volunteers can start with the [chip support section](../README.md#chip-support).
-The **Testing your Mac** guide (`docs/TESTING-YOUR-MAC.md`) explains how to
+The [Testing your Mac guide](TESTING-YOUR-MAC.md) explains how to
 send a read-only report and which checks apply to each Mac.
 
 An untested entry has no recorded hardware run for that chip and feature.
@@ -263,6 +262,43 @@ conservative defaults may be slower. With the Qwen4 profile on those chips,
 an explicit kernel selection such as `--tune Q8_VERIFY=1` is allowed with a
 warning. Requests that conflict with native restrictions, including
 `--gpu-direct on`, produce an error.
+
+### M3 Pro
+
+**G15S has never run on hardware in this project.** The `g15s` pack is for
+T6030 only. The driver must report one die, two clusters, ten core slots per
+cluster, USC generation 3 and HAL generation 0. The number of active cores
+can vary. The [volunteer guide](TESTING-YOUR-MAC.md#m3) starts with a
+read-only report. The probe requires `AGX_ALLOW_UNVALIDATED=1`. Model
+accuracy, stability and speed are unknown.
+
+The two firmware interfaces both report HAL 0. Aurora's
+[legacy driver](https://github.com/omacom/linux-aurora/blob/18caeca808316c32f1d53c90d917a5cb3a557261/drivers/gpu/drm/asahi/g15/params.rs#L126-L140)
+uses the old layout. The [newer driver](https://github.com/omacom/linux-aurora/blob/18caeca808316c32f1d53c90d917a5cb3a557261/drivers/gpu/drm/asahi/g16/params.rs#L118-L140)
+reports `DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH` (bit 47) when the
+firmware takes HAL200 launches. The runtime selects that format only when
+the bit is set. The driver version, Mac model and command line cannot
+override it.
+
+The [pinned Mesa](../agx-runtime/mesa.lock) generates both templates in
+`src/asahi/lib/agx3_compute_program_core.c`. The legacy template retains
+the subkernel bits for one-dimensional grids. Both use the full G15
+visibility barrier (`0x600215fe`). Offline tests check the built-in programs
+and each shader's dispatch in both layouts, including the last argument
+slot. These tests inspect commands and simulate submissions. They do not
+execute GPU instructions. Fusions, tuning, barrier elision and GPU-direct
+are disabled. A group including the M3 Pro uses host staging.
+
+Other M3 chips remain refused.
+
+- **Base M3 (G15G)** has a different VM reservation. Mesa also marks it
+  as requiring scheduling stalls. The pinned compiler emitted identical
+  shader code for G15G and G15S on all 180 kernels in an offline comparison.
+  Whether G15G requires additional instructions here remains unresolved.
+- **M3 Max (G15C)** needs the four-cluster helper page, core-mask checks
+  and a driver that can start the GPU on that firmware.
+- **M3 Ultra (G15D)** needs separate validation of cross-die execution and
+  memory visibility.
 
 ## Recording a new result
 

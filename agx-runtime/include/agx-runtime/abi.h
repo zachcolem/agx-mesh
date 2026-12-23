@@ -19,11 +19,16 @@ struct ba_args {
     uint32_t pad;
 };
 
-#ifdef BA_G16
+#if defined(BA_G15S) || defined(BA_G16)
+#define BA_AGX3
+#ifdef BA_G15S
+#define BA_MAGIC 0x1500ab01u
+#else
 #define BA_MAGIC 0x1600ab01u
-#define BA_DATA_VA M4_DATA_VA
-#define BA_TEXT_VA M4_TEXT_VA
-#define BA_BASE M4_USC_BASE
+#endif
+#define BA_DATA_VA AGX3_DATA_VA
+#define BA_TEXT_VA AGX3_TEXT_VA
+#define BA_BASE AGX3_USC_BASE
 #define BA_USC_BYTES 1024
 #define BA_GRID_VA (BA_BASE + 0x11000000)
 #define BA_DISPATCH_WORDS 11
@@ -64,8 +69,13 @@ struct ba_kernel {
     uint32_t launch_words, end_words[2];
     uint8_t usc[BA_USC_BYTES];
     uint32_t launch[BA_LAUNCH_WORDS];
-#ifdef BA_G16
+#ifdef BA_AGX3
     uint32_t arg_offset, launch_1d;
     uint64_t arg_bits[BA_SLOT_BITS];
+#ifdef BA_G15S
+    /* launch holds the legacy template. Only the prefix can change with
+     * the firmware. launch_1d is specific to the HAL200 form. */
+    uint32_t hal200_prefix[BA_GLOBAL_WORD];
+#endif
 #endif
 };

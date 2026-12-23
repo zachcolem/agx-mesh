@@ -13,6 +13,7 @@
  */
 TARGET(g13s, 0x1300ab01, 156)
 TARGET(g14x, 0x1400ab01, 156)
+TARGET(g15s, 0x1500ab01, 1248)
 TARGET(g16s, 0x1600ab01, 1232)
 
 EVIDENCE(M1_PAIR, MODEL, "docs/CHIPS.md#m1-pro-pair")
@@ -30,6 +31,7 @@ CHIP(0x6001, 13, 'C', 4, g13s, OPT_IN, "M1 Max", NO_TEST)
 CHIP(0x8112, 14, 'G', 1, g13s, OPT_IN, "M2", NO_TEST)
 CHIP(0x6020, 14, 'S', 2, g14x, OPT_IN, "M2 Pro", NO_TEST)
 CHIP(0x6021, 14, 'C', 4, g14x, OPT_IN, "M2 Max", NO_TEST)
+CHIP(0x6030, 15, 'S', 2, g15s, OPT_IN, "M3 Pro", NO_TEST)
 CHIP(0x6040, 16, 'S', 2, g16s, TESTED, "M4 Pro", M4_RUN)
 CHIP(0x8132, 16, 'G', 1, g16s, OPT_IN, "M4", NO_TEST)
 CHIP(0x6041, 16, 'C', 4, g16s, OPT_IN, "M4 Max", NO_TEST)

@@ -13,6 +13,10 @@ CHECK(BA_PROGRAM_VA > BA_TEXT_VA, "program VA");
 #ifdef BA_G16
 CHECK(BA_MAGIC == 0x1600ab01u, "g16s magic");
 CHECK(sizeof(struct ba_kernel) == 1232, "g16s kernel layout");
+#elif defined(BA_G15S)
+CHECK(BA_MAGIC == 0x1500ab01u, "g15s magic");
+CHECK(sizeof(struct ba_kernel) == 1248, "g15s kernel layout");
+CHECK(offsetof(struct ba_kernel, hal200_prefix) == 1232, "G15S alternate launch");
 #elif defined(BA_G14X)
 CHECK(BA_MAGIC == 0x1400ab01u, "g14x magic");
 CHECK(sizeof(struct ba_kernel) == 156, "g14x kernel layout");

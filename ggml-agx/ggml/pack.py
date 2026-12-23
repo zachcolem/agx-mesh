@@ -14,7 +14,7 @@ def build(root, out, compiler):
     # Mirror e922afc ggml-vulkan's f32 subgroup-no-shmem variants. Leave
     # shader files in the llama.cpp checkout untouched.
     cursor = 0
-    g16 = None
+    agx3 = None
     # GGML_AGX_PACK_BASE=<pack>: start from an existing pack and append only the kernels it does not hold yet.
     # The output then begins with the base pack byte for byte, so a pack whose build switches are not at hand
     # can be extended without changing any kernel that was gated with it. G13S record layout only
@@ -36,10 +36,10 @@ def build(root, out, compiler):
             cursor += (size + 127) & ~127
             at += 32 + 156 + size
         assert at == len(data)
-        g16 = False
+        agx3 = False
         out.write(data)
     def add(name, filename, defs="", spec=()):
-        nonlocal cursor, g16
+        nonlocal cursor, agx3
         if name in have:
             return
         print(name, flush=True)
@@ -54,8 +54,8 @@ def build(root, out, compiler):
         blob = subprocess.check_output([compiler, *flags, spv, *map(str, spec)],
                                        env=dict(os.environ, BA_CODE_OFFSET=str(cursor)))
         # Use the actual compiler target from abi.h, independent of path.
-        if g16 is None:
-            g16 = int.from_bytes(blob[:4], "little") == 0x1600ab01
+        if agx3 is None:
+            agx3 = int.from_bytes(blob[:4], "little") in (0x1500ab01, 0x1600ab01)
         # AGX3 loaders embed the shader VA. Mirror ba_upload's code alignment.
         cursor += (int.from_bytes(blob[4:8], "little") + 127) & ~127
         assert 0 < len(name) < 32
@@ -213,8 +213,8 @@ vec4 dense_input(u16vec4 v) { return bf16_to_fp32(uvec4(v)); }
     # The FP16 bit-insertion variant exceeds G16S register capacity at
     # 4 x 4. Both forms decode exactly before the FP32 dot product.
     r4 = "BITS=6 BLOCKS=8 ROWS=4 DENSE=1"
-    add("mv_q6_k_2048_c4_r4", "expert.comp", r4 + " COLS=4" + (" BYTE_UNPACK=1" if g16 else ""))
-    if not g16:
+    add("mv_q6_k_2048_c4_r4", "expert.comp", r4 + " COLS=4" + (" BYTE_UNPACK=1" if agx3 else ""))
+    if not agx3:
         add("mv_q6_k_2048_c1_r4", "expert.comp", r4 + " COLS=1")
     # Small dense Q5_K batches reuse the same weights across columns.
     # K=256 uses two rows per subgroup, larger K loops over pairs of blocks.
@@ -234,7 +234,7 @@ vec4 dense_input(u16vec4 v) { return bf16_to_fp32(uvec4(v)); }
         add(f"mv_q5_k_r4_c1_{tag}", "expert.comp", "BITS=5 DENSE=1 BATCH=1 COLS=1 BLOCKS=2 VARIABLE_BLOCKS=1 ROWS=4" + extra)
         add(f"mv_q5_k_r2_c4_{tag}", "expert.comp", "BITS=5 DENSE=1 BATCH=1 COLS=4 BLOCKS=2 VARIABLE_BLOCKS=1 ROWS=2" + extra)
         add(f"id_q5_k_2048_p1_{tag}", "expert.comp", "BITS=5 BLOCKS=8 ROWS=1" + extra)
-        pdown = 2 if g16 else 8
+        pdown = 2 if agx3 else 8
         add(f"id_q5_k_256_p{pdown}_{tag}", "expert.comp", f"BITS=5 BLOCKS=1 ROWS={pdown}" + extra)
         add(f"mv_q6_k_2048_c1_{tag}", "expert.comp", "BITS=6 BLOCKS=8 ROWS=2 DENSE=1 COLS=1" + extra)
         add(f"mv_q6_k_2048_c1_r4_{tag}", "expert.comp", "BITS=6 BLOCKS=8 ROWS=4 DENSE=1 COLS=1" + extra)
@@ -342,7 +342,7 @@ layout(binding = 7) """ + gdn[last:]
 
 
     # Keep every existing code offset stable, including the comm kernels.
-    if not g16:
+    if not agx3:
         add("mv_q8_0_verify_256", "q8.comp", "Q8_K=256 ROWS=4 COLS=4 UNROLL=1")
         for k in (512, 2048):
             add(f"mv_q8_0_verify_{k}", "q8.comp", f"Q8_K={k} ROWS=4 COLS=4 UNROLL=2 Q8_BIAS=1")
@@ -761,7 +761,7 @@ layout(binding = 7) """ + gdn[last:]
 
     # One-token products for dense models of any width that is a multiple of 256. The generic kernels are about
     # 1.5 times slower there. Appended last so earlier packs stay an exact prefix.
-    if not g16:
+    if not agx3:
         for rows in (2, 4):
             for bits in (4, 6):
                 add(f"mv_q{bits}_k_r{rows}_c1", "expert.comp",

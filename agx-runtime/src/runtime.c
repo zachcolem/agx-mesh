@@ -88,7 +88,7 @@ struct ba_device *ba_open(unsigned code_bytes, unsigned capacity)
 {
     if (!code_bytes || code_bytes > 0x10000000 || !capacity || capacity > 65536)
         return NULL;
-#ifdef BA_G16
+#ifdef BA_AGX3
     if (capacity > (1u << BA_SLOT_BITS))
         return NULL;
 #endif
@@ -99,7 +99,9 @@ struct ba_device *ba_open(unsigned code_bytes, unsigned capacity)
     if (!dev->ctx)
         goto fail;
     if (dev->ctx->backend->magic != BA_MAGIC) {
-#ifdef BA_G16
+#ifdef BA_G15S
+        const char *built = "g15s (M3 Pro)";
+#elif defined(BA_G16)
         const char *built = "g16s (M4 family)";
 #elif defined(BA_G14X)
         const char *built = "g14x (M2 Pro and M2 Max)";
@@ -107,7 +109,7 @@ struct ba_device *ba_open(unsigned code_bytes, unsigned capacity)
         const char *built = "g13s (M1 family and base M2)";
 #endif
         fprintf(stderr, "AGX: this plugin was built for %s, which does not match this Mac's GPU. "
-                        "Rebuild it for the matching target (g13s, g14x, or g16s).\n", built);
+                        "Rebuild it for the matching target (g13s, g14x, g15s, or g16s).\n", built);
         goto fail;
     }
     load_policies(dev);
@@ -189,10 +191,25 @@ int ba_upload(struct ba_device *dev, struct ba_kernel *k, const void *code)
         k->code_size > BA_CODE_LIMIT || k->launch_words != BA_DISPATCH_WORDS ||
         k->code_size > dev->code_size - dev->code_cursor)
         return -1;
-#ifdef BA_G16
+#ifdef BA_AGX3
     if (k->code_patch != dev->code_cursor || k->arg_offset > BA_USC_BYTES - 8 ||
         k->launch[2] != (uint32_t)(BA_GRID_VA >> 6))
         return -1;
+#ifdef BA_G15S
+    // Both templates must address the same IOTO slot. The legacy launch
+    // cannot encode a spill reservation, so the HAL200 one must have none.
+    if (k->launch[1] != (uint32_t)(BA_GRID_VA >> 32) << 16 || k->launch[3] != 0x40 ||
+        k->hal200_prefix[0] != k->launch[0] ||
+        k->hal200_prefix[1] != (uint32_t)(BA_GRID_VA >> 38) << 22 ||
+        k->hal200_prefix[2] != k->launch[2] ||
+        k->hal200_prefix[3] != (0x40000000u | (uint32_t)(BA_GRID_VA >> 40)) ||
+        k->launch[BA_DISPATCH_WORDS - 1] != 0x600215feu || k->end_words[0] != 0x40000000u)
+        return -1;
+    // Only the HAL200 subkernel bits change for a one-dimensional grid.
+    if (k->launch[BA_LOCAL_WORD + 1] == 1 && k->launch[BA_LOCAL_WORD + 2] == 1 &&
+        k->launch_1d != (k->launch[0] & ~0xe0000u))
+        return -1;
+#endif
 #else
     if (k->code_patch > BA_USC_BYTES - 4 || k->launch[1] != BA_GRID_VA - USC_BASE)
         return -1;
@@ -328,14 +345,21 @@ int ba_record_ex(struct ba_device *dev, const struct ba_kernel *k, const struct 
     uint32_t *d = dev->stream + dev->words;
     uint8_t *usc = dev->usc + slot * BA_USC_BYTES;
     memcpy(usc, k->usc, BA_USC_BYTES);
-#ifdef BA_G16
-    // Each IOTO program lives in a 1 KiB slot, within the same HAL200
-    // VA[47:38] region. The direct launch carries its low VA in 64 B units.
+#ifdef BA_AGX3
+    // All 1 KiB IOTO slots stay in the same 4 GiB window. Both layouts
+    // encode the low VA in 64 B units and keep the same grid and barrier.
     memcpy(d, k->launch, nwords * 4);
+#ifdef BA_G15S
+    const int hal200 = dev->ctx->backend->g15_hal200_launch;
+    if (hal200)
+        memcpy(d, k->hal200_prefix, sizeof(k->hal200_prefix));
+#else
+    const int hal200 = 1;
+#endif
     d[2] += slot * (BA_USC_BYTES / 64);
     for (unsigned i = 0; i < 3; ++i)
         d[i + BA_GLOBAL_WORD] = a->groups[i] * d[i + BA_LOCAL_WORD];
-    if (d[5] == 1 && d[6] == 1)
+    if (hal200 && d[5] == 1 && d[6] == 1)
         d[0] = k->launch_1d;
     uint64_t word;
     memcpy(&word, usc + k->arg_offset, 8);

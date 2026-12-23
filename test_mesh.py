@@ -225,6 +225,7 @@ mesh.main()
                 (b"apple,j614s\x00apple,t6040\x00apple,arm-platform\x00", "g16s"),
                 (b"apple,j616c\x00apple,t6041\x00apple,arm-platform\x00", "g16s"),
                 (b"apple,j604\x00apple,t8132\x00apple,arm-platform\x00", "g16s"),
+                (b"apple,j516s\x00apple,t6030\x00apple,arm-platform\x00", "g15s"),
                 (b"apple,j414s\x00apple,t6020\x00apple,arm-platform\x00", "g14x"),
                 (b"apple,j416c\x00apple,t6021\x00apple,arm-platform\x00", "g14x"),
                 (b"apple,j413\x00apple,t8112\x00apple,arm-platform\x00", "g13s"),
@@ -238,7 +239,7 @@ mesh.main()
 
         # On a build host, preview the plugin without G13S-only flags.
         self.compat.unlink()
-        for tgt in ("g14x", "g16s"):
+        for tgt in ("g14x", "g15s", "g16s"):
             env, cmd = mesh.plan(mesh.parse(["probe", "--target", tgt, "--dry-run"]))
             self.assertEqual(env["GGML_BACKEND_PATH"], str(mesh.BUILD / tgt / "libggml-agx.so"))
             self.assertNotIn("GGML_AGX_BARRIER", env)
@@ -359,7 +360,7 @@ mesh.main()
 class Packs(unittest.TestCase):
     def test_valid_and_mismatched(self):
         for target, tag, length in (("g13s", 0x1300AB01, 156), ("g14x", 0x1400AB01, 156),
-                                    ("g16s", 0x1600AB01, 1232)):
+                                    ("g15s", 0x1500AB01, 1248), ("g16s", 0x1600AB01, 1232)):
             def record(name):
                 return struct.pack("<32sII", name.encode(), tag, 4) + bytes(length - 8) + b"test"
             data = b"".join(record("comm_" + name) for name in ("copy", "mark", "wait", "add"))

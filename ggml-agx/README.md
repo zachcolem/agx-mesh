@@ -54,7 +54,7 @@ Compile all shader compiler targets with
 `make compiler`, or build the compiler and pack together:
 
 ```sh
-export GGML_AGX_TARGET=g13s       # M1 Pro (g14x for untested M2 Pro/Max, g16s for experimental M4 Pro)
+export GGML_AGX_TARGET=g13s       # g14x for M2 Pro/Max, g15s for M3 Pro, g16s for M4
 export GGML_AGX_COMM=1           # optional; set for both pack and plugin
 make -C "$AGX_RUNTIME" fetch-uapi
 make -C "$AGX_RUNTIME" TARGET="$GGML_AGX_TARGET"

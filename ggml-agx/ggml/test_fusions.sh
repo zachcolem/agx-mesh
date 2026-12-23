@@ -8,6 +8,7 @@ target=${GGML_AGX_TARGET:-g13s}
 mode=${1:-mock}
 case "$target" in
     g13s) macro=BA_G13 ;;
+    g15s) [ "$mode" = mock ] || exit 2; macro=BA_G15S ;;
     g16s) macro=BA_G16 ;;
     *) exit 2 ;;
 esac
@@ -29,6 +30,15 @@ c++ -D"$macro" -UNDEBUG -std=c++17 -O1 -Wall -Wextra -Werror -isystem "$LLAMA/gg
     -isystem "$LLAMA/ggml/src" -I"$runtime/include" "$here/test_fusions.cpp" \
     pack.o -Wl,-z,noexecstack -L"$LLAMA_BUILD/bin" "$@" -lggml-base -pthread -o test-fusions
 # Masks are cached on first use. Run each group in a fresh process.
+if [ "$target" = g15s ]; then
+    # Negative control only. G15S must reject the requests even if a caller
+    # bypasses the launcher. Never report a GPU fusion pass for this test.
+    env -i LD_LIBRARY_PATH="$LLAMA_BUILD/bin" GGML_AGX_VERIFY_FUSE=3 \
+        GGML_AGX_COMM_DIRECT=1 GGML_AGX_COMM_DEFER=1 GGML_AGX_ELIDE_BARRIERS=1 \
+        GGML_AGX_SHARED_GATE=1 GGML_AGX_JOIN_CDM=1 ./test-fusions chip-off
+    echo "PASS g15s unfused fallback and host staging (mock)"
+    exit
+fi
 set --
 if [ "$target" = g13s ]; then
     set -- GGML_AGX_Q8_PAIR=1 GGML_AGX_Q8_VERIFY=1 GGML_AGX_VF3_Q8=uk4f4 \
