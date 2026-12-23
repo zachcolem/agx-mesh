@@ -694,6 +694,8 @@ struct Plan {
         auto it = dev->shaders.find(name);
         if (!valid || it == dev->shaders.end())
             return false;
+        if (trace)
+            fprintf(stderr, "AGX emit %s g=%u,%u,%u\n", name.c_str(), args.groups[0], args.groups[1], args.groups[2]);
         steps.push_back({&it->second, args, work});
         return true;
     }
@@ -1177,9 +1179,10 @@ bool Plan::node(Tensor t)
                         ggml_row_size(a->type, k) * n);
         }
         // Dense models with other widths (Llama, Muse) would otherwise take the generic one-token kernels.
-        // Power-of-two Q8_0 widths keep the kernels chosen above and below, which are the ones Qwen4 was measured with.
-        const bool odd_q8 = a->type == GGML_TYPE_Q8_0 && (k & (k - 1)) != 0;
-        if (!id && tokens == 1 && (a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q6_K || odd_q8) && k >= 512 &&
+        // Power-of-two Q8_0 widths keep the kernels Qwen4 was measured with, except K=4096 with N > 2048
+        // (Muse solo O is 4096x6656; all 41 Qwen4 K=4096 projections have N=2048 and remain unchanged).
+        const bool dense_q8 = a->type == GGML_TYPE_Q8_0 && ((k & (k - 1)) != 0 || (k == 4096 && n > 2048));
+        if (!id && tokens == 1 && (a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q6_K || dense_q8) && k >= 512 &&
             k % 256 == 0 && n % 2 == 0 && !((args.buffers[0] | args.buffers[1]) % 16)) {
             const u32 rows = n >= 1024 && n % 4 == 0 ? 4 : 2;
             const std::string name = shader + "_r" + std::to_string(rows) + "_c1";
@@ -1723,6 +1726,10 @@ bool Plan::node(Tensor t)
             return elem(7);
         case GGML_UNARY_OP_EXP:
             return elem(9);
+        case GGML_UNARY_OP_TANH:
+            return fp && ggml_are_same_shape(a, t) &&
+                   launch(ggml_is_contiguous(a) && ggml_is_contiguous(t) ? "linear_tanh" : "tanh",
+                          0, ggml_nelements(t));
         default:
             return false;
         }

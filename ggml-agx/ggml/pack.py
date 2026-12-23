@@ -771,6 +771,10 @@ layout(binding = 7) """ + gdn[last:]
         add("rms_wide", "rms_wide.comp")
         add("rms_wide_mul", "rms_wide.comp", "SCALE_ROWS=1")
 
+    # Separate names keep TANH available when extending a pack with pre-TANH element kernels.
+    add("tanh", "tensor.comp", "TANH=1 A_TYPE=float B_TYPE=float D_TYPE=float")
+    add("linear_tanh", "tensor.comp", "TANH=1 LINEAR=1 A_TYPE=float B_TYPE=float D_TYPE=float")
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("llama", type=Path)

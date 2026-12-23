@@ -120,6 +120,12 @@ void main(){
         rank+=uint((op!=0?y>x:y<x)||(x==y&&i<r.x));
     }
     if(rank<dn.x)d[off(uvec4(rank,r.yzw),ds)]=int(r.x);
+#elif defined(TANH)
+#ifdef LINEAR
+    d[di]=tanh(a[tid]);
+#else
+    d[di]=tanh(a[off(r,as_)]);
+#endif
 #elif defined(ELEMENT)
 #ifdef LINEAR
     float x = op==11 ? 0. : a[tid];
