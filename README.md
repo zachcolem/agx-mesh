@@ -10,7 +10,7 @@ On two 32 GB M1 Pros, `Qwen4-35B-A3B` runs at **40 tokens/s** across six differe
 
 Accuracy was checked against a CPU run on six model files and is level with stock or better on all of them. [Method, all numbers, the comparison with macOS and how to repeat them](docs/BENCHMARKS.md).
 
-**Start here** · [Build it](docs/BUILDING.md) · [Run it](docs/HARDWARE.md) · [Benchmarks and accuracy](docs/BENCHMARKS.md) · [Known issues](docs/KNOWN-ISSUES.md)
+**Start here** · [Build it](docs/BUILDING.md) · [Run it](docs/HARDWARE.md) · [Benchmarks and accuracy](docs/BENCHMARKS.md) · [Known issues](docs/KNOWN-ISSUES.md) · [FAQ](docs/FAQ.md)
 
 ## How the work is split
 
