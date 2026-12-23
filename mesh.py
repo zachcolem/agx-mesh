@@ -12,11 +12,26 @@ import shlex
 import subprocess
 import sys
 
+import gguf_meta
+
 BUILD = Path(__file__).resolve().parent / "build"
 BIN = BUILD / "llama" / "bin"
 PLUGIN = BUILD / "g13s" / "libggml-agx.so"
 RENDER = Path("/dev/dri/renderD128")
 DT_COMPAT = Path("/proc/device-tree/compatible")
+# The measured 35B graph has 40 main blocks and one MTP block. Smaller
+# models can share the same architecture and prediction-layer count.
+MODEL_PROFILES = {
+    "qwen4": {
+        "general.architecture": "qwen4exp",
+        "qwen4exp.nextn_predict_layers": 1,
+        "qwen4exp.block_count": 41,
+        "qwen4exp.embedding_length": 2048,
+        "qwen4exp.expert_count": 256,
+        "qwen4exp.expert_used_count": 8,
+        "qwen4exp.hyper_connection.count": 4,
+    },
+}
 NETWORKS = [ipaddress.ip_network(s) for s in
             ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")]
 
@@ -48,6 +63,23 @@ def detect_target(path=DT_COMPAT):
 def resolve_target(a):
     choice = getattr(a, "target", "auto")
     return detect_target() if choice == "auto" else choice
+
+
+def model_profile(model, choice):
+    if choice == "generic":
+        return choice
+    # Allow previews before downloading the model. Preflight still requires a
+    # readable file on a real launch.
+    if not model.is_file():
+        return "generic" if choice == "auto" else choice
+    keys = {key for fields in MODEL_PROFILES.values() for key in fields}
+    fields = gguf_meta.read_fields(model, keys)
+    for name, required in MODEL_PROFILES.items():
+        if required.items() <= fields.items() and choice in ("auto", name):
+            return name
+    if choice != "auto":
+        raise ValueError(f"model metadata does not match --profile {choice}. Use --profile generic.")
+    return "generic"
 
 
 def plugin_for(target):
@@ -105,7 +137,17 @@ def parse(argv):
         mode = modes.add_parser(role)
         mode.add_argument("--dry-run", action="store_true", help="print this process's settings and command")
         mode.add_argument("--cpus", help="optional CPU list for taskset, e.g. 2-5")
+        if role in ("solo", "client"):
+            mode.add_argument("--profile", choices=("auto", "generic", *MODEL_PROFILES), default="auto",
+                              help="model settings (default: detect from the first GGUF shard)")
+        else:
+            mode.add_argument("--profile", choices=("generic", *MODEL_PROFILES), default="qwen4",
+                              help="GPU settings (default: qwen4, workers do not read the model)")
         if role in ("rank", "solo", "probe"):
+            mode.add_argument("--tune", action="append", default=[], metavar="NAME=VALUE",
+                              help="override a profile's GGML_AGX_NAME setting (repeatable, empty value unsets)")
+            mode.add_argument("--no-fusions", action="store_true",
+                              help="compare with separate GPU operations, keeping other tuning unchanged")
             mode.add_argument("--target", choices=("auto", *TARGETS), default="auto",
                               help="backend plugin target (default: detected from this Mac's chip)")
         if role in ("rank", "client"):
@@ -120,7 +162,7 @@ def parse(argv):
                               help="let the GPU use the link's buffers directly (default: only on g13s, where it is tested)")
             mode.add_argument("--trace-dir", type=Path, help="create a new private directory for one diagnostic run")
         elif role != "probe":
-            mode.add_argument("--model", type=Path, required=True, help="Qwen4-35B-A3B UD-Q4_K_XL GGUF or first shard")
+            mode.add_argument("--model", type=Path, required=True, help="GGUF model or first shard")
             mode.add_argument("--port", type=int, default=8095)
             mode.add_argument("--ctx-size", type=int, default=32768, help="context length in tokens")
         if role == "client":
@@ -154,15 +196,30 @@ def parse(argv):
         parser.error("RPC port must leave room for the bootstrap listener (maximum 64535)")
     if args.cpus and not all(x.isdigit() or x in ",-" for x in args.cpus):
         parser.error("expected a CPU list")
+    if args.role in ("solo", "client"):
+        try:
+            args.profile = model_profile(args.model, args.profile)
+        except (OSError, ValueError) as error:
+            parser.error(f"cannot select a profile for {args.model}: {error}")
+    if args.role != "client":
+        args.target = resolve_target(args)
+        args.tuning = gpu_settings(args.profile, args.target)
+        # Accept explicit profile overrides only. Transport, plugin paths
+        # and inherited GGML_* variables stay under the launcher's control.
+        for override in args.tune:
+            name, sep, value = override.partition("=")
+            key = "GGML_AGX_" + name
+            if not sep or key not in args.tuning:
+                parser.error(f"--tune needs NAME=VALUE from the {args.profile} profile for {args.target}")
+            args.tuning[key] = value
     return args
 
 
-def plan(a):
-    settings = {"LD_LIBRARY_PATH": str(BIN)}
-    target = resolve_target(a) if a.role in ("rank", "solo", "probe") else None
-    if target is not None:
-        settings["GGML_BACKEND_PATH"] = str(plugin_for(target))
-        if target == "g13s":
+def gpu_settings(profile, target):
+    """Keep measured tuning separate from the transport and server options."""
+    settings = {}
+    match profile, target:
+        case "qwen4", "g13s":
             for flag in ("JOIN_CDM Q8_VERIFY Q8_PAIR EXPERTS_W4 CACHE EARLY_CUT WEIGHTED8 "
                          "PREFILL_HC PREFILL_SHARED VERIFY_FUSE FAST_SEL VERIFY_FUSE2 VERIFY_FUSE3 "
                          "ELIDE_BARRIERS SHARED_GATE RMS8192 F32_VERIFY BF16_VERIFY").split():
@@ -171,6 +228,17 @@ def plan(a):
                             GGML_AGX_REGCMAT="hfma4", GGML_AGX_VF3_Q8="uk4f4", GGML_AGX_EXPERT_GU="pf32",
                             GGML_AGX_Q8_GU="uk2f32", GGML_AGX_Q6_DOWN_OCC="phfma",
                             GGML_AGX_Q8V_SEL="2048:32:k4h1:1:4,2048:2048:uvh2:2:4,2048:6144:uvh4:4:4")
+    return settings
+
+
+def plan(a):
+    settings = {"LD_LIBRARY_PATH": str(BIN)}
+    target = getattr(a, "target", None)
+    if target is not None:
+        settings["GGML_BACKEND_PATH"] = str(plugin_for(target))
+        settings.update((k, v) for k, v in a.tuning.items() if v)
+        if a.no_fusions:
+            settings["GGML_AGX_DISABLE_FUSIONS"] = "1"
     if a.role == "probe":
         cmd = [str(BIN / "check-rms"), "AGX0"]
     elif a.role == "rank":
@@ -186,12 +254,16 @@ def plan(a):
         if a.index > 0:
             cmd.append("-c")
     else:
-        settings.update(LLAMA_MTP_REUSE="1", LLAMA_WIDTH_SLOTS="4", LLAMA_KV_ALIGN="1")
         cmd = [str(BIN / "llama-server"), "-m", str(a.model.resolve()), "-fa", "on", "-ctk", "f16",
-               "-ctv", "f16", "-ngl", "99", "--host", "127.0.0.1", "--port", str(a.port),
-               "--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "-np", "1", "-b", "2048",
-               "-ub", "1024", "--backend-sampling", "--spec-draft-sampling", "probabilistic",
-               "--spec-draft-p-min", "0", "--jinja", "-c", str(a.ctx_size)]
+               "-ctv", "f16", "-ngl", "99", "--host", "127.0.0.1", "--port", str(a.port)]
+        batch = ["-np", "1", "-b", "2048", "-ub", "1024", "--backend-sampling"]
+        if a.profile == "qwen4":
+            settings.update(LLAMA_MTP_REUSE="1", LLAMA_WIDTH_SLOTS="4", LLAMA_KV_ALIGN="1")
+            cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3", *batch,
+                    "--spec-draft-sampling", "probabilistic", "--spec-draft-p-min", "0"]
+        else:
+            cmd += batch
+        cmd += ["--jinja", "-c", str(a.ctx_size)]
         if a.role == "client":
             # Without REQUIRE_COMM a failed link falls back to TCP reductions, which work but are slow.
             settings.update(GGML_META_PLAN_SLOTS="12", GGML_META_REMOTE_FIRST="1", GGML_RPC_REQUIRE_COMM="1")
@@ -246,6 +318,8 @@ def reserve_gpu(path):
 def main():
     args = parse(sys.argv[1:])
     settings, cmd = plan(args)
+    if args.role == "client" and args.profile != "qwen4":
+        print(f"[agx-mesh] Use --profile {args.profile} on every rank.", file=sys.stderr)
     if args.dry_run:
         command = shlex.join([f"{k}={v}" for k, v in sorted(settings.items())] + cmd)
         if args.role == "rank" and args.trace_dir:

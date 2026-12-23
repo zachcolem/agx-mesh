@@ -239,11 +239,12 @@ mesh.main()
             self.assertNotIn("GGML_AGX_COMM_DEFER", env_rank)
 
         with patch.object(mesh, "detect_target", return_value="g16s"):
-            env_auto, _ = mesh.plan(mesh.parse(["solo", "--model", "model.gguf"]))
+            preview = ["solo", "--model", "model.gguf", "--profile", "qwen4", "--dry-run"]
+            env_auto, _ = mesh.plan(mesh.parse(preview))
             self.assertEqual(env_auto["GGML_BACKEND_PATH"], str(mesh.BUILD / "g16s" / "libggml-agx.so"))
             self.assertNotIn("GGML_AGX_BARRIER", env_auto)
             # Explicit --target g13s overrides auto-detection.
-            env_override, _ = mesh.plan(mesh.parse(["solo", "--model", "model.gguf", "--target", "g13s"]))
+            env_override, _ = mesh.plan(mesh.parse([*preview, "--target", "g13s"]))
             self.assertEqual(env_override["GGML_BACKEND_PATH"], str(mesh.PLUGIN))
             self.assertEqual(env_override["GGML_AGX_BARRIER"], "0x174")
 

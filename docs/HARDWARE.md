@@ -97,9 +97,50 @@ cat /sys/dev/char/226:*/device/gpu_mem_limit_pct   # expect 88
 
 On an M1, M1 Max, M2, M2 Pro, M2 Max, M4 or M4 Max, which have never been tested, prefix commands with `AGX_ALLOW_UNVALIDATED=1` (`mesh.py` preserves `AGX_*` variables while clearing inherited `GGML_*` and `LLAMA_*` variables). Read the chip table in the README first.
 
+## Choosing model settings
+
+`solo` and `client` read metadata from the first GGUF shard. Renaming a model
+does not change its settings. Use `--dry-run` to see the resulting command.
+
+| Profile | Server | GPU |
+| --- | --- | --- |
+| `qwen4` | Three draft tokens with built-in multi-token prediction (MTP) | Measured tuning on `g13s` only |
+| `generic` | Ordinary decoding without a draft model | Backend defaults for the selected target |
+
+Automatic selection uses `qwen4` for the 35B-A3B graph with one MTP layer.
+Other architectures, different dimensions, and files without that layer get
+`generic`. This removes a launcher requirement. The backend must still support
+the model's operations and quantization. To test Qwen4 without its tuning
+or drafting, pass `--profile generic`.
+
+**Workers do not read the GGUF.** They default to `qwen4` for the commands below.
+For other models, add `--profile generic` to **each** `rank` command. Run the
+`client` dry run first if unsure. It prints a reminder when the workers need
+that option. The profile leaves the link and GPU-direct settings alone.
+
+A dry run with a placeholder path uses `generic`. Use `--profile qwen4` to
+preview the published command before downloading the file. With a real file,
+the launcher checks that it matches the requested profile. If the metadata
+reader cannot parse a header, `--profile generic` leaves GGUF loading to llama.cpp.
+
+To isolate the effect of graph fusion, repeat a run with `--no-fusions` on
+`solo` or on every `rank`. This keeps the model profile, draft settings,
+individual operation kernels and transport options in place. It asks the
+planner to run the ggml operations separately, including paired Q8 projections.
+When loading the plugin directly, set `GGML_AGX_DISABLE_FUSIONS=1` before
+starting the process. The individual kernel and fusion controls still work
+when the switch is off.
+
+To change one GPU setting in the active profile, use `--tune NAME=VALUE`.
+Omit the `GGML_AGX_` prefix shown by `--dry-run`. For instance,
+`--tune Q8_PAIR=0` disables paired projections, and `--tune EXPERT_GU=`
+removes the expert gate override. Repeat `--tune` for multiple settings.
+Only names in the selected profile for that chip are accepted. These options
+are for comparisons. Check output against the CPU when changing them.
+
 ## Single-Mac baseline
 
-Model weights are not included in these repositories. Download the Qwen4-35B-A3B UD-Q4_K_XL GGUF shards externally, keep all shard files in the same directory, and pass the first shard (e.g. `*-00001-of-00002.gguf`) as `MODEL`. `mesh.py` passes `--spec-type draft-mtp --spec-draft-n-max 3` for Qwen4; models without built-in MTP need `llama-server` invoked directly without those drafting flags.
+Model weights are not included in these repositories. Download the Qwen4-35B-A3B UD-Q4_K_XL GGUF shards externally, keep all shard files in the same directory, and pass the first shard (e.g. `*-00001-of-00002.gguf`) as `MODEL`.
 
 ```sh
 MODEL=/path/to/first-shard.gguf

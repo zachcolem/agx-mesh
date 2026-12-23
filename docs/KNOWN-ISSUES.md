@@ -34,6 +34,15 @@ The cable's network interface can come back as `thunderbolt1` where it was `thun
 
 Greedy output hashes can differ between stock llama.cpp and this backend, with the number of Macs, and between MTP on and MTP off. Different kernel widths (width-1 decode vs width-4 verify) and cross-rank reductions accumulate floating-point sums in different orders, so small rounding differences can flip the top token at a near-tie and diverge the rest of a greedy reply even when token probabilities closely match.
 
-## `mesh.py` assumes Qwen4-35B-A3B with built-in MTP
+## Tuning and driver compatibility
 
-`mesh.py solo` and `mesh.py client` unconditionally pass `--spec-type draft-mtp --spec-draft-n-max 3` along with `LLAMA_MTP_REUSE=1`, `LLAMA_WIDTH_SLOTS=4`, and `LLAMA_KV_ALIGN=1` (`mesh.py`). Models without built-in MTP (such as Llama or Qwen3.6) cannot be launched directly through `mesh.py`; run `./mesh.py solo --model "$MODEL" --dry-run` or `./mesh.py client --hosts 10.0.0.1 10.0.0.2 --model "$MODEL" --dry-run` to print the base command and invoke `build/llama/bin/llama-server` directly without the `--spec-*` and `LLAMA_MTP_*` options.
+The published settings were measured on Qwen4-35B-A3B with M1 Pros.
+Other models use [the generic profile](HARDWARE.md#choosing-model-settings)
+without MTP. Workers start before the coordinator and cannot inspect its GGUF,
+so pass `--profile generic` on each worker for those models. Some kernels
+require particular tensor layouts. A different graph can take a slower path
+or need operations the backend does not implement.
+
+The build still pins llama.cpp, BoltLink, Mesa and the driver headers.
+[Updating these inputs](BUILDING.md#updating-mesa-or-the-driver-headers)
+requires checking generated code and model accuracy on the target hardware.

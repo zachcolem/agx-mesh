@@ -663,6 +663,7 @@ static const char *format(ggml_type t)
 struct Plan {
     Device *dev = nullptr; // nullptr for supports_op, before tensor allocation
     std::vector<Step> steps;
+    bool allow_fusion = true;
     bool valid = true;
     u64 addr(Tensor t)
     {
@@ -690,7 +691,7 @@ struct Plan {
     bool pair_q8(const ba_args &next, size_t bytes)
     {
         static const char *option = getenv("GGML_AGX_Q8_PAIR");
-        if (!option || strcmp(option, "1") || !valid || steps.empty())
+        if (!allow_fusion || !option || strcmp(option, "1") || !valid || steps.empty())
             return false;
         Step &last = steps.back();
         auto &a = last.args;
@@ -2224,40 +2225,12 @@ static bool prefill_gate(Plan &p, const ggml_cgraph *graph, int &j, unsigned ver
 #include "verify-fuse.h"
 #include "barrier-elide.h"
 
-static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
+// Plan one compute node, advancing j only past operations covered by a
+// successful match. The unfused path also serves as the comparison baseline.
+static ggml_status plan_node(Plan &p, const ggml_cgraph *graph, int &j)
 {
-    auto *stream = instance(backend);
-    auto d = stream->owner;
-    std::lock_guard<std::mutex> lock(d->mutex);
-    if (d->failed)
-        return GGML_STATUS_FAILED;
-    // Profiling intentionally synchronizes between kernels. Report those
-    // numbers separately from intact-stream timing and always label them.
-    using Clock = std::chrono::steady_clock;
-    static const bool isolate = getenv("GGML_AGX_PROFILE") != nullptr;
-    static const char *marker = getenv("GGML_AGX_PROFILE_MARKER");
-    static const bool full_profile = getenv("GGML_AGX_PROFILE_FULL") != nullptr;
-    static const bool timing = isolate || marker || getenv("GGML_AGX_TIMING") != nullptr;
-    auto start = timing ? Clock::now() : Clock::time_point{};
-    auto elapsed = [](auto from) {
-        return std::chrono::duration<double, std::micro>(Clock::now() - from).count();
-    };
-    const u64 t_compute = timeline.file ? Timeline::now() : 0;
-    const bool elide = be_enabled() && !ba_unvalidated(d->dev);
-    Plan p;
-    p.dev = d.get();
-    p.steps.reserve(ggml_graph_n_nodes(graph));
-    std::vector<BeFootprint> fps;
-    if (elide)
-        fps.reserve(ggml_graph_n_nodes(graph));
-    for (int j = 0; j < ggml_graph_n_nodes(graph); ++j) {
-        auto t = ggml_graph_node(graph, j);
-        if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_is_empty(t))
-            continue;
-        if (trace)
-            dump("run", t);
-        const int j_start = j;
-        const size_t s_start = p.steps.size();
+    Tensor t = graph->nodes[j];
+    if (p.allow_fusion) {
         bool done = false;
         if (verify_fuse(p, graph, j)) {
             done = true;
@@ -2289,10 +2262,54 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
                 done = true;
             }
         }
-        if (!done && !p.node(t)) {
-            dump("invalid", t);
+        if (done)
+            return GGML_STATUS_SUCCESS;
+    }
+    if (!p.node(t)) {
+        dump("invalid", t);
+        return GGML_STATUS_FAILED;
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
+{
+    auto *stream = instance(backend);
+    auto d = stream->owner;
+    std::lock_guard<std::mutex> lock(d->mutex);
+    if (d->failed)
+        return GGML_STATUS_FAILED;
+    // Profiling intentionally synchronizes between kernels. Report those
+    // numbers separately from intact-stream timing and always label them.
+    using Clock = std::chrono::steady_clock;
+    static const bool isolate = getenv("GGML_AGX_PROFILE") != nullptr;
+    static const char *marker = getenv("GGML_AGX_PROFILE_MARKER");
+    static const bool full_profile = getenv("GGML_AGX_PROFILE_FULL") != nullptr;
+    static const bool timing = isolate || marker || getenv("GGML_AGX_TIMING") != nullptr;
+    auto start = timing ? Clock::now() : Clock::time_point{};
+    auto elapsed = [](auto from) {
+        return std::chrono::duration<double, std::micro>(Clock::now() - from).count();
+    };
+    const u64 t_compute = timeline.file ? Timeline::now() : 0;
+    const bool elide = be_enabled() && !ba_unvalidated(d->dev);
+    static const char *disable = getenv("GGML_AGX_DISABLE_FUSIONS");
+    Plan p;
+    p.dev = d.get();
+    p.allow_fusion = !disable || strcmp(disable, "1");
+    p.steps.reserve(ggml_graph_n_nodes(graph));
+    std::vector<BeFootprint> fps;
+    if (elide)
+        fps.reserve(ggml_graph_n_nodes(graph));
+    for (int j = 0; j < ggml_graph_n_nodes(graph); ++j) {
+        auto t = ggml_graph_node(graph, j);
+        if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_is_empty(t))
+            continue;
+        if (trace)
+            dump("run", t);
+        const int j_start = j;
+        const size_t s_start = p.steps.size();
+        if (plan_node(p, graph, j) != GGML_STATUS_SUCCESS)
             return GGML_STATUS_FAILED;
-        }
         if (elide)
             be_record_footprint(p, fps, graph, j_start, j, s_start, p.steps.size());
     }
