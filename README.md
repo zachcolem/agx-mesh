@@ -52,19 +52,9 @@ Supporting more GPU models requires access to that hardware.
 
 On never-run chips, startup runs a check against CPU references before opening. That still does not replace checking real model output against a CPU run before relying on it.
 
-### Try a chip I haven't
+### Help test your Mac
 
-1. [Build](docs/BUILDING.md) for your chip.
-2. Follow [the hardware guide](docs/HARDWARE.md) and run the GPU check, which needs no model or cable:
-
-   ```sh
-   AGX_ALLOW_UNVALIDATED=1 ./mesh.py probe
-   ```
-
-3. Open an issue with the chip, the kernel version and the full output, whether it passes or fails.
-
-Chips marked unsupported need new GPU code in `agx-runtime` and `ggml-agx` first.
-
+Have a chip that isn't fully tested? [Testing your Mac](docs/TESTING-YOUR-MAC.md) starts with a read-only report that needs nothing installed or built, and has separate notes for the M3.
 
 ## License
 

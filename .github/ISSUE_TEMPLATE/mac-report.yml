@@ -1,0 +1,42 @@
+name: Mac test report
+description: Tell us what happened on your Mac. Passes, failures and hangs all help.
+title: "Mac report: <your chip>"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! The steps are in [Testing your Mac](https://github.com/zachcolem/agx-mesh/blob/main/docs/TESTING-YOUR-MAC.md).
+        This issue is public, so check your output for anything private before you paste it.
+  - type: dropdown
+    id: chip
+    attributes:
+      label: Your chip
+      options: [M1, M1 Pro, M1 Max, M1 Ultra, M2, M2 Pro, M2 Max, M2 Ultra, M3, M3 Pro, M3 Max, M3 Ultra, M4, M4 Pro, M4 Max, M5 or newer]
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Output of chip_report.py
+      description: Paste everything it printed. The macOS version is fine if you don't run Linux.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: check
+    attributes:
+      label: GPU check (step 3)
+      options: [I didn't run it, It passed, It failed or printed an error, It said my chip is unsupported, The GPU or the Mac froze]
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output of the GPU check
+      description: Paste probe.txt and gpu-log.txt. If it froze, tell us the last line you saw.
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: For example, whether you have a second Mac and a Thunderbolt cable, or would try test builds.
