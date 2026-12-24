@@ -7,6 +7,8 @@ export LLAMA="$base/llama.cpp" BOLTLINK="$base/boltlink" AGX_RUNTIME="$here/agx-
 export LLAMA_BUILD="$here/build/llama"
 plugin=$here/ggml-agx
 export JOBS=${JOBS:-2}
+# With ccache installed, checkouts of the same sources share objects. Paths below $base count as relative.
+export CCACHE_BASEDIR=${CCACHE_BASEDIR:-$base}
 target=${2:-g13s}
 if [[ ${1:-} = test-fusions-gpu ]]; then
     target=$(python3 -B - "${2:-auto}" <<'PY'
@@ -68,10 +70,12 @@ verify() {
     done
 }
 tools() {
+    local ccache=OFF
+    if command -v ccache >/dev/null 2>&1; then ccache=ON; fi
     cmake -S "$LLAMA" -B "$LLAMA_BUILD" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON \
         -DGGML_RPC=ON -DGGML_RPC_RDMA=OFF -DGGML_NATIVE=OFF -DGGML_VULKAN=OFF \
-        -DGGML_METAL=OFF -DGGML_CCACHE=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=ON \
+        -DGGML_METAL=OFF -DGGML_CCACHE=$ccache -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=ON \
         -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF
     cmake --build "$LLAMA_BUILD" --parallel "$JOBS" --target ggml-base ggml-cpu \
         ggml-rpc ggml-rpc-server llama-server llama-bench test-sampling

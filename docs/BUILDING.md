@@ -39,6 +39,8 @@ JOBS=2 ./build.sh all g13s
 
 `verify` checks both sibling checkouts for the pinned commits and tracked changes. It also checks the Mesa pin and any cached compiler archive and driver headers, without downloading anything. Set `MESH_ROOT` to an absolute directory containing those checkouts if they live elsewhere. The build does not need an Apple GPU, load a module, change memory limits or start an inference service.
 
+If you build more than one checkout, install `ccache` first. `build.sh` and Mesa's build use it when it is on the `PATH`, so a second checkout of the same pins reuses the first one's objects. On an x86-64 build host that took `tools` from 19 minutes of CPU time to 2, and the shader compilers from 9 to 1. An existing build directory recompiles once after you install it. In a container, keep `CCACHE_DIR` on a mounted directory.
+
 | Phase | What it does |
 | --- | --- |
 | `./build.sh tools` | Build llama-server, the RPC worker, llama-bench and the sampling test. Run the RMS check on CPU. |
