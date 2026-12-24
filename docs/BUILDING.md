@@ -57,6 +57,29 @@ and runs offline tests. Both launch formats are in one pack. No firmware
 option is needed. Read [the M3 notes](TESTING-YOUR-MAC.md#m3) before deciding
 whether to run the GPU check. GPU fusion tests are disabled on this chip.
 
+## Rebuild only what changed
+
+`all` and `check` cover everything. While you work, run the phases your change can affect:
+
+| Changed | Run |
+| --- | --- |
+| `mesh.py`, profiles or another Python file here | `python3 -B -m unittest` (seconds) |
+| `ALGORITHMS` in `chip_caps.py` | The above, then `pack` and `plugin` for each target you use |
+| Shaders or `pack.py` | `pack` and `plugin` for the targets that use the kernel, then `test-fusions` |
+| `backend.cpp` | `test-fusions`, then `plugin` |
+| `comm*` in `ggml-agx/ggml` | The transport tests below, then `plugin` |
+| `agx-runtime` | `runtime` and `plugin` for each target you use, then `test-fusions` |
+| The llama.cpp pin | `tools`, then `plugin` and `check` |
+| The BoltLink pin | `runtime` and `plugin`, then `check`. In BoltLink itself, use `make sim-quick` while editing and `make sim-test` before publishing. |
+
+```sh
+AGX_RUNTIME=$PWD/agx-runtime BOLTLINK=$PWD/../boltlink LLAMA=$PWD/../llama.cpp make -C ggml-agx test
+```
+
+Then run `./build.sh check` once, on the commit you mean to publish. Running it after every edit mostly repeats the simulator and transport tests on code that has not changed.
+
+`JOBS` limits one build, not the machine. When several builds share a host, set it so that together they use no more than its cores. The transport tests check real deadlines, so run them when the host is otherwise quiet. A failure there under heavy load is worth one repeat before you look for a bug.
+
 ## Checking a fusion
 
 Run `./build.sh test-fusions g13s` or `./build.sh test-fusions g16s` on a
