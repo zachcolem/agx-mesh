@@ -65,6 +65,11 @@ PACK="$PWD/build/pack-$GGML_AGX_TARGET.bin" \
   OUT="$PWD/build/plugin" ./build-plugin.sh
 ```
 
+`generate.sh` keeps the SPIR-V from `glslc` in `~/.cache/agx-mesh/spirv` and reuses it
+when the compiler, options and shader sources are the same, also for other chips and
+checkouts. The AGX compiler always runs. Set `AGX_SPIRV_CACHE` to another directory to
+move the cache, or to an empty string to turn it off.
+
 The Linux plugin build needs GNU binutils and the PIC runtime archive at
 `$AGX_RUNTIME/build/$GGML_AGX_TARGET/libagx-runtime.a`. It links against
 `$LLAMA_BUILD/bin/libggml-base.so` and embeds the pack in

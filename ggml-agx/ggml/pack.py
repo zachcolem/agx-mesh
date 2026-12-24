@@ -9,12 +9,15 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from spirv_cache import SpirvCache
+
 
 def build(root, out, compiler):
     # Mirror e922afc ggml-vulkan's f32 subgroup-no-shmem variants. Leave
     # shader files in the llama.cpp checkout untouched.
     cursor = 0
     g13 = agx3 = None
+    spirv = SpirvCache()
     # GGML_AGX_PACK_BASE=<pack>: start from an existing pack and append only the kernels it does not hold yet.
     # The output then begins with the base pack byte for byte, so a pack whose build switches are not at hand
     # can be extended without changing any kernel that was gated with it. G13S record layout only
@@ -45,8 +48,7 @@ def build(root, out, compiler):
             return
         print(name, flush=True)
         spv = root / "tmp.spv"
-        subprocess.run(["glslc", "--target-env=vulkan1.2", "-O", *("-D"+d for d in defs.split()),
-                        str(root / filename), "-o", str(spv)], check=True)
+        spirv.compile(root, filename, ["--target-env=vulkan1.2", "-O", *("-D"+d for d in defs.split())], spv)
         flags = [] if name.startswith(("mv_", "tile_", "id_", "paired256")) else ["--views"]
         # Doorbells must be coherent words. Generic half-aligned views
         # would turn control loads and stores into pairs of halfwords.
@@ -785,6 +787,8 @@ layout(binding = 7) """ + gdn[last:]
             shutil.copyfile(Path(__file__).with_name(filename), root / filename)
             for rows in (2, 4):
                 add(f"mv_{fmt}_fast_r{rows}", filename, f"ROWS={rows} {defs}")
+
+    spirv.finish()
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
