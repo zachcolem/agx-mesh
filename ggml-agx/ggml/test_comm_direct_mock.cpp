@@ -130,6 +130,10 @@ struct MockDev {
     long fail_enqueue_at = -1;      // this enqueue call (0-based) is refused
     unsigned stale_launches = 0;    // a doorbell line read stays cached this many launches
     unsigned land_late_us = 0;      // part of comm_copy reaches memory after comm_mark
+    // comm_wait spends this long on each line instead of its pause in loads,
+    // whose real length depends on how busy the test machine is. For tests in
+    // which the wait must run out.
+    unsigned line_ms = 0;
 
     // Observations.
     std::atomic<long> enqueues{0}, checks{0}, launches{0}, wait_limit{0}, wait_dead{0}, stale_hits{0}, max_outstanding{0};
@@ -219,6 +223,7 @@ struct MockDev {
             uint32_t k = 0, v = 0, n = a.push[BD_P_PAUSE], beat = 0, still = 0;
             const uint32_t dead_after = a.push[BD_P_PAUSE + 3];
             bool dead = false;
+            const auto t0 = Clock::now();
             for (; k < lines; ++k) {
                 const uint32_t *line = bell + k * 32u + load(w + BD_C_ZERO);
                 v = load(line);
@@ -246,7 +251,9 @@ struct MockDev {
                     break;
                 }
                 uint32_t acc = 0;
-                for (uint32_t j = 0; j < n; ++j) {
+                if (line_ms)
+                    std::this_thread::sleep_until(t0 + std::chrono::milliseconds((k + 1) * line_ms));
+                for (uint32_t j = 0; !line_ms && j < n; ++j) {
                     acc += load(w + BD_C_HOT);
                     if ((j & 2047) == 2047)
                         sched_yield(); // the test machine has fewer cores than threads
@@ -1382,6 +1389,11 @@ static void check_delayed_wait(ba_direct_params prm, bool expect_dead)
 {
     Pair p;
     prm.xchg_timeout_ms = 8000;
+    // The dead-host window is 360 ms, so a busy machine does not starve the
+    // heartbeat for that long, and the line limits (480 and 960 ms) are well
+    // short of the injected delay.
+    for (auto &rank : p.r)
+        rank.dev.line_ms = 15;
     assert(p.up(prm, prm));
     constexpr int prefix = 3;
     LinkState &l = p.link(0);
@@ -1437,7 +1449,7 @@ static void test_heartbeat(bool beating)
     ba_direct_params prm = test_params();
     prm.wait_lines = 64;
     // Pauses as in test_spin_limit; no heartbeat for 24 of them ends the wait.
-    // 24 pauses are tens of milliseconds, against a beat every millisecond: a
+    // That is 360 ms (check_delayed_wait), against a beat every millisecond: a
     // late wake-up of the heartbeat thread on a busy test host must not look
     // like a dead host.
     const uint32_t brief[4] = {1u << 20, 31, 1u << 20, 24u << 20};
@@ -1523,12 +1535,15 @@ static void test_stale_lines()
         ba_direct_params prm = test_params();
         prm.bell_sets = 1;
         prm.wait_lines = 32;
-        // Long enough per line that a fresh line would always see the ring.
+        // Long enough per line that a fresh line would see the ring, and in all
+        // well short of the exchange and job timeouts, which also end a wait.
         const uint32_t slow[4] = {1u << 18, 31, 1u << 18, 0};
         memcpy(prm.wait_pause, slow, sizeof(slow));
         prm.xchg_timeout_ms = 500;
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < 2; ++i) {
             p.r[i].dev.stale_launches = 1000000;
+            p.r[i].dev.line_ms = 5;
+        }
         assert(p.up(prm, prm));
         std::vector<Op> script(200);
         for (Op &op : script)
@@ -1777,6 +1792,15 @@ static int comm_test_ioctl(int fd, unsigned long req, void *arg)
     return data && !rc && g_mesh_fault.exchange(false) ? -EIO : rc;
 }
 
+// Limits for the communicators that comm.cpp sets up: the production pause per
+// line, as in test_params, and 32 of those without a heartbeat. Up to five ranks
+// of several threads share the machine here, and none may look late or dead.
+static void set_patient_waits()
+{
+    setenv("GGML_AGX_COMM_WAIT_PAUSE", "256,3,8388608", 1);
+    setenv("GGML_AGX_COMM_DEAD_ITERS", "268435456", 1);
+}
+
 // Through comm.cpp itself: ggml's three hooks, the bootstrap callback and
 // the negotiation, one process per rank as rpc-server runs them.
 static void test_through_comm(bool rank1_offers, bool check)
@@ -1838,7 +1862,7 @@ static void test_through_comm(bool rank1_offers, bool check)
     else
         unsetenv("GGML_AGX_COMM_DIRECT");
     setenv("GGML_AGX_COMM_CHECK", check ? "1" : "0", 1);
-    setenv("GGML_AGX_COMM_WAIT_PAUSE", "256,3,1048576", 1);
+    set_patient_waits();
     {
         MockDev dev;
         dev.rank = rank;
@@ -1898,6 +1922,7 @@ static void test_through_comm(bool rank1_offers, bool check)
     unsetenv("GGML_AGX_COMM_CHECK");
     unsetenv("GGML_AGX_COMM_STATS");
     unsetenv("GGML_AGX_COMM_WAIT_PAUSE");
+    unsetenv("GGML_AGX_COMM_DEAD_ITERS");
     printf("ok through comm.cpp: %s%s\n",
            rank1_offers ? "both ranks offer direct mode" : "the peer does not offer it, both run host-staged",
            check ? ", check mode" : "");
@@ -1965,7 +1990,7 @@ static void run_ring_rank(int world, RingMode mode, bool check, RingBoot &boot, 
     }
     setenv("GGML_AGX_COMM_DEFER", check ? "1" : "0", 1);
     setenv("GGML_AGX_COMM_CHECK", check ? "1" : "0", 1);
-    setenv("GGML_AGX_COMM_WAIT_PAUSE", "256,3,1048576", 1);
+    set_patient_waits();
     setenv("GGML_AGX_COMM_WIRE_BF16", "1", 1);
     setenv("GGML_AGX_COMM_LARGE_WIRE", "bf16", 1);
 
