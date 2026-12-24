@@ -200,6 +200,27 @@ PY
         "$plugin/ggml/test_fusions.sh"
     fi
 }
+# The simulator tests BoltLink's sources and nothing from this checkout. Run it once for each version of them and
+# compiler, and remember the pass. RERUN_SIM=1 runs it again.
+sim_quick() {
+    local inputs=(driver include sim Makefile) trees="" stamp=""
+    if [[ -z $(git -C "$BOLTLINK" status --porcelain -- "${inputs[@]}" 2>&1) ]]; then
+        trees=$(git -C "$BOLTLINK" rev-parse "${inputs[@]/#/HEAD:}" 2>/dev/null) || trees=""
+    fi
+    if [[ -n "$trees" ]]; then
+        stamp=${XDG_CACHE_HOME:-$HOME/.cache}/agx-mesh/sim-quick/$(
+            { printf '%s\n' "$trees" "${CC:-gcc}" "${CFLAGS:-}" "${LEGACY_NHI:-}" "${REV:-}" "${QUICK_SYNC_PCT:-}" "$(uname -m)"
+              "${CC:-gcc}" --version; } | git hash-object --stdin)
+        if [[ -e "$stamp" && ${RERUN_SIM:-0} != 1 ]]; then
+            echo "BoltLink simulator: skipped, these sources passed on $(<"$stamp"). Set RERUN_SIM=1 to run it."
+            return
+        fi
+    fi
+    make -C "$BOLTLINK" sim-quick || return 1
+    if [[ -n "$stamp" ]]; then
+        mkdir -p "${stamp%/*}" && date -u +%Y-%m-%dT%H:%M:%SZ > "$stamp" || echo "Could not record the pass" >&2
+    fi
+}
 check() {
     python3 -B -m unittest
     ctest --test-dir "$LLAMA_BUILD" --output-on-failure -R '^test-sampling$'
@@ -212,7 +233,7 @@ check() {
     if [[ -n ${SMOKE_MODEL:-} ]]; then
         python3 cpu_smoke.py "$SMOKE_MODEL" "$LLAMA_BUILD/bin"
     fi
-    make -C "$BOLTLINK" sim-quick
+    sim_quick
     make -C "$plugin" test
 }
 case ${1:-all} in

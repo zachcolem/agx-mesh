@@ -50,6 +50,8 @@ JOBS=2 ./build.sh all g13s
 | `./build.sh check` | Run launcher and sampling tests, both page sizes of the driver simulator and mocked ggml communication. With a pack, check fusions on `g13s` or `g16s`, or both launch formats and unfused fallback on `g15s`. |
 | `./build.sh module` | Separate, optional kernel build. Requires headers for the target kernel. |
 
+`check` runs the driver simulator once for each version of BoltLink's sources and compiler, and records the pass in `~/.cache/agx-mesh/sim-quick`. Later checks, from any checkout, say so and skip it. Set `RERUN_SIM=1` to run it again. Uncommitted changes in BoltLink always run it.
+
 The default build target is `g13s`. For an M2 Pro or M2 Max, which nobody has tried, repeat the runtime, pack and plugin phases with `g14x`. For an M4, use `g16s`. Each target has its own kernel pack. On a Mac, `mesh.py` detects the chip and rejects a conflicting `--target`. On a build host, use `./mesh.py probe --target g16s --dry-run` to preview the settings. See [chip capabilities](CHIPS.md) for the defaults.
 
 For **M3 Pro only**, `JOBS=2 ./build.sh all g15s` builds the untested target

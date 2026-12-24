@@ -54,6 +54,55 @@ class BuildInputs(unittest.TestCase):
             self.manifest.write_text("".join(invalid))
             self.verify("uapi.sha256")
 
+    def test_check_skips_a_simulator_that_passed(self):
+        boltlink = self.mesh.parent / "boltlink"
+        bin_dir = self.mesh.parent / "bin"
+        bin_dir.mkdir()
+        log = self.mesh.parent / "log"
+        for name in ("python3", "ctest", "make"):
+            (bin_dir / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "$LOG"\n[ "$FAIL" != "{name} $3" ]\n')
+            (bin_dir / name).chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{os.environ['PATH']}", LOG=str(log), FAIL="",
+                   XDG_CACHE_HOME=str(self.mesh.parent / "cache"))
+        env.pop("RERUN_SIM", None)
+
+        def commit(name, text):
+            (boltlink / name).parent.mkdir(exist_ok=True)
+            (boltlink / name).write_text(text)
+            subprocess.run(["git", "-C", str(boltlink), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(boltlink), "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                            "commit", "-q", "--no-gpg-sign", "-m", name], check=True)
+
+        def ran(ok=True, **extra):
+            log.write_text("")
+            result = subprocess.run(["bash", "build.sh", "check"], cwd=self.mesh, env=dict(env, **extra),
+                                    text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+            sim = "sim-quick" in log.read_text()
+            self.assertEqual("skipped" in result.stdout, not sim)
+            self.assertEqual(f"make -C {self.mesh}/ggml-agx test" in log.read_text(), ok)
+            return sim
+
+        self.assertTrue(ran())
+        self.assertTrue(ran())  # no sources to identify yet
+        for name in ("driver/tb_xdma.c", "include/uapi.h", "sim/sim_test.c", "Makefile", "README.md"):
+            commit(name, "one\n")
+        self.assertTrue(ran(ok=False, FAIL="make sim-quick"))  # a failure is not recorded
+        self.assertTrue(ran())
+        self.assertFalse(ran())
+        self.assertTrue(ran(RERUN_SIM="1"))
+        commit("README.md", "two\n")
+        self.assertFalse(ran())
+        self.assertTrue(ran(CFLAGS="-O0"))
+        (boltlink / "sim" / "new.c").write_text("untracked\n")
+        self.assertTrue(ran())
+        self.assertTrue(ran())
+        commit("sim/new.c", "three\n")
+        self.assertTrue(ran())
+        self.assertFalse(ran())
+        (boltlink / "driver" / "tb_xdma.c").write_text("changed\n")
+        self.assertTrue(ran())
+
     def test_generator_rejects_a_conflicting_revision_before_fetching(self):
         generator = self.runtime / "generator"
         generator.mkdir()
