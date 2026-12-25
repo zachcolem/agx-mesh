@@ -355,6 +355,199 @@ Other M3 chips remain refused.
 - **M3 Ultra (G15D)** needs separate validation of cross-die execution and
   memory visibility.
 
+## Check a Mac locally
+
+On Linux, start with `python3 chip_report.py` for the read-only inventory.
+For a chip already listed in [chips.def](../agx-runtime/chips.def), use the
+[build prerequisites](BUILDING.md#shader-tools-on-omarchy) and the cached
+Mesa archive from a pack build (`AGX_RUNTIME="$PWD/agx-runtime"
+ggml-agx/generate.sh compiler` also fetches it). No model, llama.cpp checkout or network is needed for
+the check. Close other GPU jobs first. On unvalidated hardware a bad
+launch could hang the GPU. Run this only if you want to try it.
+
+```sh
+AGX_ALLOW_UNVALIDATED=1 python3 chip_report.py --self-check chip.json
+```
+
+The command takes the launcher's GPU lock, rebuilds the compiler from
+the local cache and builds a small program against the runtime. With a
+trusted compiler built from this revision you can instead append
+`--compiler path/to/agx-spirv` for the matching target and provide the
+pinned headers in `agx-runtime/build/uapi`. The command uses the runtime's
+renderD128 node. Unknown chips and conflicting topologies stop before
+submission. The runtime still checks the driver interface, VM and pack.
+On an opt-in chip, opening the device also runs the existing matrix-vector
+and chained-add checks.
+
+Six small shaders exercise addition with an indexed push constant, a
+half-precision round trip, row sum, softmax, RMS normalization and an
+affine Q4 matrix product. Each uses output binding 27 and two argument
+slots. The runner checks every output against a double-precision CPU
+reference and checks inputs and guard words. It then reruns addition
+with each recorded work-group budget and one extra group in a second
+submission. A recorded Q4 tile changes the rows per group and the inner
+loop step. These trials test the numbers on simple workloads. They do
+not establish the fastest settings, test an upstream cooperative kernel,
+qualify a model or enable any feature.
+
+The half-precision check uses a `float16_t` conversion, which rounds to
+nearest. `packHalf2x16` truncates with the pinned Mesa, as GLSL allows. Use
+the conversion when a shader writes half-precision results. The check hides
+the 16-bit value from the optimizer, which otherwise drops the round trip.
+
+A nonzero exit means the run failed. The local JSON records the last
+stage, completed checks, numeric GPU facts, kernel hashes and successful
+trial values. It excludes host and user names, serials, addresses,
+command output and paths. Nothing is uploaded. Review the file before
+sharing it. No launcher reads a local result as permission to run.
+
+## Add a chip
+
+1. Get a read-only report. Compare the ID, generation, variant, dies,
+   clusters, USC and HAL with the pinned Mesa tables in
+   `src/asahi/lib/agx_chip.c` and `agx_chip.h`. Use the driver's enabled
+   core masks for the actual bin. Slots per cluster include disabled cores.
+2. Check the instruction encoding, scheduling, VM window, helper page,
+   launch words and barriers against an existing target. If they differ,
+   build a new target before allowing a launch. Keep multi-die chips out.
+   A matching generation alone is insufficient.
+3. For a match, add one exact `CHIP` row with `OPT_IN` and `NO_TEST`.
+   Leave capabilities absent. Add positive and refusal cases in
+   [test-chips.c](../agx-runtime/tests/test-chips.c). Run
+   `make -C agx-runtime TARGET=g13s check check-mock` for each of the four
+   targets, substituting its name. Run `python3 -B -m unittest` too.
+4. Optionally add `TUNE` rows from a measurement on that exact chip.
+   Include the value, `SEED` and a source. Omit missing values. Request
+   one local check using the command above. Keep chip access, individual
+   capabilities and tuning decisions separate.
+
+### Using the chip table from other code
+
+Use [runtime.h](../agx-runtime/include/agx-runtime/runtime.h) and link
+`libagx-runtime.a`. No ggml headers are required. After `ba_open`,
+`ba_get_chip(dev)` returns the detected ID, name, target, generation,
+variant, cluster count, slots per cluster and enabled cores.
+`ba_get_tuning(dev, BA_WORK, 0)` returns a pointer with `value`, `tested`
+and `source`, or NULL. Pass 1 only for an explicit seed trial. In Python
+use `chip_caps.CHIPS["t6030"].setting("WORK", allow_seed=True)` for that
+same trial. Use an exact device identity for tuning. A pack preview is
+only a launcher policy preview.
+
+The [omarchy-mlx license](omarchy-mlx-LICENSE) covers the imported data
+from v0.7.58, under `overlay/mlx/backend/omarchy/`. In `encoder.h`,
+`kBatchWorkCalibration` counts work groups for dense decode, prefill,
+MoE decode and affine-Q4 MoE decode, respectively `WORK`, `PREFILL_WORK`,
+`MOE_WORK` and `MOE_Q4_WORK`. Upstream zeros mean fallback and have no
+row here. `QMM_ROWS` and `QMM_STEP_K` describe the 64-row prefill case in
+`qmm_prefill_select.h`, SG4 on G13G/G13C/G14C and non-SG4 on G16S.
+The original workloads ran through Vulkan. These seeds have no effect on
+ggml plans. Even M2 Pro and M2 Max, which share a pack, have independent
+results. M2 Pro has no seed.
+
+To mark a value tested, review the report and commit it under
+`measurements/chips/`. Edit only that tuning row, replacing `SEED` with
+`TESTED` and the source with the relative report path. Keep the upstream
+provenance in the review. The Python reader checks the report's schema,
+chip, target, successful completion and exact trial value. Run the tests
+and rebuild the runtime, which compiles the table into the library.
+Require separate measurements on the intended workload before choosing
+a performance default.
+
+## Shader arguments and offline checks
+
+The original eight addresses, 128 push bytes, group counts, pack header,
+magic and 256-byte argument stride are unchanged. Bit 31 of the kernel
+mask (`BA_EXTENDED`) tells the loader to copy two more pointers into
+unused slot space. Old runtimes reject that bit. Dynamic 32-bit push
+loads use the current slot's push address with a bounded byte offset.
+Constant loads still use immediate uniform indices. Bindings 8 through
+30 use a separate address table allocated on first use. Pass a zeroed
+`struct ba_extra` with `buffers[binding - BA_MAX_BINDINGS]` filled in
+to `ba_record_extra(dev, kernel, args, &extra, 1)` whenever
+`kernel->mask & BA_EXTRA_MASK` is nonzero. Ordinary recording rejects
+missing addresses. This supports one buffer per binding in set zero.
+Descriptor arrays and larger push blocks remain unsupported.
+
+`python3 -m unittest test_chip_support` runs the same scalar GLSL bodies
+as C++ against the double references. Set `AGX_TEST_COMPILER` to an
+absolute compiler path to include the SPIR-V tests. Repeat with each
+target. CPU arithmetic exercises the algorithms, indexing and packed
+data. It cannot check Mesa code generation, GPU cache visibility,
+the loader or firmware execution.
+
+The offline sweep used 1,645 literal `omarchy_shader` variants from
+omarchy-mlx v0.7.58, `glslc -O --target-env=vulkan1.3` with their
+definitions, then `agx-spirv --views`. The local glslc lacked
+`GL_EXT_bfloat16`, leaving 1,567 SPIR-V modules. Each row below counts
+successful compilations before and after the changes. No successful
+module regressed.
+
+| Target | Base 4fee04e | Updated | Output |
+| --- | ---: | ---: | --- |
+| g13s | 1083 | 1505 | kernel record |
+| g14x | 1083 | 1505 | kernel record |
+| g15s | 1067 | 1434 | kernel record |
+| g16s | 1067 | 1434 | kernel record |
+| G17G | 1091 | 1525 | ISA only |
+| G18G | 1091 | 1520 | ISA only |
+
+For the last two rows, compile the wrapper with `BA_G16` and
+`BA_COMPILE_ONLY=AGX_CHIP_G17G` or `AGX_CHIP_G18G`. The base needed the
+same target selection, Mesa matrix flags and raw binary output added
+for comparison. Never load probe output as a pack.
+
+[The small indexed example](../agx-runtime/tests/general/indexed.comp)
+reproduces the earlier G13S crash in Mesa's `emit_cf_list`. Depending
+on the Mesa build it can also fail with `Unhandled intrinsic store_deref`.
+Matrix lowering creates indexed temporaries after preprocessing. The
+wrapper now lowers them to branches and SSA before code generation.
+With `-DCOLS=16` the example instead tests refusal of a rectangular tile.
+Mesa's `agx_nir_lower_cmat.c` requires square 8 or 16 tiles, and integer
+8-bit products require native GEMM16. Of the original 16 G13S segfaults,
+10 now compile, three rectangular and two integer cases are refused,
+and one large Q4 variant still fails Mesa compilation. Two additional
+rectangular cases that aborted now fail cleanly. The sweep had no signals.
+Other failures include the push-size and type checks, compiler failures
+and scratch or staging restrictions. No checks were relaxed to accept
+unsupported launches.
+
+## M5 and M6 launch work
+
+**Both are refused, including with opt-in.** The G17P encoding profile
+used for M4 Pro is different from the G17G/S/C M5 family. These references
+are relative to the [pinned Mesa](../agx-runtime/mesa.lock) source.
+
+- Check the exact driver contracts in `src/asahi/lib/agx_chip.c`,
+  `agx_params_m5_supported` and `agx_params_g18g_bringup_supported`.
+  Both require USC 3 and currently report HAL 300. T6050 covers both
+  G17S and G17C. Before admitting those chips, extend the current
+  SoC-only policy key to distinguish variants and cluster counts.
+- M5 needs AGX3C code, a cluster-dependent helper lead from
+  `src/asahi/lib/agx3_code_container_core.h`, and the same cluster count
+  in the IOTO loader. Follow `hk_m5_compute_program_generate` and
+  `hk_m5_compute_launch_bind` in `src/asahi/vulkan/hk_cmd_dispatch.c`.
+  Use the M5 native bind and dispatch helpers with the device ordering
+  scope. Match `hk_queue.c` for storage declarations via
+  `DRM_ASAHI_SET_COMPUTE_RESOURCES` and feature-gated visible completion.
+- M6 needs the G18G AGX3D shader transcode in
+  `src/asahi/compiler/agx_compile.h` and `agx3_transcode.c`, the 0x640-byte
+  G18G helper lead and `agx3_g18g_compute_program_generate`. Transcode the
+  IOTO separately with `agx3_transcode_agx3d_ioto`. Follow the G18 path in
+  `hk_cmd_dispatch.c` for G17G native bind, 1D and shared-memory bits,
+  inline strong flags=5 barriers, stream limits and termination.
+  Where the driver advertises G18 resources, merge per-stream maxima
+  and use the local dimensions of the largest thread group for the
+  versioned `drm_asahi_cmd_compute_g18` suffix. See `hk_queue.c` and
+  `include/drm-uapi/asahi_drm.h`.
+- Add distinct target formats in [abi.h](../agx-runtime/include/agx-runtime/abi.h),
+  generate the helper pages and startup kernels in
+  [generator](../agx-runtime/generator/), and add loaders, relocation tests
+  and dispatch templates alongside [compile-agx3.h](../ggml-agx/ggml/compile-agx3.h).
+  Verify VM layout, queue resources, argument replays, barriers and
+  completion in [agx.c](../agx-runtime/src/agx.c) and
+  [runtime.c](../agx-runtime/src/runtime.c). Add build and report tool
+  mappings and mock refusal tests before the first controlled hardware run.
+
 ## Recording a new result
 
 1. Check the pack's encoding and the [runtime requirements](../agx-runtime/README.md).
@@ -366,13 +559,12 @@ Other M3 chips remain refused.
 3. Set the policy for that exact chip and feature separately. Recheck the
    [planner](BUILDING.md#checking-a-fusion), worker logs, CPU accuracy and
    speed before changing defaults. Run `python3 -B -m unittest` and the
-   [runtime checks](../agx-runtime/README.md#checks) for all three targets.
+   [runtime checks](../agx-runtime/README.md#checks) for all four targets.
 
-## Proposed qualification for untested chips
+## Proposed qualification for model features
 
-This is a proposal only. An explicit local check could take the GPU lock,
-run the existing driver and pack self-checks, then exercise each eligible
-algorithm against the separate plan and CPU. Require proof that the intended
+The local check above covers small general shaders. A future model check
+could exercise each eligible algorithm against the separate plan and CPU. Require proof that the intended
 kernel ran. Record only passing features, keyed to the exact chip, GPU
 configuration, driver and ABI, plugin hash and pack hash. Any change or
 missing result would restore conservative defaults. A cached result would

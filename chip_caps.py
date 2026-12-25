@@ -13,6 +13,7 @@ ALGORITHMS = ("VERIFY_FUSE", "VERIFY_FUSE2", "VERIFY_FUSE3", "WEIGHTED8",
 MANUAL_KERNELS = ("FAST_DENSE",)
 FEATURES = ("GPU_DIRECT", "DEFER", "BARRIER", "ELIDE_BARRIERS", "JOIN_CDM", "CACHE",
             "FUSIONS", *ALGORITHMS, "KERNEL_TUNING", *MANUAL_KERNELS)
+REPORT_OPS = ("add", "cast", "reduce", "softmax", "rms_norm", "q4_matmul")
 SETTINGS = ("WORK", "PREFILL_WORK", "MOE_WORK", "MOE_Q4_WORK", "QMM_ROWS", "QMM_STEP_K")
 COVERAGE = {"MODEL": "tested with a model", "NO_MODEL": "tested without a model", "UNTESTED": "untested"}
 
@@ -69,6 +70,7 @@ def verify_report(table, chip, key, value, source):
     report = json.loads((table.parent.parent / source).read_text())
     if (report.get("schema") != 1 or report.get("soc") != chip.soc or report.get("target") != chip.target
             or report.get("result") != "pass" or report.get("stage") != "complete"
+            or report.get("passed") != list(REPORT_OPS)
             or report.get("trials", {}).get(key) != value):
         raise ValueError(f"{source} does not verify {chip.soc} {key}={value}")
 
