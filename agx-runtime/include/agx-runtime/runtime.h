@@ -14,6 +14,24 @@ struct ba_device;
 struct ba_device *ba_open(unsigned code_bytes, unsigned capacity);
 int ba_drm_fd(const struct ba_device *dev);
 int ba_unvalidated(const struct ba_device *dev);
+struct ba_chip_info {
+    const char *name, *target;
+    uint32_t id, generation, variant, clusters, cores_per_cluster, enabled_cores;
+};
+struct ba_chip_info ba_get_chip(const struct ba_device *dev);
+
+enum ba_setting {
+    BA_WORK, BA_PREFILL_WORK, BA_MOE_WORK, BA_MOE_Q4_WORK, BA_QMM_ROWS, BA_QMM_STEP_K
+};
+struct ba_tuning {
+    unsigned value;
+    int tested;
+    const char *source;
+};
+// NULL means no applicable value. A seed always requires explicit consent.
+const struct ba_tuning *ba_get_tuning(const struct ba_device *dev, enum ba_setting setting,
+                                      int allow_seed);
+
 // Eligibility on the opened device. An explicit request is still required
 // for an experimental feature. Protocol and graph checks always apply.
 enum ba_feature {

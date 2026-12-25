@@ -1,6 +1,7 @@
 """Read the same per-SoC policy as the native AGX runtime."""
 from dataclasses import dataclass, field
 from pathlib import Path
+import json
 import re
 
 TABLE = Path(__file__).resolve().parent / "agx-runtime" / "chips.def"
@@ -12,6 +13,7 @@ ALGORITHMS = ("VERIFY_FUSE", "VERIFY_FUSE2", "VERIFY_FUSE3", "WEIGHTED8",
 MANUAL_KERNELS = ("FAST_DENSE",)
 FEATURES = ("GPU_DIRECT", "DEFER", "BARRIER", "ELIDE_BARRIERS", "JOIN_CDM", "CACHE",
             "FUSIONS", *ALGORITHMS, "KERNEL_TUNING", *MANUAL_KERNELS)
+SETTINGS = ("WORK", "PREFILL_WORK", "MOE_WORK", "MOE_Q4_WORK", "QMM_ROWS", "QMM_STEP_K")
 COVERAGE = {"MODEL": "tested with a model", "NO_MODEL": "tested without a model", "UNTESTED": "untested"}
 
 
@@ -30,6 +32,13 @@ class Capability:
     evidence: tuple[Evidence, ...]
 
 
+@dataclass(frozen=True)
+class Tuning:
+    value: int
+    tested: bool
+    source: str
+
+
 @dataclass
 class Chip:
     soc: str
@@ -37,13 +46,31 @@ class Chip:
     target: str
     access: str
     evidence: Evidence
+    generation: int
+    variant: str
+    clusters: int
     features: dict[str, Capability] = field(default_factory=dict)
+    tuning: dict[str, Tuning] = field(default_factory=dict)
+
+    def setting(self, key, *, allow_seed=False):
+        row = self.tuning.get(key)
+        return row if row and (row.tested or allow_seed) else None
 
     def policy(self, feature):
         return self.features[feature].policy
 
     def enabled(self, feature):
         return self.policy(feature) in ("AUTO", "PENDING")
+
+
+def verify_report(table, chip, key, value, source):
+    if not re.fullmatch(r"measurements/chips/[a-zA-Z0-9_-]+[.]json", source):
+        raise ValueError("tested settings need a chip report")
+    report = json.loads((table.parent.parent / source).read_text())
+    if (report.get("schema") != 1 or report.get("soc") != chip.soc or report.get("target") != chip.target
+            or report.get("result") != "pass" or report.get("stage") != "complete"
+            or report.get("trials", {}).get(key) != value):
+        raise ValueError(f"{source} does not verify {chip.soc} {key}={value}")
 
 
 def read_table(path=TABLE):
@@ -61,11 +88,20 @@ def read_table(path=TABLE):
             if m[1] not in evidence and m[2] in COVERAGE:
                 evidence[m[1]] = Evidence(m[2], m[3])
                 continue
-        elif m := re.fullmatch(r"""CHIP\(0x([0-9a-f]{4}), \d+, '\w', \d+, (\w+), """
+        elif m := re.fullmatch(r"""CHIP\(0x([0-9a-f]{4}), (\d+), '(\w)', (\d+), (\w+), """
                                r'(TESTED|OPT_IN), "([^"]+)", (\w+)\)', line):
-            soc, target, access, name, proof = m.groups()
+            soc, gen, variant, clusters, target, access, name, proof = m.groups()
             if soc not in chips and target in targets and proof in evidence:
-                chips[soc] = Chip("t" + soc, name, target, access, evidence[proof])
+                chips[soc] = Chip("t" + soc, name, target, access, evidence[proof],
+                                  int(gen), variant, int(clusters))
+                continue
+        elif m := re.fullmatch(r'TUNE\(0x([0-9a-f]{4}), (\w+), ([1-9]\d*), (SEED|TESTED), "([^"]+)"\)', line):
+            soc, key, value, state, source = m.groups()
+            chip = chips.get(soc)
+            if chip and key in SETTINGS and key not in chip.tuning and int(value) <= 0xffffffff:
+                if state == "TESTED":
+                    verify_report(path, chip, key, int(value), source)
+                chip.tuning[key] = Tuning(int(value), state == "TESTED", source)
                 continue
         elif m := re.fullmatch(r"CAP\(0x([0-9a-f]{4}), (\w+), (AUTO|PENDING|EXPERIMENTAL|OFF), (\w+(?:, \w+)*)\)", line):
             soc, feature, policy, proof = m.groups()
@@ -83,6 +119,8 @@ def read_table(path=TABLE):
     if not chips or "NO_TEST" not in evidence or evidence["NO_TEST"].coverage != "UNTESTED":
         raise ValueError(f"incomplete chip table in {path}")
     for chip in chips.values():
+        if ("QMM_ROWS" in chip.tuning) != ("QMM_STEP_K" in chip.tuning):
+            raise ValueError(f"incomplete QMM tile for {chip.soc}")
         for feature in FEATURES:
             chip.features.setdefault(feature, Capability("OFF", (evidence["NO_TEST"],)))
     return targets, {chip.soc: chip for chip in chips.values()}
@@ -109,6 +147,9 @@ def describe(soc=None):
     if soc:
         c = CHIPS[soc]
         print(f"{c.name} ({c.soc}, {c.target}, {c.access})  {c.evidence}")
+        for key, row in c.tuning.items():
+            state = "tested" if row.tested else "seed, off"
+            print(f"{key:16} {row.value:9}  {state:12}  {row.source}")
         if any(c.policy(f) == "PENDING" for f in FEATURES):
             print("PENDING means enabled for testing, pending validation of this build.")
         for feature in FEATURES:

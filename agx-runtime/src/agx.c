@@ -29,6 +29,7 @@
 
 #define EVIDENCE(...)
 #define CAP(...)
+#define TUNE(...)
 #define CHIP(...)
 #define TARGET(name, magic, header) enum { name##_magic = magic };
 #include "../chips.def"
@@ -93,14 +94,16 @@ static const struct chip {
     uint32_t chip_id, generation, variant, clusters;
     const struct backend *backend;
     int access;
+    const char *name, *target;
 } chips[] = {
 #define TARGET(...)
 #define CHIP(id, generation, variant, clusters, target, access, name, evidence) \
-    {id, generation, variant, clusters, &target, access},
+    {id, generation, variant, clusters, &target, access, name, #target},
 #include "../chips.def"
 #undef CHIP
 #undef TARGET
 #undef CAP
+#undef TUNE
 #undef EVIDENCE
 };
 
@@ -168,14 +171,11 @@ static const struct unsupported_chip_stub unsupported_chip_stubs[] = {
         .todo = "only T6030 with two clusters has an opt-in G15S target",
     },
 
-    /* M5 / M6 and newer (gpu_generation >= 17, HAL >= 300):
-     * No open-source Aurora DRM kernel driver or Mesa Asahi compiler backend yet.
-     * To contribute: requires upstream Linux/Aurora DRM + Mesa compute backend
-     * first, followed by a new target/pack and hardware validation. */
+    /* Mesa can compile M5/M6 shaders. We have no HAL300 launcher. */
     {
         .min_generation = 17,
         .name = "M5+ family (gen >= 17)",
-        .todo = "needs upstream Aurora DRM + Mesa compiler backend support before a target/pack can be added",
+        .todo = "needs a matching loader, command stream and validated target pack (docs/CHIPS.md)",
     },
 };
 
@@ -339,6 +339,14 @@ static void limit(const char *name, uint64_t value)
         printf("%s=%llu bytes (%.2f GiB)\n", name, (unsigned long long)value, value / 1073741824.0);
 }
 
+static unsigned enabled_cores(const struct drm_asahi_params_global *p)
+{
+    unsigned cores = 0;
+    for (unsigned i = 0; i < p->num_clusters_total && i < DRM_ASAHI_MAX_CLUSTERS; ++i)
+        cores += __builtin_popcountll(p->core_masks[i]);
+    return cores;
+}
+
 /* Check the DRM driver before sending any driver-specific ioctl. */
 static int identify(const char *node, struct drm_asahi_params_global *p, int q4)
 {
@@ -371,11 +379,8 @@ static int identify(const char *node, struct drm_asahi_params_global *p, int q4)
         perror("ASAHI_GET_PARAMS");
         goto fail;
     }
-    unsigned cores = 0;
-    for (unsigned i = 0; i < p->num_clusters_total && i < DRM_ASAHI_MAX_CLUSTERS; ++i)
-        cores += __builtin_popcountll(p->core_masks[i]);
     printf("driver=%s chip=0x%x gpu=G%u%c cores=%u usc=%u hal=%u page=%ld\n",
-           name, p->chip_id, p->gpu_generation, (char)p->gpu_variant, cores,
+           name, p->chip_id, p->gpu_generation, (char)p->gpu_variant, enabled_cores(p),
            p->usc_generation, p->gpu_hal_generation, sysconf(_SC_PAGESIZE));
     printf("drm_version=%d.%d.%d features=0x%016llx\n",
            version.version_major, version.version_minor, version.version_patchlevel,
@@ -625,6 +630,9 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
         fprintf(stderr, "AGX G15S untested, %s compute launch (kernel feature bit 47 %s)\n",
                 b->g15_hal200_launch ? "HAL200" : "legacy",
                 b->g15_hal200_launch ? "set" : "clear");
+    ctx->name = chip->name;
+    ctx->target = chip->target;
+    ctx->enabled_cores = enabled_cores(&p);
     ctx->chip_id = p.chip_id;
     ctx->gpu_generation = p.gpu_generation;
     ctx->gpu_variant = p.gpu_variant;

@@ -143,6 +143,15 @@ static void check_policies(void)
 {
     struct ba_device *dev = ba_open(256, 2);
     assert(dev && ba_feature_policy(dev, BA_FEATURE_COUNT) == BA_OFF);
+    assert(ba_get_chip(dev).id == MOCK_CHIP);
+    assert(!ba_get_tuning(dev, BA_WORK, 0));
+    const struct ba_tuning *seed = ba_get_tuning(dev, BA_WORK, 1);
+#ifdef BA_G14X
+    assert(!seed); // M2 Pro must not inherit M2 Max
+#else
+    assert(seed && !seed->tested && strstr(seed->source, "omarchy-mlx"));
+    assert(seed->value == (MOCK_CHIP == 0x6000 ? 10000 : 15000));
+#endif
     for (unsigned f = 0; f < BA_FEATURE_COUNT; ++f) {
         enum ba_policy expected = BA_OFF;
 #ifdef BA_G13
@@ -166,6 +175,9 @@ static void check_policies(void)
         dev = ba_open(256, 2);
         assert(dev && ba_feature_policy(dev, BA_KERNEL_TUNING) == BA_EXPERIMENTAL);
         assert(ba_feature_policy(dev, BA_FAST_DENSE) == BA_OFF);
+        const unsigned budgets[] = {35000, 80000, 8000};
+        assert(ba_get_tuning(dev, BA_WORK, 1)->value == budgets[i]);
+        assert(!ba_get_tuning(dev, BA_WORK, 0));
         ba_close(dev);
     }
 #endif

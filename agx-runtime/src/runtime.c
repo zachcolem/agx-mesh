@@ -33,6 +33,41 @@ int ba_unvalidated(const struct ba_device *dev)
     return dev->ctx->chip_unvalidated;
 }
 
+struct ba_chip_info ba_get_chip(const struct ba_device *dev)
+{
+    const struct agx *c = dev->ctx;
+    return (struct ba_chip_info){c->name, c->target, c->chip_id, c->gpu_generation, c->gpu_variant,
+                                c->num_clusters, c->num_cores_per_cluster, c->enabled_cores};
+}
+
+const struct ba_tuning *ba_get_tuning(const struct ba_device *dev, enum ba_setting setting,
+                                      int allow_seed)
+{
+    enum { SEED, TESTED };
+    static const struct {
+        unsigned id;
+        enum ba_setting setting;
+        struct ba_tuning tuning;
+    } entries[] = {
+#define TARGET(...)
+#define CHIP(...)
+#define EVIDENCE(...)
+#define CAP(...)
+#define TUNE(id, key, value, state, source) {id, BA_##key, {value, state, source}},
+#include "../chips.def"
+#undef TUNE
+#undef CAP
+#undef EVIDENCE
+#undef CHIP
+#undef TARGET
+    };
+    for (size_t i = 0; i < sizeof(entries) / sizeof(*entries); ++i)
+        if (dev && entries[i].id == dev->ctx->chip_id && entries[i].setting == setting &&
+            (allow_seed || entries[i].tuning.tested))
+            return &entries[i].tuning;
+    return NULL;
+}
+
 static void load_policies(struct ba_device *dev)
 {
     // calloc leaves every feature off. Trust only the chip ID returned by
@@ -40,9 +75,11 @@ static void load_policies(struct ba_device *dev)
 #define TARGET(...)
 #define CHIP(...)
 #define EVIDENCE(...)
+#define TUNE(...)
 #define CAP(id, feature, mode, ...) \
     if (dev->ctx->chip_id == (id)) dev->policy[BA_##feature] = BA_##mode;
 #include "../chips.def"
+#undef TUNE
 #undef CAP
 #undef EVIDENCE
 #undef CHIP

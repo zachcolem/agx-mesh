@@ -286,7 +286,10 @@ int main(void)
 
     /* 1. Tested chips open without AGX_ALLOW_UNVALIDATED and skip self-check. */
     reset_mock(0x6000, 13, 'S', 2, DRM_ASAHI_GPU_HAL_LEGACY, 2, 8, FAULT_NONE);
+    mock.params.core_masks[0] = 0x7f;
+    mock.params.core_masks[1] = 0xff;
     struct agx *ctx = agx_open(path);
+    assert(ctx && ctx->enabled_cores == 15 && !strcmp(ctx->target, "g13s") && !strcmp(ctx->name, "M1 Pro"));
     assert(ctx && !ctx->chip_unvalidated && mock.submits == 0);
     agx_close(ctx);
 
@@ -409,6 +412,8 @@ int main(void)
         uint32_t chip_id, gen, var, usc, hal, clusters, cores;
         const char *expect_hint;
     } refused[] = {
+        {0x6050, 17, 'S', 3, DRM_ASAHI_GPU_HAL_300, 2, 10, "M5+ family"},
+        {0x8152, 18, 'G', 3, DRM_ASAHI_GPU_HAL_300, 1, 10, "M5+ family"},
         {0x6000, 13, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 8, "expected usc=2"},
         {0x6040, 16, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, "incompatible Aurora ABI"},
         {0x6022, 14, 'D', 2, DRM_ASAHI_GPU_HAL_LEGACY, 8, 10, "M2 Ultra"},

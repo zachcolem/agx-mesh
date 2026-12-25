@@ -36,6 +36,8 @@ struct agx {
     uint32_t vm, queue, fence[AGX_FENCE_SLOTS], cmd_flags; /* private DRM fd owns syncobjs */
     int has_vm_status, vm_error;
     int chip_unvalidated;
+    const char *name, *target;
+    unsigned enabled_cores;
     uint32_t chip_id, gpu_generation, gpu_variant, num_clusters, num_cores_per_cluster;
     unsigned live[AGX_FENCE_SLOTS];
     void *data;
