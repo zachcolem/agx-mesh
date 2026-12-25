@@ -36,6 +36,7 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -130,6 +131,7 @@ struct MockDev {
     long fail_enqueue_at = -1;      // this enqueue call (0-based) is refused
     unsigned stale_launches = 0;    // a doorbell line read stays cached this many launches
     unsigned land_late_us = 0;      // part of comm_copy reaches memory after comm_mark
+    unsigned first_copy_us = 0;     // the layer before the first comm_copy takes this long
 
     // Observations.
     std::atomic<long> enqueues{0}, checks{0}, launches{0}, wait_limit{0}, wait_dead{0}, stale_hits{0}, max_outstanding{0};
@@ -185,6 +187,8 @@ struct MockDev {
             for (uint64_t va : a.buffers)
                 assert((va & 3) == 0);
         if (l.name == "comm_copy" || l.name == "comm_copy_c") {
+            if (first_copy_us)
+                usleep(std::exchange(first_copy_us, 0));
             assert(lanes >= count && lanes < (size_t)count + 32);
             const uint32_t *src = (const uint32_t *)resolve(a.buffers[0], (size_t)count * 4);
             uint32_t *dst = (uint32_t *)resolve(a.buffers[1], (size_t)count * 4);
@@ -1564,6 +1568,27 @@ static void test_late_landing()
            (unsigned long)p.counters(0).late);
 }
 
+// Host-path reductions first, then a layer slower than the landing limit: until
+// the GPU marks its first slot, no later reduction may read as marked.
+static void test_slow_first_layer()
+{
+    for (size_t host_first : {0, 1, 3}) {
+        Pair p;
+        ba_direct_params prm = test_params();
+        prm.land_timeout_ms = 100; // the mark timeout is far longer
+        for (int i = 0; i < 2; ++i)
+            p.r[i].dev.first_copy_us = 300000;
+        assert(p.up(prm, prm));
+        std::vector<Op> script(12, Op{GGML_TYPE_F32, 4096});
+        for (size_t i = 0; i < host_first; ++i)
+            script[i].type = GGML_TYPE_F16;
+        Result res[2];
+        run_both(p, script, RunOpts{}, res);
+        expect_clean(p, script, prm, res);
+    }
+    printf("ok a slow first layer after host-path reductions is waited for\n");
+}
+
 // prepare then free and nothing else: what comm.cpp does when the peer did
 // not offer direct mode. The link must still work in pool mode afterwards.
 static void test_prepare_free()
@@ -2244,6 +2269,7 @@ int main()
     test_mixed("mixed 16 KiB ring 3 check", prm);
 
     test_late_landing();
+    test_slow_first_layer();
     test_stale_lines();
     test_spin_limit();
     test_heartbeat(true);

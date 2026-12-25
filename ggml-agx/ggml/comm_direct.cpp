@@ -1345,9 +1345,11 @@ void *ba_comm_direct_prepare_params(ggml_backend_t backend, int rank, int xdma_f
 
     memset(c->ring, 0, total);
     std::fill_n((uint32_t *)c->ring, (size_t)p.ring_slots * p.slot_bytes / 4, (uint32_t)BD_EMPTY);
-    // Half a turn away from every tag in use: neither marked nor rung.
+    // Doorbells start half a turn away from every tag in use, so none has rung.
+    // The mark is compared by order, so it starts just before the first tag:
+    // half a turn away, every reduction after the first would read as marked.
     const uint32_t idle = tag_of(c->seq_of(0)) + 0x80000000u;
-    c->ctrl[BD_C_OUT_SEQ] = idle;
+    c->ctrl[BD_C_OUT_SEQ] = tag_of(c->seq_of(0)) - 1;
     c->ctrl[BD_C_HOT] = 1;
     for (size_t i = 0; i < (size_t)p.bell_sets * BD_BELL_SET_BYTES / 4; ++i)
         c->bells[i] = idle;
