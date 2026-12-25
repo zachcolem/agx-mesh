@@ -114,8 +114,9 @@ The pass rule was fixed before measuring: the release must be within the combine
 
 Follow the [hardware guide](HARDWARE.md) for obtaining the model shards,
 setting up the Thunderbolt link and addresses, and starting the processes in
-order. `--cpus` is optional; check `nproc` first because the ranges below
-require a 10-core CPU (8-core M1 Pros only have CPUs `0-7`).
+order. The published speeds need the `--cpus` options: without them two M1 Pros
+ran the six prompts at 32 tokens/s instead of 39. Check `nproc` first because
+the ranges below require a 10-core CPU (8-core M1 Pros only have CPUs `0-7`).
 
 | Process | Additional launcher arguments |
 | --- | --- |

@@ -253,13 +253,23 @@ MODEL=/path/to/first-shard.gguf
 ./mesh.py client --hosts $HOSTS --model "$MODEL"
 ```
 
+**On a 10-core M1 Pro, keep each process on the fast CPU cores.** Two of them ran our six Qwen4 prompts at 39 tokens/s with these options and 32 without. CPUs 0 and 1 are the slow cores. Add the option after `rank` or `client`:
+
+| Process | Option |
+| --- | --- |
+| Worker 0 (shares Mac A with the coordinator) | `--cpus 6-9` |
+| Worker 1 | `--cpus 2-9` |
+| Coordinator | `--cpus 2-5` |
+
+Check that `nproc` prints 10 first. An 8-core M1 Pro has only CPUs 0 to 7, and we have not measured which ranges suit it or other chips. Leave the option out there, or adjust it to that Mac's fast cores.
+
 The model is divided equally by default. To give a Mac with more memory a bigger share, add `--split` with one number per host, such as `--split 2 3`.
 
 The default worker port is 50055. Rank 0 also listens on the private link at the worker port plus 1,000 (51055 by default) during communicator setup. Check both ports before starting. Start every worker before the client; if the direct BoltLink link fails to initialize, the client exits instead of falling back to TCP. Every worker except the first caches its share of the model on disk (in our test with two Macs, about 18 GB for Qwen4). Set `XDG_CACHE_HOME` to a directory with enough free space if `$HOME/.cache` is small or to isolate a run.
 
 The coordinator serves the HTTP API only on loopback port 8095. Check `curl --noproxy '*' -fsS http://127.0.0.1:8095/health` and inspect the worker logs for one AGX rank per Mac, a successful direct link handshake and completed reductions during generation. Device enumeration is insufficient. If the backend falls back to host staging, record that distinction.
 
-For a 10-core M1 Pro (`nproc` = 10), optional `--cpus` values were `6-9` on rank 0, `2-9` on the other rank and `2-5` on the client. Check `nproc` first; 8-core M1 Pros only have CPUs `0-7`, so omit `--cpus` or adjust the ranges. The client and all workers must agree on rank order and RPC port. The client uses the fork's compiled Qwen4 catch-up optimization. No external preload is needed.
+The client and all workers must agree on rank order and RPC port. The client uses the fork's compiled Qwen4 catch-up optimization. No external preload is needed.
 
 Stop the coordinator first with Ctrl-C, then the workers. If a peer exits unexpectedly, stop the other processes and restart every worker before the coordinator. Do not reuse an errored registered transfer. Compare runs using [the timing protocol](BENCHMARKS.md).
 
