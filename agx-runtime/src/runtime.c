@@ -16,6 +16,7 @@ struct ba_device {
     uint8_t *arena, *usc, *args;
     uint32_t *stream;
     void *scratch;
+    struct ba_extra *extra;
 };
 
 static size_t pages(size_t n)
@@ -103,6 +104,8 @@ void ba_close(struct ba_device *dev)
         return;
     if (dev->ctx)
         agx_drain(dev->ctx);
+    if (dev->extra)
+        munmap(dev->extra, pages(dev->capacity * sizeof(*dev->extra)));
     if (dev->scratch)
         munmap(dev->scratch, BA_SCRATCH_BYTES);
     if (dev->arena)
@@ -224,10 +227,17 @@ int ba_free(struct ba_device *dev, void *ptr, uint64_t va, size_t bytes, uint32_
 
 int ba_upload(struct ba_device *dev, struct ba_kernel *k, const void *code)
 {
-    if (!code || k->magic != BA_MAGIC || k->mask >> BA_MAX_BINDINGS || k->code_size == 0 ||
+    if (!code || k->magic != BA_MAGIC || !k->code_size ||
+        ((k->mask & BA_EXTRA_MASK) && !(k->mask & BA_EXTENDED)) ||
         k->code_size > BA_CODE_LIMIT || k->launch_words != BA_DISPATCH_WORDS ||
         k->code_size > dev->code_size - dev->code_cursor)
         return -1;
+    if ((k->mask & BA_EXTRA_MASK) && !dev->extra) {
+        dev->extra = agx_map_bo(dev->ctx, BA_EXTRA_VA, pages(dev->capacity * sizeof(*dev->extra)),
+                                DRM_ASAHI_BIND_READ);
+        if (!dev->extra)
+            return -1;
+    }
 #ifdef BA_AGX3
     if (k->code_patch != dev->code_cursor || k->arg_offset > BA_USC_BYTES - 8 ||
         k->launch[2] != (uint32_t)(BA_GRID_VA >> 6))
@@ -362,7 +372,8 @@ int ba_drain(struct ba_device *dev)
     return agx_drain(dev->ctx);
 }
 
-int ba_record_ex(struct ba_device *dev, const struct ba_kernel *k, const struct ba_args *a, int keep_barrier)
+int ba_record_extra(struct ba_device *dev, const struct ba_kernel *k, const struct ba_args *a,
+                    const struct ba_extra *extra, int keep_barrier)
 {
     if (dev->count >= dev->capacity || k->launch_words != BA_DISPATCH_WORDS)
         return -1;
@@ -377,6 +388,13 @@ int ba_record_ex(struct ba_device *dev, const struct ba_kernel *k, const struct 
     for (unsigned i = 0; i < BA_MAX_BINDINGS; ++i)
         if ((k->mask & (1u << i)) && !a->buffers[i])
             return -1;
+    if (k->mask & BA_EXTRA_MASK) {
+        if (!(k->mask & BA_EXTENDED) || !extra || !dev->extra)
+            return -1;
+        for (unsigned i = 0; i < BA_EXTRA_BINDINGS; ++i)
+            if ((k->mask & (1u << (i + BA_MAX_BINDINGS))) && !extra->buffers[i])
+                return -1;
+    }
     const unsigned nwords = (keep_barrier || dev->control) ? k->launch_words : k->launch_words - 1;
     unsigned slot = dev->count;
     uint32_t *d = dev->stream + dev->words;
@@ -423,11 +441,29 @@ int ba_record_ex(struct ba_device *dev, const struct ba_kernel *k, const struct 
         memcpy(usc + 8 * j, &desc, 8);
     }
 #endif
-    memcpy(dev->args + slot * 256, a, sizeof(*a));
+    uint8_t *dst = dev->args + slot * 256;
+    if (k->mask & BA_EXTENDED) {
+        struct ba_extended_slot ext = {
+            .args = *a,
+            .push_va = BA_ARGS_VA + slot * 256 + offsetof(struct ba_args, push),
+        };
+        if (k->mask & BA_EXTRA_MASK) {
+            dev->extra[slot] = *extra;
+            ext.extra_va = BA_EXTRA_VA + slot * sizeof(*extra);
+        }
+        memcpy(dst, &ext, sizeof(ext));
+    } else {
+        memcpy(dst, a, sizeof(*a));
+    }
     memcpy(d + nwords, k->end_words, BA_END_WORDS * 4);
     ++dev->count;
     dev->words += nwords;
     return 0;
+}
+
+int ba_record_ex(struct ba_device *dev, const struct ba_kernel *k, const struct ba_args *a, int keep_barrier)
+{
+    return ba_record_extra(dev, k, a, NULL, keep_barrier);
 }
 
 int ba_record(struct ba_device *dev, const struct ba_kernel *k, const struct ba_args *a)

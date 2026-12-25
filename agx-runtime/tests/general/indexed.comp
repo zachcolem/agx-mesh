@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: MIT
+// Minimal regression for a dynamically indexed cooperative accumulator.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 32) in;
+layout(binding = 0, std430) buffer Output { float result[]; };
+layout(push_constant) uniform Args { uint which; } p;
+#ifndef COLS
+#define COLS 8
+#endif
+#define MAT coopmat<float, gl_ScopeSubgroup, 8, COLS, gl_MatrixUseAccumulator>
+void main() {
+    MAT tiles[2];
+    tiles[0] = MAT(1.0);
+    tiles[1] = MAT(2.0);
+    coopMatStore(tiles[p.which], result, 0, COLS, gl_CooperativeMatrixLayoutRowMajor);
+}

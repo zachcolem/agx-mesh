@@ -21,6 +21,7 @@ static struct backend target = {.magic = BA_MAGIC, .usc_base = BA_BASE};
 #endif
 static struct agx ctx = {.backend = &target, .chip_id = MOCK_CHIP, .max_commands = AGX_MAX_COMMANDS};
 static uint8_t *code, *grid, *args;
+static struct ba_extra *extra_table;
 static uint32_t *stream;
 static unsigned submits, scratches, releases;
 static size_t submitted_bytes;
@@ -49,6 +50,9 @@ void *agx_map_owned(struct agx *device, uint64_t va, size_t bytes, uint32_t acce
         break;
     case BA_ARGS_VA:
         args = p;
+        break;
+    case BA_EXTRA_VA:
+        extra_table = p;
         break;
     case BA_STREAM_VA:
         stream = p;
@@ -137,6 +141,40 @@ int agx_drain(struct agx *device)
 void ba_mock_chip(uint32_t id)
 {
     ctx.chip_id = id;
+}
+
+static void check_extra(struct ba_kernel k)
+{
+    struct ba_device *dev = ba_open(256, 2);
+    assert(dev);
+#ifdef BA_AGX3
+    k.code_patch = 0;
+#else
+    uint32_t entry = BA_PROGRAM_VA - USC_BASE;
+    memcpy(k.usc + k.code_patch, &entry, 4);
+#endif
+    k.mask = (1u << 8) | (1u << 30);
+    assert(ba_upload(dev, &k, "kernel1") < 0);
+    k.mask |= BA_EXTENDED;
+    assert(!ba_upload(dev, &k, "kernel1"));
+    struct ba_args a = {.push = {3, 17}, .groups = {1, 1, 1}};
+    struct ba_extra extra = {.buffers = {BA_BUFFERS_VA}};
+    assert(!ba_begin(dev, 1));
+    assert(ba_record(dev, &k, &a) < 0);
+    assert(ba_record_extra(dev, &k, &a, &extra, 1) < 0);
+    assert(!ba_stream_words(dev));
+    extra.buffers[22] = BA_BUFFERS_VA + 64;
+    assert(!ba_record_extra(dev, &k, &a, &extra, 1));
+    struct ba_extended_slot slot;
+    memcpy(&slot, args + 256, sizeof(slot));
+    assert(slot.push_va == BA_ARGS_VA + 256 + offsetof(struct ba_args, push));
+    assert(slot.extra_va == BA_EXTRA_VA + sizeof(extra));
+    assert(!memcmp(&slot.args, &a, sizeof(a)) && !memcmp(&extra_table[1], &extra, sizeof(extra)));
+    k.mask = BA_EXTENDED;
+    assert(!ba_begin(dev, 0) && !ba_record(dev, &k, &a));
+    memcpy(&slot, args, sizeof(slot));
+    assert(!slot.extra_va && slot.push_va == BA_ARGS_VA + offsetof(struct ba_args, push));
+    ba_close(dev);
 }
 
 static void check_policies(void)
@@ -289,6 +327,7 @@ static void test_launch(int hal200)
     assert(word == (uint64_t)last << 20 && !memcmp(args + last * 256, &a, sizeof(a)));
     assert(ba_record(dev, &k, &a) < 0);
     ba_close(dev);
+    check_extra(k);
 }
 
 int main(void)
@@ -371,6 +410,7 @@ int main(void)
     target.magic = 0x1300ab01u;
     assert(ba_open(256, 2) == NULL);
     target.magic = BA_MAGIC;
+    check_extra(kernel);
     puts("PASS native G16S command encoding, replay and buffer lifecycle (mock GPU)");
     return 0;
 }
@@ -470,6 +510,7 @@ int main(void)
     ba_close(dev);
     ctx.chip_unvalidated = 0;
     assert(!unsetenv("GGML_AGX_BARRIER") && !unsetenv("GGML_AGX_JOIN_CDM"));
+    check_extra(kernel);
     puts("PASS native G14X command encoding, replay and buffer lifecycle (mock GPU)");
     return 0;
 }
@@ -694,6 +735,7 @@ int main(void)
     check_join(kernel, a);
     check_elide(kernel, a);
     check_unvalidated(kernel, a);
+    check_extra(kernel);
     puts("PASS native ggml command encoding, replay, reset and buffer lifecycle (mock GPU)");
     return 0;
 }

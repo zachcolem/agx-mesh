@@ -40,7 +40,7 @@ static void emit_agx3(const struct agx_shader_part *part, unsigned mask, const u
                           .launch_words = BA_DISPATCH_WORDS};
     struct agx3_ioto_uniform_range range = {
         .start_halfs = AGX_ABI_AGX3_PRECOMP_ARG_HALFS,
-        .size_halfs = sizeof(struct ba_args) / 2,
+        .size_halfs = info->push_count - AGX_ABI_AGX3_PRECOMP_ARG_HALFS,
         .address = BA_ARGS_VA,
     };
     struct agx_ioto_load_relocation reloc = {0};

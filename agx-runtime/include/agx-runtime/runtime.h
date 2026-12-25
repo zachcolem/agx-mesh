@@ -52,6 +52,10 @@ int ba_upload(struct ba_device *dev, struct ba_kernel *kernel, const void *code)
 int ba_record(struct ba_device *dev, const struct ba_kernel *kernel, const struct ba_args *args);
 int ba_record_ex(struct ba_device *dev, const struct ba_kernel *kernel, const struct ba_args *args,
                  int keep_barrier);
+// Only required when kernel->mask & BA_EXTRA_MASK. Missing bindings fail
+// before any stream is changed. Like ba_args, extra is copied at record time.
+int ba_record_extra(struct ba_device *dev, const struct ba_kernel *kernel, const struct ba_args *args,
+                    const struct ba_extra *extra, int keep_barrier);
 unsigned ba_stream_words(const struct ba_device *dev);
 int ba_prepare_scratch(struct ba_device *dev);
 int ba_run(struct ba_device *dev);
