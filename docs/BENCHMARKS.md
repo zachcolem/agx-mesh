@@ -33,6 +33,32 @@ Two Macs, no drafting, one long prompt, 1,024 or more generated tokens per reply
 | Qwen3.6-35B-A3B Q8_0 | 36.3 | 3 |
 | Llama 3.3 70B Q4_K_M | 5.4 | 2 |
 
+### Opt-in `--fast-dense` on two M1 Pros (Muse Glimmer 1.5 30B Q4_K_M)
+
+On two 10-core 32 GB M1 Pros (pinned `llama.cpp c0422e38`, `boltlink a8e96d74`, kernel pack `1022c20305208106…`, plugin `cf18619373a5ea92…`), passing `--fast-dense` to `mesh.py rank` enables an opt-in M1 Pro dense kernel and fusion bundle using deferred GPU-direct submission (at most one GPU wait per job). Default launches without `--fast-dense` do not enable it.
+
+Measured in an A B B A pair comparison (`c9d6a67` baseline vs this release with `--fast-dense`), **no drafting**, greedy decoding, **512-token replies**, equal 2-way split, CPU pinning (`6-9` / `2-9` / `2-5`, passed explicitly via `--cpus`), cooling both Macs to `<= 60 °C` before every arm and prompt:
+
+| Workload (no drafting, 512-token replies) | Baseline (`c9d6a67`) | `--fast-dense` | Change |
+| --- | ---: | ---: | ---: |
+| Six varied prompts, overall decode (tok/s) | 10.17 | **15.81** | **+55.5%** |
+| 1,583-token prompt, decode (tok/s) | 10.26 | **15.59** | **+52.0%** |
+| 1,583-token prompt, prefill (tok/s) | 53.3 | **84.2** | **+57.9%** |
+| 1,583-token prompt, time to first token (s) | 29.7 | **18.8** | **-36.7%** |
+
+- **Per-prompt decode (tok/s, baseline → `--fast-dense`):** `how-to` `10.14 → 15.79`, `code` `10.14 → 15.80`, `story` `10.14 → 15.80`, `explainer` `10.14 → 15.80`, `advice` `10.14 → 15.79`, `maths` `10.18 → 15.86`, `1,583-token prompt` `10.26 → 15.59`. Arm-to-arm drift was `0.00%` on baseline and `-0.12%` on `--fast-dense`.
+- **Output agreement:** **6 of 7 replies** were byte-for-byte identical between baseline and `--fast-dense` (including the 1,583-token prompt). On `maths`, the two builds diverged at one near-tie (`"v2_max"` vs `"vmax"`) after about 1,590 characters; each build repeated its own reply identically across both arms.
+- **Switches-off control:** running the same plugin without `--fast-dense` matched `c9d6a67` on **7 of 7 replies** (`10.23 tok/s` varied-6, `10.32 tok/s` long decode, `53.4 tok/s` prefill, `29.7 s` first token).
+- **Temperatures and test-script limit (`95 °C`):** `agx-mesh` itself does **not** monitor temperature and has no thermal limit. Our test script watches the Macs' temperature sensors and stops a run at `95 °C`; we have not tested what happens past that point. All 512-token replies stayed below `95 °C` (`87.9–88.2 °C` / `87.2 °C` peak with `--fast-dense`; `90.6–90.9 °C` / `89.7–90.1 °C` without it). Under automatic fan control, a **1,024-token** reply starting from `<= 60 °C` reached our test script's `95 °C` stop on both builds (zero kernel faults): the baseline on a short prompt at about token 720 (`95.1 °C`), and `--fast-dense` on the 1,583-token prompt after 950 tokens (holding `15.58 tok/s` until `96.0 °C` / `95.9 °C`). The two 1,024-token runs used different prompts, so they are not a direct comparison; that thermal limit is why the matched comparison uses 512-token replies. Read-only sensor checks during a Qwen4 run showed why the Macs heat up this much: under automatic fan control, both fans sat at `0 rpm` when idle around `55 °C` and were still at `0 rpm` after about two minutes above `65 °C` (peaking at `83 °C`); both Macs' fans did come on within about four minutes of load starting, targeting about `2,300` and `2,500 rpm` out of a maximum of about `5,800–6,200 rpm`, so the fans start late and slowly.
+- **Accuracy (Muse Glimmer 1.5 30B `Q4_K_M`, `--fast-dense`, 2,040 scored positions vs CPU FP32 reference, same pass rule as [Accuracy](#accuracy)):**
+
+| Model (`--fast-dense`) | Batch | KL, `--fast-dense` | KL, stock | Same top token, `--fast-dense` | Stock |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Muse Glimmer 1.5 30B Q4_K_M | 512 | 0.002108 ± 0.000089 | 0.005702 ± 0.000184 | 98.04% | 97.06% |
+| Muse Glimmer 1.5 30B Q4_K_M | 1 | 0.002108 ± 0.000089 | 0.002126 ± 0.000090 | 98.04% | 97.99% |
+
+- **Not tested with `--fast-dense`:** other Apple Silicon chips (`--fast-dense` is M1 Pro only and opt-in), long multi-turn conversations, `Q8_0` or any dense model other than Muse `Q4_K_M`, and unequal `--split` ratios. Only Muse `Q4_K_M` on two 10-core M1 Pros with equal split has been measured.
+
 ## One Mac on macOS
 
 Linking two Macs only pays off if it beats what one of them does alone, so we booted the same M1 Pros into macOS and ran the same prompts with software anyone can install. Same six prompts, 1,024 tokens each, greedy. Tokens per second:

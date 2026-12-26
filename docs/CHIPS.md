@@ -126,9 +126,13 @@ off by default and none belongs to a profile, so a run that omits
 environment variables as before (note that GPU-direct wait shaders in
 this build use a shorter ~1.2–1.5 s single-wait budget even without
 `--fast-dense`; see [Fixed 2-second GPU fence timeout](KNOWN-ISSUES.md#fixed-2-second-gpu-fence-timeout)).
-The new kernel switches have run on M1 Pro only, and no benchmark or
-accuracy measurement for them is published here yet. Treat each as
-opt-in and compare its output with the CPU.
+The new kernel switches apply to M1 Pro (`t6000`, `g13s`) only. Outside
+the measured `--fast-dense` Muse `Q4_K_M` configuration below, every
+individual switch (`Q36_TURBO`, `DFLASH_TURBO`, `ID_Q8_FAST`,
+`ID_Q4K_V3`, `TILE_Q4_0`, `FAST_PREFILL`, `DEQUANT_GEMM`, `ATTN_BATCH`,
+`SOLO3`, `DENSE_FUSE`, `Q4K_V3` and `FAST_Q56K`) is **experimental**:
+no speed claim is made for individual switches, and you should compare
+output against the CPU before relying on them.
 
 ### Fast dense bundle (`--fast-dense`)
 
@@ -139,6 +143,24 @@ The option stays off by default. The launcher rejects `--fast-dense` on
 every other chip (M1, M1 Max, M2, M2 Pro, M2 Max, M3 Pro, M4, M4 Pro
 and M4 Max) and on `--profile qwen4`. On `rank`, omitting `--profile`
 with `--fast-dense` selects `--profile generic`.
+
+`--fast-dense` can be launched with `Q8_0` or other dense models on
+`--profile generic`, **but only Muse Glimmer 1.5 30B `Q4_K_M` on two
+10-core M1 Pros (equal split, 512-token replies, no drafting) has been
+checked for speed and accuracy**; see [Opt-in `--fast-dense` on two M1
+Pros](BENCHMARKS.md#opt-in---fast-dense-on-two-m1-pros-muse-glimmer-15-30b-q4_k_m).
+Other chips, `Q8_0` with `--fast-dense`, other dense models, long
+conversations and unequal splits have not been tested. `agx-mesh`
+itself does not monitor heat and has no temperature limit; our test
+script stops runs at 95 °C, and we have not tested past that point.
+Under the Macs' automatic fan control (where the fans start late and
+slowly — staying at 0 rpm idle around 55 °C and even after about two
+minutes above 65 °C up to 83 °C, before both Macs' fans came on within
+about four minutes at roughly 2,300 and 2,500 rpm out of ~5,800–6,200
+rpm), a 1,024-token Muse reply reached our test script's 95 °C stop on
+both builds: the baseline on a short prompt at about token 720, and
+`--fast-dense` on the 1,583-token prompt after 950 tokens (different
+prompts, so not a direct comparison).
 
 - **`rank --fast-dense` (GPU-direct active):** sets `PLAN_CACHE=1`,
   `BARRIER=0x174`, `JOIN_CDM=1`, `ELIDE_BARRIERS=1`, `CACHE=1`,
@@ -156,12 +178,13 @@ with `--fast-dense` selects `--profile generic`.
   `GGML_AGX_DISABLE_FUSIONS=1`, and any `--tune NAME=VALUE` (or empty
   `NAME=` to unset) overrides individual switches cleanly.
 
-### Individual `--tune` switches
+### Individual `--tune` switches (experimental)
 
-The kernel switches follow the `FAST_DENSE` policy. M1, M1 Max and M2
-share the `g13s` pack but cannot select these kernels, even through the
-environment, and no other target has them. On M1 Pro the launcher
-passes on only what `--fast-dense` or `--tune` names:
+All individual switches below are **experimental**, off by default, and
+carry no published speed claim. They follow the `FAST_DENSE` policy:
+M1, M1 Max and M2 share the `g13s` pack but cannot select these kernels,
+even through the environment, and no other target has them. On M1 Pro
+the launcher passes on only what `--fast-dense` or `--tune` names:
 
 | `--tune` name | Values | Selects |
 | --- | --- | --- |

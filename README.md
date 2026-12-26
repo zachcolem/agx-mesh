@@ -6,7 +6,7 @@
 
 Using Linux instead of macOS can have two main benefits: one is increased available RAM by trimming the install, and the other is allowing DMA over Thunderbolt 4 which macOS [does not support](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt).
 
-On two 32 GB M1 Pros, `Qwen4-35B-A3B` runs at **40 tokens/s** across six different prompts (34 to 52 depending on the prompt). Stock llama.cpp on the same two Macs manages 19 tok/s at its best setting. With this project, two linked Macs can also run files too big for one, such as `Qwen3.6-35B-A3B` at Q8 (36.9 GB), at 36 tok/s.
+On two 32 GB M1 Pros, `Qwen4-35B-A3B` runs at **40 tokens/s** across six different prompts (34 to 52 depending on the prompt). Stock llama.cpp on the same two Macs manages 19 tok/s at its best setting. With the opt-in `--fast-dense` option on the same pair, `Muse Glimmer 1.5 30B` (`Q4_K_M`, 512-token replies, no drafting) rises from **10.2 to 15.8 tokens/s** and prompt processing from **53 to 84 tokens/s**. With this project, two linked Macs can also run files too big for one, such as `Qwen3.6-35B-A3B` at Q8 (36.9 GB), at 36 tok/s.
 
 Accuracy was checked against a CPU run on six model files and is level with stock or better on all of them. [Method, all numbers, the comparison with macOS and how to repeat them](docs/BENCHMARKS.md).
 

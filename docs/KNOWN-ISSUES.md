@@ -41,14 +41,41 @@ In GPU-direct mode, the GPU wait shader's single-wait poll budget was shortened 
 
 Greedy output hashes can differ between stock llama.cpp and this backend, with the number of Macs, and between MTP on and MTP off. Different kernel widths (width-1 decode vs width-4 verify) and cross-rank reductions accumulate floating-point sums in different orders, so small rounding differences can flip the top token at a near-tie and diverge the rest of a greedy reply even when token probabilities closely match.
 
-## Tuning and driver compatibility
+## Tuning, fusion matchers and driver compatibility
 
-The published settings were measured on Qwen4-35B-A3B with M1 Pros.
-Other models use [the generic profile](HARDWARE.md#choosing-model-settings)
-without MTP. Workers start before the coordinator and cannot inspect its GGUF,
-so pass `--profile generic` on each worker for those models. Some kernels
-require particular tensor layouts. A different graph can take a slower path
-or need operations the backend does not implement.
+The published Qwen4 settings were measured on Qwen4-35B-A3B with M1 Pros;
+the opt-in `--fast-dense` bundle was measured only on Muse Glimmer 1.5 30B
+`Q4_K_M` with two 10-core M1 Pros (512-token replies, no drafting, equal
+split). Other dense models and `Q8_0` can be started with `--fast-dense`,
+but have not been checked with it. Other models without `--fast-dense` use
+[the generic profile](HARDWARE.md#choosing-model-settings) without MTP.
+Workers start before the coordinator and cannot inspect its GGUF, so pass
+`--profile generic` on each worker for those models. Some kernels require
+particular tensor layouts. A different graph can take a slower path or
+need operations the backend does not implement.
+
+`agx-mesh` does not monitor temperature and has no built-in thermal
+limit. Our test script watches the Macs' sensors and stops a run at
+95 °C; we have not tested what happens past that point. Under the Macs'
+automatic fan control, both fans stayed at 0 rpm when idle around 55 °C
+and after about two minutes above 65 °C (peaking at 83 °C during a
+Qwen4 run); both Macs' fans came on within about four minutes of load
+starting, targeting about 2,300 and 2,500 rpm out of a maximum of about
+5,800–6,200 rpm. Because the fans start late and slowly, a 1,024-token
+Muse reply reached our test script's 95 °C stop on both builds: the
+baseline on a short prompt at about token 720, and `--fast-dense` on
+the 1,583-token prompt after 950 tokens (the two runs used different
+prompts, so they are not a direct comparison).
+
+Earlier release `c9d6a67` contained a view-chain guard gap in the fused
+MoE router matcher (`vf2_router` in `ggml-agx/ggml/verify-fuse.h` line
+624), reachable for batches up to 16 tokens under `--profile qwen4` (or
+explicit `FUSIONS` + `KERNEL_TUNING` with `VERIFY_FUSE2=1`). Inspecting
+the pinned `llama.cpp` (`c0422e38`, `llama-graph.cpp`) confirmed that
+`ggml_argsort_top_k` builds a direct single-step `VIEW(ARGSORT)`, so no
+graph from a real model is known to trigger it. This release adds
+chained-view, shape and alignment guards across the fusion matchers so
+non-matching graphs fall back to separate ops.
 
 The build still pins llama.cpp, BoltLink, Mesa and the driver headers.
 [Updating these inputs](BUILDING.md#updating-mesa-or-the-driver-headers)
