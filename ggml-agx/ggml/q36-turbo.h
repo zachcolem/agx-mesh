@@ -71,6 +71,7 @@ static bool q36_gdn_conv_norm(Plan &p, const ggml_cgraph *g, int &j)
         return false;
     const int64_t n_tokens = qkv_t->ne[0], conv_channels = state_in->ne[1];
     if (n_tokens < 1 || n_tokens > 1024 || conv_channels < 384 || conv_channels % 128 != 0 ||
+        conv_channels > int64_t(UINT32_MAX / uint64_t(3 + n_tokens)) ||
         qkv_t->ne[1] != conv_channels || cat->ne[0] != 3 + n_tokens || cat->ne[1] != conv_channels ||
         qkv_t->nb[1] != 4 || qkv_t->nb[0] != size_t(conv_channels) * 4)
         return false;
@@ -83,7 +84,7 @@ static bool q36_gdn_conv_norm(Plan &p, const ggml_cgraph *g, int &j)
         ggml_nelements(cpy) != 3 * conv_channels)
         return false;
     Tensor cpy_view = cpy->src[0];
-    if (!cpy_view || cpy_view->op != GGML_OP_VIEW || cpy_view->view_src != cat ||
+    if (!cpy_view || cpy_view->op != GGML_OP_VIEW || cpy_view->src[0] != cat || cpy_view->view_src != cat ||
         cpy_view->type != GGML_TYPE_F32 || cpy_view->view_offs != size_t(n_tokens) * 4 ||
         cpy_view->ne[0] != 3 || cpy_view->ne[1] != conv_channels || cpy_view->ne[2] != 1 || cpy_view->ne[3] != 1 ||
         cpy_view->nb[0] != 4 || cpy_view->nb[1] != cat->nb[1])
@@ -109,7 +110,8 @@ static bool q36_gdn_conv_norm(Plan &p, const ggml_cgraph *g, int &j)
         return false;
     Tensor silu = g->nodes[j_silu];
     if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv ||
-        !df_hidden(g, j_silu, 3) || !q36_f32_contig(silu) || !ggml_are_same_shape(silu, conv))
+        !df_hidden(g, j_silu, 3) || !q36_f32_contig(silu) || !ggml_are_same_shape(silu, conv) ||
+        ggml_nelements(silu) > UINT32_MAX)
         return false;
 
     const int j_qrms = vf_next_compute(g, j_silu, 3);
@@ -138,7 +140,7 @@ static bool q36_gdn_conv_norm(Plan &p, const ggml_cgraph *g, int &j)
 
     Tensor qv = qrms->src[0], kv = krms->src[0];
     if (!qv || !kv || qv->op != GGML_OP_VIEW || kv->op != GGML_OP_VIEW ||
-        qv->view_src != silu || kv->view_src != silu ||
+        qv->src[0] != silu || kv->src[0] != silu || qv->view_src != silu || kv->view_src != silu ||
         qv->type != GGML_TYPE_F32 || kv->type != GGML_TYPE_F32 ||
         qv->ne[0] != 128 || kv->ne[0] != 128 || qv->ne[1] != kv->ne[1] ||
         qv->ne[2] != n_tokens || kv->ne[2] != n_tokens || qv->ne[3] != 1 || kv->ne[3] != 1 ||
@@ -164,8 +166,8 @@ static bool q36_gdn_conv_norm(Plan &p, const ggml_cgraph *g, int &j)
     bool found_v = false;
     for (int i = j_kscale + 1; i < g->n_nodes && i <= j_kscale + 4; ++i) {
         Tensor vv = g->nodes[i];
-        if (vv->op == GGML_OP_VIEW && vv->view_src == silu &&
-            vv->view_offs == size_t(2 * H_k) * 128 * 4 &&
+        if (vv->op == GGML_OP_VIEW && vv->src[0] == silu && vv->view_src == silu &&
+            vv->type == GGML_TYPE_F32 && vv->view_offs == size_t(2 * H_k) * 128 * 4 &&
             vv->ne[0] == 128 && vv->ne[1] == H_v && vv->ne[2] == n_tokens && vv->ne[3] == 1 &&
             vv->nb[0] == 4 && vv->nb[1] == 512 && vv->nb[2] == size_t(conv_channels) * 4) {
             found_v = true;
@@ -255,18 +257,19 @@ static bool q36_gdn_ba_q8(Plan &p, const ggml_cgraph *g, int &j)
                               ? add->src[1]
                               : nullptr);
         const int j_r = r ? vf_find_node(g, r, j + 1, j_add - 1) : -1;
-        if (j_r < 0 || !df_hidden(g, j_r, 1) || r->view_offs != 0 || ggml_nelements(r) != n)
+        if (j_r < 0 || !df_hidden(g, j_r, 1) || !q36_f32_contig(r) || r->view_offs != 0 || ggml_nelements(r) != n)
             return false;
         a_in = r;
     }
     Tensor dt = (add->src[0] == a_in) ? add->src[1] : ((add->src[1] == a_in) ? add->src[0] : nullptr);
-    if (!dt || !q36_f32_contig(dt) || ggml_nelements(dt) != n || sp->src[0] != add || sp->src[1])
+    if (!dt || add->src[2] || !q36_f32_contig(dt) || !ggml_are_same_shape(dt, a_in) ||
+        sp->src[0] != add || sp->src[1])
         return false;
     Tensor ssm_a = (mul->src[0] == sp) ? mul->src[1] : ((mul->src[1] == sp) ? mul->src[0] : nullptr);
-    if (!ssm_a || !q36_f32_contig(ssm_a) || ggml_nelements(ssm_a) != n)
+    if (!ssm_a || mul->src[2] || !q36_f32_contig(ssm_a) || !ggml_are_same_shape(ssm_a, sp))
         return false;
     if (!q36_f32_contig(add) || !q36_f32_contig(sp) || !q36_f32_contig(mul) ||
-        ggml_nelements(add) != n || ggml_nelements(sp) != n || ggml_nelements(mul) != n)
+        !ggml_are_same_shape(add, a_in) || !ggml_are_same_shape(sp, add) || !ggml_are_same_shape(mul, sp))
         return false;
 
     Tensor wb = mb->src[0];
@@ -278,11 +281,11 @@ static bool q36_gdn_ba_q8(Plan &p, const ggml_cgraph *g, int &j)
     if (sig->src[0] != mb) {
         Tensor r = sig->src[0];
         const int j_r = (r && r->op == GGML_OP_RESHAPE && r->src[0] == mb) ? vf_find_node(g, r, j_mb + 1, j_sig - 1) : -1;
-        if (j_r < 0 || !df_hidden(g, j_r, 1) || r->view_offs != 0 || ggml_nelements(r) != n)
+        if (j_r < 0 || !df_hidden(g, j_r, 1) || !q36_f32_contig(r) || r->view_offs != 0 || ggml_nelements(r) != n)
             return false;
         b_in = r;
     }
-    if (sig->src[0] != b_in || sig->src[1] || !q36_f32_contig(sig) || ggml_nelements(sig) != n)
+    if (sig->src[0] != b_in || sig->src[1] || !q36_f32_contig(sig) || !ggml_are_same_shape(sig, b_in))
         return false;
 
     const u64 awa = p.addr(wa), ax = p.addr(x), awb = p.addr(wb);
@@ -309,19 +312,22 @@ static bool q36_gdn_direct(Plan &p, const ggml_cgraph *g, int &j)
 {
     Tensor t = g->nodes[j];
     if (t->op != GGML_OP_GATED_DELTA_NET || t->type != GGML_TYPE_F32 || t->src[6] ||
-        t->op_params[0] != 1 || !ggml_is_contiguous(t))
+        t->op_params[0] != 1 || !ggml_is_contiguous(t) || ggml_nelements(t) > UINT32_MAX)
         return false;
     Tensor a = t->src[0], b = t->src[1], c = t->src[2], gv = t->src[3], beta = t->src[4], s = t->src[5];
     if (!a || !b || !c || !gv || !beta || !s)
         return false;
-    const u32 k = u32(a->ne[0]), n = u32(a->ne[1]), h = u32(c->ne[1]), tokens = u32(c->ne[2]), seq = u32(c->ne[3]);
-    if (k != 128 || !n || !a->ne[3] || gv->ne[0] != 1 || c->ne[0] != k || !ggml_are_same_shape(a, b) ||
-        !ggml_are_same_stride(gv, beta) || !ggml_is_contiguous(s) || a->ne[3] != seq || h % n != 0)
+    if (a->ne[0] != 128 || a->ne[1] <= 0 || a->ne[2] <= 0 || a->ne[3] <= 0 ||
+        c->ne[0] != 128 || c->ne[1] <= 0 || c->ne[2] != a->ne[2] || c->ne[3] != a->ne[3] ||
+        gv->ne[0] != 1 || beta->ne[0] != 1 || !ggml_are_same_shape(a, b) ||
+        !ggml_are_same_stride(gv, beta) || !ggml_is_contiguous(s) || c->ne[1] % a->ne[1] != 0)
         return false;
+    const u32 k = u32(a->ne[0]), n = u32(a->ne[1]), h = u32(c->ne[1]), tokens = u32(c->ne[2]), seq = u32(c->ne[3]);
     for (Tensor x : {a, b, c, gv, beta, s})
         if (x->type != GGML_TYPE_F32 || x->nb[0] != 4)
             return false;
-    if ((a->nb[1] | a->nb[2] | a->nb[3] | b->nb[1] | b->nb[2] | b->nb[3]) % 16 != 0)
+    if ((a->nb[1] | a->nb[2] | a->nb[3] | b->nb[1] | b->nb[2] | b->nb[3]) % 16 != 0 ||
+        (c->nb[1] | c->nb[2] | c->nb[3] | beta->nb[1] | beta->nb[2] | beta->nb[3]) % 4 != 0)
         return false;
 
     const int j_cpy = vf_next_compute(g, j, 6);
@@ -336,7 +342,7 @@ static bool q36_gdn_direct(Plan &p, const ggml_cgraph *g, int &j)
     if (!ns || ns->op != GGML_OP_VIEW || ns->view_src != t || ns->type != GGML_TYPE_F32 ||
         (ns->flags & GGML_TENSOR_FLAG_OUTPUT) || (t->flags & GGML_TENSOR_FLAG_OUTPUT) ||
         !ggml_is_contiguous(ns) || ns->view_offs != s_off_bytes ||
-        ggml_nelements(ns) != state_elems || ggml_nelements(cpy) != state_elems)
+        ggml_nelements(s) != state_elems || ggml_nelements(ns) != state_elems || ggml_nelements(cpy) != state_elems)
         return false;
     int ns_refs = 0;
     for (int i = j + 1; i < g->n_nodes; ++i) {
@@ -490,8 +496,12 @@ static bool q36_attn_gate(Plan &p, const ggml_cgraph *g, int &j)
         c->nb[0] != 2 || !ggml_are_same_shape(b, c) || b->ne[0] != 256 || !ggml_is_contiguous(t) ||
         (m && (m->type != GGML_TYPE_F16 || m->ne[0] < b->ne[1] || m->ne[1] < a->ne[1] || !ggml_is_contiguous(m))))
         return false;
+    if (a->ne[1] <= 0 || a->ne[2] <= 0 || a->ne[3] <= 0 || ggml_nelements(a) > UINT32_MAX)
+        return false;
     const u32 n_tokens = u32(a->ne[1]), n_head = u32(a->ne[2]), n_seq = u32(a->ne[3]);
     const int64_t flat_elems = int64_t(256) * n_head * n_tokens * n_seq;
+    if (flat_elems > UINT32_MAX || ggml_nelements(t) != flat_elems)
+        return false;
 
     // Expected pattern: FLASH_ATTN_EXT -> [RESHAPE attn_pregate] -> [VIEW gate_view] -> CONT -> SIGMOID -> MUL
     const int j_cont = vf_next_compute(g, j, 4);
@@ -505,6 +515,7 @@ static bool q36_attn_gate(Plan &p, const ggml_cgraph *g, int &j)
     if (!gv || gv->op != GGML_OP_VIEW || gv->type != GGML_TYPE_F32 ||
         gv->ne[0] != 256 || gv->ne[1] != n_head || gv->ne[2] != n_tokens || gv->ne[3] != n_seq ||
         gv->nb[0] != 4 || gv->nb[1] % 4 != 0 || gv->nb[2] % 4 != 0 ||
+        gv->nb[1] / 4 > UINT32_MAX || gv->nb[2] / 4 > UINT32_MAX ||
         (n_seq > 1 && gv->nb[3] != size_t(n_tokens) * gv->nb[2]))
         return false;
     const int j_gv = vf_find_node(g, gv, j + 1, j_cont - 1);
@@ -520,12 +531,13 @@ static bool q36_attn_gate(Plan &p, const ggml_cgraph *g, int &j)
     Tensor sig = g->nodes[j_sig], mul = g->nodes[j_mul];
     if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
         sig->src[0] != cont || sig->src[1] || !df_hidden(g, j_sig, 1) || !q36_f32_contig(sig) ||
+        !ggml_are_same_shape(sig, cont) ||
         mul->op != GGML_OP_MUL || mul->src[2] || !vf_computed(mul) || !q36_f32_contig(mul) ||
         ggml_nelements(mul) != flat_elems)
         return false;
 
     Tensor att_in = (mul->src[0] == sig) ? mul->src[1] : ((mul->src[1] == sig) ? mul->src[0] : nullptr);
-    if (!att_in)
+    if (!att_in || !ggml_are_same_shape(att_in, sig) || !ggml_are_same_shape(mul, att_in))
         return false;
     if (att_in != t) {
         const int j_ar = (att_in->op == GGML_OP_RESHAPE && att_in->src[0] == t && att_in->view_offs == 0 &&
@@ -705,12 +717,17 @@ static bool q36_id_mmr_gu(Plan &p, const ggml_cgraph *g, int &j)
     if (!((gate == n0 && up == n1) || (gate == n1 && up == n0)))
         return false;
     Tensor wg = gate->src[0], wu = up->src[0], x = gate->src[1], ids = gate->src[2];
-    if (!wg || !wu || !x || !ids || up->src[1] != x || up->src[2] != ids || gate->src[3] || up->src[3] ||
+    if (!wg || !wu || !x || !ids || up->src[1] != x || up->src[2] != ids ||
+        gate->src[3] || up->src[3] || glu->src[2] ||
         wg->type != wu->type || (wg->type != GGML_TYPE_Q4_K && wg->type != GGML_TYPE_Q8_0) ||
-        x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || glu->type != GGML_TYPE_F32 ||
+        x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+        wg->ne[0] <= 0 || wg->ne[1] <= 0 || wg->ne[2] <= 0 ||
         wg->ne[0] != wu->ne[0] || wg->ne[1] != wu->ne[1] || wg->ne[2] != wu->ne[2] ||
-        wg->ne[3] != 1 || wu->ne[3] != 1 || x->ne[3] != 1 || ids->ne[0] != 8 ||
+        wg->ne[3] != 1 || wu->ne[3] != 1 || x->ne[0] != wg->ne[0] || x->ne[2] != ids->ne[1] || x->ne[3] != 1 ||
+        ids->ne[0] != 8 || ids->ne[1] < 32 || ids->ne[1] > 1024 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
         (x->ne[1] != 1 && x->ne[1] != ids->ne[0]) ||
+        glu->ne[0] != wg->ne[1] || glu->ne[1] != ids->ne[0] || glu->ne[2] != ids->ne[1] || glu->ne[3] != 1 ||
         !ggml_is_contiguous(wg) || !ggml_is_contiguous(wu) || !ggml_is_contiguous(x) ||
         !ggml_is_contiguous(glu) || ids->nb[0] != 4 || ids->nb[1] % 4 != 0 ||
         (wg->view_offs | wu->view_offs | x->view_offs | ids->view_offs | glu->view_offs) % 16 != 0)

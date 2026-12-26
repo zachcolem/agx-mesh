@@ -441,7 +441,7 @@ static void test_dispatch()
     for (const char *s : {
              "gdn128_direct", "q36_gdn_conv_norm", "q36_gdn_ba_q8",
              "mv_q8_silumul", "q36_shared_gate_add_rms_mul", "q36_add_rms_mul_2048",
-             "attn256_gate", "merge256_gate",
+             "attn256_gate", "merge256_gate", "vf2_router",
              "id_mmr_q4k_16x8", "id_mmr_gu_q4k_8x8", "id_mmr_q8_32x8", "id_mmr_gu_q8_16x8"})
         dev.shaders[s] = ba_kernel{};
 
@@ -524,6 +524,120 @@ static void test_dispatch()
                 assert(j == 2 && p.steps.size() == 1);
                 assert(p.steps[0].kernel == &dev.shaders["q36_add_rms_mul_2048"]);
                 assert(p.steps[0].args.groups[0] == u32(tokens));
+            }
+        }
+    }
+
+    // (c) q36_gdn_conv_norm: positive control + chained-VIEW alias negative tests on silu and cat.
+    // mode 0: valid direct views (must fuse when turbo=1)
+    // mode 1: chained VIEW on silu (silu -> full_v -> vv + external consumer of full_v) (must NOT fuse)
+    // mode 2: chained VIEW on cat (cat -> cat_alias -> cpy_view + external consumer of cat_alias) (must NOT fuse)
+    // mode 3: non-F32 vv view on silu (must NOT fuse)
+    for (int mode : {0, 1, 2, 3}) {
+        const int64_t C = 512, H_k = 1, H_v = 2, T = 4;
+        ggml_tensor *state_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, C); alloc(state_in);
+        ggml_tensor *qkv_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T); alloc(qkv_raw);
+        ggml_tensor *qkv_t = ggml_transpose(ctx, qkv_raw);
+        ggml_tensor *cat = ggml_concat(ctx, state_in, qkv_t, 0); alloc(cat);
+        ggml_tensor *cat_alias = (mode == 2) ? ggml_view_2d(ctx, cat, 3 + T, C, cat->nb[1], 0) : nullptr;
+        ggml_tensor *cpy_view = ggml_view_2d(ctx, mode == 2 ? cat_alias : cat, 3, C, cat->nb[1], size_t(T) * 4);
+        ggml_tensor *state_out = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, C); alloc(state_out);
+        ggml_tensor *cpy = ggml_cpy(ctx, cpy_view, state_out);
+        ggml_tensor *kernel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C); alloc(kernel);
+        ggml_tensor *conv = ggml_ssm_conv(ctx, cat, kernel); alloc(conv);
+        ggml_tensor *silu = ggml_silu(ctx, conv); alloc(silu);
+        ggml_tensor *qv = ggml_view_3d(ctx, silu, 128, H_k, T, 512, size_t(C) * 4, 0);
+        ggml_tensor *qrms = ggml_rms_norm(ctx, qv, 1e-6f); alloc(qrms);
+        ggml_tensor *qscale = ggml_scale(ctx, qrms, 0.0883883476f); alloc(qscale);
+        ggml_tensor *kv = ggml_view_3d(ctx, silu, 128, H_k, T, 512, size_t(C) * 4, size_t(H_k) * 128 * 4);
+        ggml_tensor *krms = ggml_rms_norm(ctx, kv, 1e-6f); alloc(krms);
+        ggml_tensor *kscale = ggml_scale(ctx, krms, 0.0883883476f); alloc(kscale);
+        ggml_tensor *full_v = (mode == 1) ? ggml_view_2d(ctx, silu, C, T, size_t(C) * 4, 0) : nullptr;
+        ggml_tensor *vv = ggml_view_3d(ctx, mode == 1 ? full_v : silu, 128, H_v, T, 512, size_t(C) * 4,
+                                       size_t(2 * H_k) * 128 * 4);
+        if (mode == 3)
+            vv->type = GGML_TYPE_F16;
+        ggml_tensor *ext = nullptr;
+        if (mode == 1) {
+            ext = ggml_dup(ctx, full_v);
+            alloc(ext);
+        } else if (mode == 2) {
+            ext = ggml_dup(ctx, cat_alias);
+            alloc(ext);
+        }
+
+        ggml_cgraph *g = ggml_new_graph_custom(ctx, 128, false);
+        ggml_build_forward_expand(g, cpy);
+        ggml_build_forward_expand(g, qscale);
+        ggml_build_forward_expand(g, kscale);
+        ggml_build_forward_expand(g, vv);
+        if (ext)
+            ggml_build_forward_expand(g, ext);
+        for (int i = 0; i < g->n_nodes; ++i)
+            g->nodes[i]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+
+        int j = 0;
+        while (j < g->n_nodes && g->nodes[j] != cat) ++j;
+        assert(j < g->n_nodes);
+        const int start = j;
+        Plan p;
+        p.dev = &dev;
+        const bool fused = q36_turbo_fuse(p, g, j);
+        if (mode == 0) {
+            assert(fused == turbo);
+            if (turbo) {
+                assert(p.steps.size() == 1 && p.steps[0].kernel == &dev.shaders["q36_gdn_conv_norm"]);
+                assert(g->nodes[j] == kscale);
+            }
+        } else {
+            assert(!fused && p.steps.empty() && j == start);
+        }
+    }
+
+    // (d) vf2_router ARGSORT positive control + chained-VIEW alias negative test on sort.
+    // A chained VIEW (sort -> sort_full -> ids_in + external consumer of sort_full) leaves
+    // columns [slots..n) of sort unwritten if fused, so vf2_router must reject it.
+    for (int64_t tokens : {int64_t(4), int64_t(32)}) {
+        if (tokens > 16 && !turbo)
+            continue;
+        for (bool chained : {false, true}) {
+            const int64_t n = 64, slots = 8;
+            ggml_tensor *logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, tokens); alloc(logits);
+            ggml_tensor *sm = ggml_soft_max(ctx, logits); alloc(sm);
+            ggml_tensor *probs_in = ggml_reshape_3d(ctx, sm, 1, n, tokens);
+            ggml_tensor *sort = ggml_argsort(ctx, sm, GGML_SORT_ORDER_DESC); alloc(sort);
+            ggml_tensor *sort_full = chained ? ggml_view_2d(ctx, sort, n, tokens, sort->nb[1], 0) : nullptr;
+            ggml_tensor *ids_in = ggml_view_2d(ctx, chained ? sort_full : sort, slots, tokens, sort->nb[1], 0);
+            ggml_tensor *rows = ggml_get_rows(ctx, probs_in, ids_in); alloc(rows);
+            ggml_tensor *shaped = ggml_reshape_2d(ctx, rows, slots, tokens);
+            ggml_tensor *sum = ggml_sum_rows(ctx, shaped); alloc(sum);
+            ggml_tensor *clamp = ggml_clamp(ctx, sum, 1e-6f, 1.f); alloc(clamp);
+            ggml_tensor *div = ggml_div(ctx, shaped, clamp); alloc(div);
+            ggml_tensor *ext = nullptr;
+            if (chained) {
+                ggml_tensor *dst_full = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n, tokens); alloc(dst_full);
+                ext = ggml_cpy(ctx, sort_full, dst_full);
+            }
+
+            ggml_cgraph *g = ggml_new_graph_custom(ctx, 128, false);
+            ggml_build_forward_expand(g, div);
+            if (ext)
+                ggml_build_forward_expand(g, ext);
+            for (int i = 0; i < g->n_nodes; ++i)
+                g->nodes[i]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+
+            int j = 0;
+            while (j < g->n_nodes && g->nodes[j] != sm) ++j;
+            assert(j < g->n_nodes);
+            const int start = j;
+            Plan p;
+            p.dev = &dev;
+            const bool fused = vf2_router(p, g, j);
+            if (!chained) {
+                assert(fused && p.steps.size() == 1 && p.steps[0].kernel == &dev.shaders["vf2_router"]);
+                assert(g->nodes[j] == div);
+            } else {
+                assert(!fused && p.steps.empty() && j == start);
             }
         }
     }

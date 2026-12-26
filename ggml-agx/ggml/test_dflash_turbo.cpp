@@ -914,6 +914,101 @@ static void test_dispatch()
         assert(!fused && p.steps.empty());
     }
 
+    // (c4) Negative tests for dt_match_conv_part_b (and Part A residual checks):
+    // Strided tap1_view (nb[0] != 4), non-F32 tap1_view/tap0_view, mismatched values0 shape,
+    // and non-contiguous blocks/coeffs must all be rejected.
+    {
+        const int64_t H = 64, G = 4, NG = H / G, T = 4;
+        auto run_part_b_case = [&](int mode) {
+            ggml_cgraph *g = ggml_new_graph_custom(ctx, 128, false);
+            ggml_tensor *hidden = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T); alloc(hidden);
+            ggml_tensor *wa = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, G, NG, 2, T); alloc(wa);
+            ggml_tensor *blocks = ggml_reshape_3d(ctx, hidden, H, T, 1);
+            ggml_tensor *v0 = (mode == 3) ? ggml_reshape_2d(ctx, blocks, H / 2, T * 2)
+                                          : ggml_reshape_2d(ctx, blocks, H, T);
+            ggml_tensor *tap0_v = ggml_view_4d(ctx, wa, G, NG, 1, T, wa->nb[1], wa->nb[2], wa->nb[3], 0);
+            ggml_tensor *w0c = ggml_cont(ctx, tap0_v); alloc(w0c);
+            ggml_tensor *w0_2d = ggml_reshape_2d(ctx, w0c, H, T);
+            ggml_tensor *t0 = (mode == 3) ? ggml_mul(ctx, ggml_reshape_2d(ctx, w0c, H / 2, T * 2), v0)
+                                          : ggml_mul(ctx, w0_2d, v0);
+            alloc(t0);
+            ggml_tensor *tap1_v = ggml_view_4d(ctx, wa, G, NG, 1, T, wa->nb[1], wa->nb[2], wa->nb[3], wa->nb[2]);
+            ggml_tensor *w1c = ggml_cont(ctx, tap1_v); alloc(w1c);
+            ggml_tensor *w1_2d = ggml_reshape_2d(ctx, w1c, H, T);
+            ggml_tensor *prev = ggml_view_3d(ctx, blocks, H, T - 1, 1, blocks->nb[1], blocks->nb[2], 0);
+            ggml_tensor *pad = ggml_pad_ext(ctx, prev, 0, 0, 1, 0, 0, 0, 0, 0); alloc(pad);
+            ggml_tensor *v1 = ggml_reshape_2d(ctx, pad, H, T);
+            ggml_tensor *t1 = ggml_mul(ctx, w1_2d, v1); alloc(t1);
+            ggml_tensor *out = (mode == 3) ? ggml_add(ctx, ggml_reshape_2d(ctx, t0, H, T), t1)
+                                           : ggml_add(ctx, t0, t1);
+            alloc(out);
+            if (mode == 1)
+                tap1_v->nb[0] = 8; // strided dim-0 on tap1_view
+            else if (mode == 2)
+                tap1_v->type = GGML_TYPE_F16; // non-F32 tap1_view
+            else if (mode == 4) {
+                blocks->nb[1] *= 2; // non-contiguous blocks
+                blocks->nb[2] *= 2;
+                blocks->nb[3] *= 2;
+                prev->nb[1] = blocks->nb[1];
+                prev->nb[2] = blocks->nb[2];
+            } else if (mode == 5) {
+                v0->ne[0] = H / 2;
+                v0->ne[1] = T * 2;
+            }
+            ggml_build_forward_expand(g, out);
+            for (int i = 0; i < g->n_nodes; ++i) g->nodes[i]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+            int j = 0;
+            while (j < g->n_nodes && g->nodes[j] != t0) ++j;
+            assert(j < g->n_nodes);
+            Plan p; p.dev = &dev;
+            const bool fused = dflash_turbo_fuse(p, g, j);
+            if (mode == 0) {
+                assert(fused == turbo);
+                if (turbo)
+                    assert(p.steps.size() == 1 && p.steps[0].kernel == &dev.shaders["dflash2_conv_apply"]);
+            } else {
+                assert(!fused && p.steps.empty());
+            }
+        };
+        for (int mode = 0; mode <= 5; ++mode)
+            run_part_b_case(mode);
+
+        // Part A residual negative checks: non-contiguous coeffs and non-F32 tap0_view (n[6]).
+        for (int mode : {1, 2}) {
+            ggml_cgraph *g = ggml_new_graph_custom(ctx, 128, false);
+            ggml_tensor *dyn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4 * NG, T); alloc(dyn);
+            ggml_tensor *base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, 2, 2); alloc(base);
+            ggml_tensor *coeffs = ggml_reshape_4d(ctx, dyn, NG, 2, 2, T);
+            ggml_tensor *cs = ggml_view_3d(ctx, coeffs, NG, 2, T, coeffs->nb[1], coeffs->nb[3], 0);
+            if (mode == 1) {
+                coeffs->nb[1] *= 2;
+                coeffs->nb[2] *= 2;
+                coeffs->nb[3] *= 2;
+                cs->nb[1] = coeffs->nb[1];
+                cs->nb[2] = coeffs->nb[3];
+            }
+            ggml_tensor *ca = ggml_cont(ctx, cs); alloc(ca);
+            ca = ggml_reshape_4d(ctx, ca, 1, NG, 2, T);
+            ca = ggml_repeat_4d(ctx, ca, G, NG, 2, T); alloc(ca);
+            ggml_tensor *bs = ggml_reshape_4d(ctx, ggml_view_1d(ctx, base, H * 2, 0), G, NG, 2, 1);
+            ggml_tensor *wa = ggml_add(ctx, ca, bs); alloc(wa);
+            ggml_tensor *tap0_v = ggml_view_4d(ctx, wa, G, NG, 1, T, wa->nb[1], wa->nb[2], wa->nb[3], 0);
+            if (mode == 2)
+                tap0_v->type = GGML_TYPE_F16;
+            ggml_tensor *w0c = ggml_cont(ctx, tap0_v); alloc(w0c);
+            ggml_tensor *w0_2d = ggml_reshape_2d(ctx, w0c, H, T);
+            ggml_build_forward_expand(g, w0_2d);
+            for (int i = 0; i < g->n_nodes; ++i) g->nodes[i]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+            int j = 0;
+            while (j < g->n_nodes && g->nodes[j]->op != GGML_OP_CONT) ++j;
+            assert(j < g->n_nodes);
+            Plan p; p.dev = &dev;
+            const bool fused = dflash_turbo_fuse(p, g, j);
+            assert(!fused && p.steps.empty());
+        }
+    }
+
     // (d) dflash_norm_rope (NEOX & NORMAL)
     for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
         ggml_cgraph *g = ggml_new_graph_custom(ctx, 64, false);

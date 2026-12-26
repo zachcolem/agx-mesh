@@ -2510,10 +2510,13 @@ bool Plan::node(Tensor t)
             }
         }
         // solo3_attn.comp reads the query, keys, values and masks as vectors of
-        // four and folds four keys per step: every stride and the key count
-        // must be a multiple of four elements. One decode token only.
+        // four and folds four keys per step: every stride, base address, and the
+        // key count must be a multiple of four elements. One decode token only.
         bool quads = dev && dev->experiments() && (solo3() & S3_ATTN) && k == 128 && n == 1 && b->ne[1] % 4 == 0 &&
-                     (!m || m->ne[0] % 4 == 0);
+                     (!m || m->ne[0] % 4 == 0) &&
+                     (args.buffers[0] | args.buffers[4]) % 16 == 0 &&
+                     (args.buffers[1] | args.buffers[2]) % 8 == 0 &&
+                     (!m || args.buffers[3] % 8 == 0);
         for (Tensor x : {a, b, c})
             for (int i = 1; i < GGML_MAX_DIMS; ++i)
                 quads = quads && x->nb[i] % (4 * ggml_type_size(x->type)) == 0;
@@ -3025,12 +3028,18 @@ static bool expert_gu_q4k_v3(Plan &p, const ggml_cgraph *graph, int &j)
     if (!((gate == n0 && up == n1) || (gate == n1 && up == n0)))
         return false;
     Tensor wg = gate->src[0], wu = up->src[0], x = gate->src[1], ids = gate->src[2];
-    if (!wg || !wu || !x || !ids || up->src[1] != x || up->src[2] != ids || gate->src[3] || up->src[3] ||
+    if (!wg || !wu || !x || !ids || up->src[1] != x || up->src[2] != ids ||
+        gate->src[3] || up->src[3] || glu->src[2] ||
         wg->type != GGML_TYPE_Q4_K || wu->type != GGML_TYPE_Q4_K || x->type != GGML_TYPE_F32 ||
         ids->type != GGML_TYPE_I32 || gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
-        glu->type != GGML_TYPE_F32 || wg->ne[0] != wu->ne[0] || wg->ne[1] != wu->ne[1] ||
-        wg->ne[2] != wu->ne[2] || wg->ne[3] != 1 || wu->ne[3] != 1 || x->ne[3] != 1 || ids->ne[0] != 8 ||
+        glu->type != GGML_TYPE_F32 ||
+        wg->ne[0] <= 0 || wg->ne[1] <= 0 || wg->ne[2] <= 0 || ids->ne[1] <= 0 ||
+        wg->ne[0] != wu->ne[0] || wg->ne[1] != wu->ne[1] || wg->ne[2] != wu->ne[2] ||
+        wg->ne[3] != 1 || wu->ne[3] != 1 || x->ne[0] != wg->ne[0] || x->ne[2] != ids->ne[1] || x->ne[3] != 1 ||
+        ids->ne[0] != 8 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
         (x->ne[1] != 1 && x->ne[1] != ids->ne[0]) || wg->ne[0] % 256 != 0 || wg->ne[1] % 4 != 0 ||
+        glu->ne[0] != wg->ne[1] || glu->ne[1] != ids->ne[0] || glu->ne[2] != ids->ne[1] || glu->ne[3] != 1 ||
+        ggml_is_empty(glu) ||
         !ggml_is_contiguous(wg) || !ggml_is_contiguous(wu) || !ggml_is_contiguous(x) ||
         !ggml_is_contiguous(glu) || ids->nb[0] != 4 || ids->nb[1] % 4 || wg->view_offs % 16 ||
         wu->view_offs % 16 || x->view_offs % 16 || ids->view_offs % 16 || glu->view_offs % 16)

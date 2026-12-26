@@ -168,9 +168,13 @@ static bool s3_block(Plan &p, const ggml_cgraph *g, int &j, std::vector<BeFootpr
         return it != p.dev->shaders.end() && s.kernel == &it->second;
     };
     Step &last = p.steps.back();
+    const u64 ay = p.addr(y);
     const bool split = p.steps.size() == attention + 2;
-    const char *gated = split ? (is(last, "merge128") ? "merge128_g" : nullptr)
-                              : is(last, "attn128") ? "attn128_g" : is(last, "attn128_w3") ? "attn128_w3g" : nullptr;
+    const char *gated = (ay % 4 != 0) ? nullptr
+                        : split       ? (is(last, "merge128") ? "merge128_g" : nullptr)
+                        : is(last, "attn128") ? "attn128_g"
+                        : is(last, "attn128_w3") ? (ay % 16 == 0 ? "attn128_w3g" : "attn128_g")
+                                                 : nullptr;
     // The partial sums of a split attention must end below the parked gate.
     if (split && ((!is(p.steps[attention], "split128") && !is(p.steps[attention], "split128_w3")) ||
                   u64(last.args.push[26]) * ggml_nrows(att->src[0]) * (128 + 2) * sizeof(float) >
@@ -180,7 +184,7 @@ static bool s3_block(Plan &p, const ggml_cgraph *g, int &j, std::vector<BeFootpr
     if (kernel == p.dev->shaders.end())
         return undo();
     last.kernel = &kernel->second;
-    last.args.buffers[4] = p.addr(y);
+    last.args.buffers[4] = ay;
     last.args.buffers[6] = S3_PARK_VA;
 
     if (fps) {

@@ -203,6 +203,36 @@ void router(bool full)
             x, y, x->ne[full ? 1 : 2], full ? sm : rows);
 }
 
+void router_argsort_chained_view()
+{
+    for (bool chained : {false, true}) {
+        Graph a;
+        T x = a.f(32, 4);
+        T sm = ggml_soft_max(a.ctx, x);
+        T probs = ggml_reshape_3d(a.ctx, sm, 1, 32, 4);
+        T sort = ggml_argsort(a.ctx, sm, GGML_SORT_ORDER_DESC);
+        T sort_full = chained ? ggml_view_2d(a.ctx, sort, 32, 4, sort->nb[1], 0) : nullptr;
+        T ids = ggml_view_2d(a.ctx, chained ? sort_full : sort, 8, 4, sort->nb[1], 0);
+        T rows = ggml_get_rows(a.ctx, probs, ids);
+        T shaped = ggml_reshape_2d(a.ctx, rows, 8, 4);
+        T clamp = ggml_clamp(a.ctx, ggml_sum_rows(a.ctx, shaped), 1e-6f, 1.f);
+        a.add(ggml_div(a.ctx, shaped, clamp));
+        if (chained)
+            a.add(ggml_cpy(a.ctx, sort_full, a.ids(32, 4)));
+        Plan p;
+        p.dev = a.mem.owner.get();
+        int j = 0;
+        while (j < a.g->n_nodes && a.g->nodes[j] != sm)
+            ++j;
+        assert(j < a.g->n_nodes);
+        const int start = j;
+        const bool fused = vf2_router(p, a.g, j);
+        assert(fused == !chained);
+        if (chained)
+            assert(p.steps.empty() && j == start);
+    }
+}
+
 void norm(int width, bool rope = false, int heads = 1)
 {
     Graph a;
@@ -621,6 +651,7 @@ int main(int argc, char **argv)
     } else if (group == "2") {
         assert(vf_mask() == (VF_ALL | VF2_ALL));
         router(true);
+        router_argsort_chained_view();
         chain(true);
         conv();
         copies();

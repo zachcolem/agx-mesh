@@ -71,7 +71,8 @@ static bool dt_match_conv_part_a(const ggml_cgraph *g, int j, DtConvPartA &a, bo
     if (!coeffs_side || coeffs_side->op != GGML_OP_VIEW || coeffs_side->type != GGML_TYPE_F32)
         return false;
     Tensor coeffs = coeffs_side->src[0];
-    if (!coeffs || coeffs->op != GGML_OP_RESHAPE || coeffs->type != GGML_TYPE_F32 || coeffs->view_offs != 0)
+    if (!coeffs || coeffs->op != GGML_OP_RESHAPE || coeffs->type != GGML_TYPE_F32 ||
+        coeffs->view_offs != 0 || !ggml_is_contiguous(coeffs))
         return false;
     Tensor dyn = coeffs->src[0];
     if (!dt_f32_contig(dyn) || !ggml_is_matrix(dyn))
@@ -122,10 +123,12 @@ static bool dt_match_conv_part_a(const ggml_cgraph *g, int j, DtConvPartA &a, bo
         n[1]->nb[0] != 4 || n[1]->nb[1] != 4 ||
         n[1]->nb[2] != size_t(n_groups) * 4 || n[1]->nb[3] != size_t(n_groups) * 8 ||
         n[2]->ne[1] != n_groups || n[2]->ne[2] != 2 || n[2]->ne[3] != n_tokens ||
+        n[3]->nb[0] != 4 ||
         n[4]->ne[0] != group_size || n[4]->ne[1] != n_groups || n[4]->ne[2] != 2 || n[4]->ne[3] != 1 ||
         n[4]->nb[0] != 4 || n[4]->nb[1] != size_t(group_size) * 4 ||
         n[4]->nb[2] != size_t(hidden_size) * 4 || n[4]->nb[3] != size_t(hidden_size) * 8 ||
         n[5]->ne[0] != group_size || n[5]->ne[1] != n_groups || n[5]->ne[2] != 2 || n[5]->ne[3] != n_tokens ||
+        n[6]->type != GGML_TYPE_F32 ||
         n[6]->ne[0] != group_size || n[6]->ne[1] != n_groups || n[6]->ne[2] != 1 || n[6]->ne[3] != n_tokens ||
         n[6]->nb[0] != 4 || n[6]->nb[1] != n[5]->nb[1] || n[6]->nb[2] != n[5]->nb[2] || n[6]->nb[3] != n[5]->nb[3] ||
         n[7]->ne[0] != group_size || n[7]->ne[1] != n_groups || n[7]->ne[2] != 1 || n[7]->ne[3] != n_tokens ||
@@ -206,14 +209,17 @@ static bool dt_match_conv_part_b(const ggml_cgraph *g, int m, DtConvPartB &b, bo
     const int64_t hidden_size = group_size * n_groups;
     if (group_size <= 0 || n_groups <= 0 || n_tokens < 2 ||
         tap0->ne[0] != group_size || tap0->ne[1] != n_groups || tap0->ne[2] != 1 || tap0->ne[3] != n_tokens ||
-        tap0_2d->ne[0] != hidden_size || tap0_2d->ne[1] != n_tokens)
+        !dt_f32_contig(tap0_2d) || tap0_2d->ne[0] != hidden_size || tap0_2d->ne[1] != n_tokens ||
+        tap0_2d->ne[2] != 1 || tap0_2d->ne[3] != 1)
         return false;
 
     // values0 = RESHAPE(blocks), blocks = RESHAPE(hidden).
-    if (values0->op != GGML_OP_RESHAPE || values0->view_offs != 0 || !values0->src[0])
+    if (values0->op != GGML_OP_RESHAPE || values0->view_offs != 0 || !values0->src[0] ||
+        !dt_f32_contig(values0) || values0->ne[0] != hidden_size || values0->ne[1] != n_tokens ||
+        values0->ne[2] != 1 || values0->ne[3] != 1)
         return false;
     Tensor blocks = values0->src[0];
-    if (blocks->op != GGML_OP_RESHAPE || blocks->view_offs != 0 || !blocks->src[0])
+    if (blocks->op != GGML_OP_RESHAPE || blocks->view_offs != 0 || !blocks->src[0] || !dt_f32_contig(blocks))
         return false;
     Tensor hidden = blocks->src[0];
     if (!dt_f32_contig(hidden) || hidden->ne[0] != hidden_size || hidden->ne[1] != n_tokens ||
@@ -227,15 +233,18 @@ static bool dt_match_conv_part_b(const ggml_cgraph *g, int m, DtConvPartB &b, bo
         return false;
 
     // Check tap1 path (m+1..m+3).
-    if (n[1]->src[0] != weight_all || n[1]->view_offs != weight_all->nb[2] ||
+    if (n[1]->src[0] != weight_all || n[1]->type != GGML_TYPE_F32 || n[1]->view_offs != weight_all->nb[2] ||
         n[1]->ne[0] != group_size || n[1]->ne[1] != n_groups || n[1]->ne[2] != 1 || n[1]->ne[3] != n_tokens ||
-        n[1]->nb[1] != weight_all->nb[1] || n[1]->nb[2] != weight_all->nb[2] || n[1]->nb[3] != weight_all->nb[3] ||
+        n[1]->nb[0] != 4 || n[1]->nb[1] != weight_all->nb[1] || n[1]->nb[2] != weight_all->nb[2] ||
+        n[1]->nb[3] != weight_all->nb[3] ||
         n[2]->src[0] != n[1] || !dt_f32_contig(n[2]) ||
-        n[3]->src[0] != n[2] || n[3]->view_offs != 0 || n[3]->ne[0] != hidden_size || n[3]->ne[1] != n_tokens)
+        n[2]->ne[0] != group_size || n[2]->ne[1] != n_groups || n[2]->ne[2] != 1 || n[2]->ne[3] != n_tokens ||
+        n[3]->src[0] != n[2] || n[3]->view_offs != 0 || !dt_f32_contig(n[3]) ||
+        n[3]->ne[0] != hidden_size || n[3]->ne[1] != n_tokens || n[3]->ne[2] != 1 || n[3]->ne[3] != 1)
         return false;
 
     // Check shifted-block PAD path (m+4..m+6).
-    if (n[4]->src[0] != blocks || n[4]->view_offs != 0 ||
+    if (n[4]->src[0] != blocks || n[4]->type != GGML_TYPE_F32 || n[4]->view_offs != 0 ||
         n[4]->ne[0] != hidden_size || n[4]->ne[1] != block_size - 1 || n[4]->ne[2] != n_blocks || n[4]->ne[3] != 1 ||
         n[4]->nb[0] != 4 || n[4]->nb[1] != blocks->nb[1] || n[4]->nb[2] != blocks->nb[2] ||
         n[5]->src[0] != n[4] || !dt_f32_contig(n[5]) ||
@@ -243,7 +252,8 @@ static bool dt_match_conv_part_b(const ggml_cgraph *g, int m, DtConvPartB &b, bo
         n[5]->op_params[0] != 0 || n[5]->op_params[1] != 0 || n[5]->op_params[2] != 1 ||
         n[5]->op_params[3] != 0 || n[5]->op_params[4] != 0 || n[5]->op_params[5] != 0 ||
         n[5]->op_params[6] != 0 || n[5]->op_params[7] != 0 || n[5]->op_params[8] != 0 ||
-        n[6]->src[0] != n[5] || n[6]->view_offs != 0 || n[6]->ne[0] != hidden_size || n[6]->ne[1] != n_tokens)
+        n[6]->src[0] != n[5] || n[6]->view_offs != 0 || !dt_f32_contig(n[6]) ||
+        n[6]->ne[0] != hidden_size || n[6]->ne[1] != n_tokens || n[6]->ne[2] != 1 || n[6]->ne[3] != 1)
         return false;
 
     // Check term1 MUL (m+7) and conv ADD (m+8).
@@ -254,7 +264,8 @@ static bool dt_match_conv_part_b(const ggml_cgraph *g, int m, DtConvPartB &b, bo
                        ((n[8]->src[0] == n[0] && n[8]->src[1] == n[7]) ||
                         (n[8]->src[0] == n[7] && n[8]->src[1] == n[0]));
     if (!m7_ok || !m8_ok || !dt_f32_contig(n[0]) || !dt_f32_contig(n[7]) || !dt_f32_contig(n[8]) ||
-        n[8]->ne[0] != hidden_size || n[8]->ne[1] != n_tokens || !ggml_is_matrix(n[8]))
+        n[8]->ne[0] != hidden_size || n[8]->ne[1] != n_tokens || !ggml_is_matrix(n[8]) ||
+        !ggml_are_same_shape(n[0], n[8]) || !ggml_are_same_shape(n[7], n[8]))
         return false;
 
     for (int k = 0; k < 8; ++k)

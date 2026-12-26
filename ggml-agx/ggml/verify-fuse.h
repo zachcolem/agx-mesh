@@ -613,7 +613,8 @@ static bool vf2_router(Plan &p, const ggml_cgraph *graph, int &j)
     // probs_in must be a reshape of sm used solely by GET_ROWS.
     if (probs_in != sm) {
         int j_pin = vf_find_node(graph, probs_in, j + 1, j_rows - 1);
-        if (j_pin < 0 || probs_in->op != GGML_OP_RESHAPE || probs_in->src[0] != sm || !vf_hidden(graph, j_pin, 1))
+        if (j_pin < 0 || probs_in->op != GGML_OP_RESHAPE || probs_in->src[0] != sm ||
+            probs_in->view_offs != 0 || !ggml_is_contiguous(probs_in) || !vf_hidden(graph, j_pin, 1))
             return false;
     }
     const int64_t slots = rows->ne[1];
@@ -623,9 +624,10 @@ static bool vf2_router(Plan &p, const ggml_cgraph *graph, int &j)
         probs_in->nb[2] != size_t(n) * 4)
         return false;
     if (is_argsort) {
-        if (!vf_hidden(graph, j_sort, 1) || ids_in->op != GGML_OP_VIEW || ids_in->view_src != sort ||
-            ids_in->view_offs != 0 || ids_in->ne[0] != slots || ids_in->ne[1] != tokens || ids_in->ne[2] != 1 ||
-            ids_in->ne[3] != 1 || ids_in->nb[0] != 4 || ids_in->nb[1] != sort->nb[1])
+        if (!vf_hidden(graph, j_sort, 1) || ids_in->op != GGML_OP_VIEW || ids_in->src[0] != sort ||
+            ids_in->view_src != sort || ids_in->view_offs != 0 || ids_in->ne[0] != slots ||
+            ids_in->ne[1] != tokens || ids_in->ne[2] != 1 || ids_in->ne[3] != 1 || ids_in->nb[0] != 4 ||
+            ids_in->nb[1] != sort->nb[1])
             return false;
     } else {
         if (ids_in != sort || ids_in->ne[0] != slots || ids_in->ne[1] != tokens || ids_in->nb[0] != 4 ||
@@ -635,7 +637,9 @@ static bool vf2_router(Plan &p, const ggml_cgraph *graph, int &j)
     for (Tensor t : {sum, clamp, div})
         if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t))
             return false;
-    if (shaped->ne[0] != slots || shaped->ne[1] != tokens || sum->ne[0] != 1 || sum->ne[1] != tokens ||
+    if (shaped->type != GGML_TYPE_F32 || !ggml_is_contiguous(shaped) || shaped->view_offs != 0 ||
+        shaped->ne[0] != slots || shaped->ne[1] != tokens || shaped->ne[2] != 1 || shaped->ne[3] != 1 ||
+        sum->ne[0] != 1 || sum->ne[1] != tokens ||
         !ggml_are_same_shape(sum, clamp) || !ggml_are_same_shape(div, shaped) || !vf_computed(div) ||
         !vf_hidden(graph, j_rows, 1) || !vf_hidden(graph, j_rows + 1, 2) || !vf_hidden(graph, j_rows + 2, 1) ||
         !vf_hidden(graph, j_rows + 3, 1) || (shaped->flags & GGML_TENSOR_FLAG_OUTPUT))
