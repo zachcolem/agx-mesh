@@ -486,8 +486,8 @@ The command takes the launcher's GPU lock, rebuilds the compiler from
 the local cache and builds a small program against the runtime. With a
 trusted compiler built from this revision you can instead append
 `--compiler path/to/agx-spirv` for the matching target and provide the
-pinned headers in `agx-runtime/build/uapi`. The command uses the runtime's
-renderD128 node. Unknown chips and conflicting topologies stop before
+pinned headers in `agx-runtime/build/uapi`. The check uses the selected [Apple render node](HARDWARE.md#check-each-machine-first)
+for all trials. Unknown chips and conflicting topologies stop before
 submission. The runtime still checks the driver interface, VM and pack.
 On an opt-in chip, opening the device also runs the existing matrix-vector
 and chained-add checks.

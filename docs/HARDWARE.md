@@ -28,21 +28,30 @@ Omarchy supports M1, M2 and M3 Macs. M4 and newer are not supported yet; M4 is i
 
 ## What each Mac needs
 
-- Apple Silicon arm64 Linux with the Aurora DRM driver exposing `/dev/dri/renderD128` and `/sys/dev/char/226:128/device/gpu_mem_limit_pct` (Aurora DRM 1.0.0 here). [Installing Omarchy](#install-linux-on-each-mac) gives you this.
+- Apple Silicon arm64 Linux with the Aurora DRM driver exposing a render node and `gpu_mem_limit_pct` (Aurora DRM 1.0.0 here). [Installing Omarchy](#install-linux-on-each-mac) gives you this.
 - To join Macs together: Thunderbolt 3/4 or USB4 data cables (not USB-only cables), matching kernel headers with `CONFIG_USB4=y`, and private IPv4 addresses configured on the Thunderbolt interfaces.
 - Model weights are not included. Plan disk space for the GGUF shards on the coordinator (about 36 GB for Qwen4-35B-A3B UD-Q4_K_XL) and for each other Mac's share of the model (cached under `$XDG_CACHE_HOME`).
 
 ## Check each machine first
 
-1. [Build](BUILDING.md) the same revisions on every machine. Confirm the running kernel and Aurora DRM driver expose `/dev/dri/renderD128` and `gpu_mem_limit_pct`:
+1. [Build](BUILDING.md) the same revisions on every machine. Check the driver and available render nodes.
 
 ```sh
 uname -r
-ls -l /dev/dri/renderD128
-cat /sys/dev/char/226:128/device/gpu_mem_limit_pct
+ls -l /dev/dri/renderD*
+python3 chip_report.py
 ```
 
-If `/dev/dri/renderD128` is missing, the Aurora DRM driver is not active. If you cannot read and write it, add your user to its group (usually `render`: `sudo usermod -aG render "$USER"`, then log out and back in). A generic Linux build VM can compile the code but cannot execute AGX commands.
+The runtime tries `renderD128` first, then the other nodes in number order.
+It uses the first accessible node whose DRM driver is `aurora` or `asahi`.
+The launcher prints its path. To choose one, run for example
+`AGX_RENDER_NODE=/dev/dri/renderD129 ./mesh.py probe`. The override must
+pass the same checks. If it fails, the runtime stops.
+
+If you cannot read and write the node, add your user to its group (usually
+`render`) and log in again. A build host can compile the plugin without a
+GPU. Only a compatible GPU appears as `AGX0`. Listing it runs no GPU work.
+
 2. Use an idle machine with stable external power, adequate cooling and memory headroom. Monitor battery discharge, temperatures, `MemAvailable` and kernel messages during tests. Stop on GPU resets, DART faults, transport errors or sustained memory pressure. The launcher runs in the foreground and does not manage power or impose thermal cutoffs.
 3. On each idle host, test GPU arithmetic without a model or network connection.
 
@@ -224,7 +233,9 @@ sudo ufw status
 
 Check that the list has no other rule covering TCP ports `50055` and `51055`.
 
-Allow every Thunderbolt interface number, not only today's. If the cable comes up as an interface the firewall does not allow, the workers start and the model never finishes loading, with nothing on screen to say why.
+Check the rule against the current Thunderbolt interface on every Mac.
+A rule for a previous interface number can block the connection even
+when the workers start.
 
 ### Start the workers
 
@@ -253,6 +264,17 @@ MODEL=/path/to/first-shard.gguf
 ./mesh.py client --hosts $HOSTS --model "$MODEL"
 ```
 
+The client checks each RPC port with a five-second timeout. This can
+show up as a short connection in the worker log. If the model is still
+loading after three minutes, the launcher prints network advice and leaves
+the server running. A large model can take longer than that.
+
+If setup never finishes, check `ip -br link`, `ip -br -4 addr` and the firewall
+on every Mac. Check TCP access to each worker and back to rank 0 on the
+bootstrap port. That port opens only during setup. A test connection can
+take a worker's place, so avoid probing it. Restart all workers before
+retrying. The launcher changes no network or firewall settings.
+
 **CPU pinning is automatic.** `mesh.py` looks for performance cores in Linux sysfs and prints its choice. It uses only online CPUs allowed by the current affinity mask. Check the final `taskset` command with `--dry-run`.
 
 The launcher assumes the coordinator runs on the same Mac as worker 0. With at least eight available performance cores, the coordinator gets the lower half and worker 0 the rest. With four to seven, they share all of them. Other workers, `solo` and `probe` use all available performance cores. On a 10-core M1 Pro this gives worker 0 CPUs `6-9`, worker 1 `2-9` and the coordinator `2-5`. We have only measured the effect of pinning on that layout.
@@ -261,7 +283,7 @@ If the launcher cannot identify at least four performance cores or find `taskset
 
 The model is divided equally by default. To give a Mac with more memory a bigger share, add `--split` with one number per host, such as `--split 2 3`.
 
-The default worker port is 50055. Rank 0 also listens on the private link at the worker port plus 1,000 (51055 by default) during communicator setup. Check both ports before starting. Start every worker before the client; if the direct BoltLink link fails to initialize, the client exits instead of falling back to TCP. Every worker except the first caches its share of the model on disk (in our test with two Macs, about 18 GB for Qwen4). Set `XDG_CACHE_HOME` to a directory with enough free space if `$HOME/.cache` is small or to isolate a run.
+The default worker port is 50055. Rank 0 also listens on the private link at the worker port plus 1,000 (51055 by default) during communicator setup. Start every worker before the client; if the direct BoltLink link fails to initialize, the client exits instead of falling back to TCP. Every worker except the first caches its share of the model on disk (in our test with two Macs, about 18 GB for Qwen4). Set `XDG_CACHE_HOME` to a directory with enough free space if `$HOME/.cache` is small or to isolate a run.
 
 The coordinator serves the HTTP API only on loopback port 8095. Check `curl --noproxy '*' -fsS http://127.0.0.1:8095/health` and inspect the worker logs for one AGX rank per Mac, a successful direct link handshake and completed reductions during generation. Device enumeration is insufficient. If the backend falls back to host staging, record that distinction.
 

@@ -77,7 +77,9 @@ LD_LIBRARY_PATH="$LLAMA_BUILD/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   "$LLAMA_BUILD/bin/llama-cli" --list-devices
 ```
 
-A matching render node and driver are required for execution. See the
+`AGX0` appears only if the [render node](../agx-runtime/README.md), chip
+and driver match the plugin. Set `AGX_RENDER_NODE` to select a particular
+node. Listing devices runs no GPU work. See the
 [chip table and hardware evidence](../docs/CHIPS.md) for tested configurations.
 On chips requiring `AGX_ALLOW_UNVALIDATED=1`, reduced barriers, barrier
 elision, stream joining, the graph cache, fusions and GPU-direct stay off.

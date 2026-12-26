@@ -65,9 +65,12 @@ See `unsupported_chip_stubs[]` in [src/agx.c](src/agx.c) for the outstanding
 work on other chips. A matching instruction set alone cannot establish that
 the launch format, helper page and memory barriers are safe.
 
-`ba_open` expects an accessible Aurora render node at `/dev/dri/renderD128`
-and a driver that supports the required VM and queue interfaces. For ggml
-compute, the runtime checks the chip, USC and GPU HAL generations, core
+`ba_open` tries `/dev/dri/renderD128` first, then the other render nodes in
+number order. It uses the first accessible `aurora` or `asahi` DRM driver.
+Set `AGX_RENDER_NODE` to a path such as `/dev/dri/renderD129` to try only
+that node. `ba_probe` checks the node and build target without creating a
+GPU VM or submitting work. It returns zero and writes the selected path
+on success. For ggml compute, the runtime checks the chip, USC and GPU HAL generations, core
 layout and VM limits reported by the driver. A known chip with an incompatible
 driver reports the expected and observed generations. The opt-in for untested
 chips never bypasses those checks. Each context
