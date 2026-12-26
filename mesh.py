@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -10,8 +11,11 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import time
 
 import chip_caps
 from chip_caps import CHIPS, TARGETS
@@ -114,21 +118,95 @@ def is_thunderbolt(interface, sysfs=Path("/sys/class/net")):
     return (sysfs / interface / "device" / "driver").resolve().name == "thunderbolt-net"
 
 
+LINK_HINT = ("After a reboot, check ip -br link and ip -br -4 addr on every Mac. "
+             "Thunderbolt interface numbers can change and temporary addresses disappear.")
+
+
 def check_link(a):
-    """RPC has no password or encryption, so refuse to serve or send it over Wi-Fi or a LAN."""
+    """Validate all routes before making any unauthenticated connections."""
+    addresses = ip_json("addr", "show")
+
+    def local(host):
+        devices = [i["ifname"] for i in addresses if any(x.get("local") == host for x in i.get("addr_info", []))]
+        if not devices:
+            raise SystemExit(f"{host} is not an address on this Mac. Check --hosts and --index. {LINK_HINT}")
+        return devices
+
+    def check(host, devices):
+        for dev in devices:
+            if not is_thunderbolt(dev):
+                raise SystemExit(f"{dev} is not a Thunderbolt link for {host}. The workers have no password or "
+                                 f"encryption, so --hosts must be the Thunderbolt addresses. {LINK_HINT}")
+        return devices[0]
+
     if a.role == "rank":
         host = a.hosts[a.index]
-        interfaces = [i["ifname"] for i in ip_json("addr", "show")
-                      if any(x.get("local") == host for x in i.get("addr_info", []))]
-        if not interfaces:
-            raise SystemExit(f"{host} is not an address on this Mac. Check --hosts and --index.")
+        check(host, local(host))
+        # Other ranks connect back to rank zero for bootstrap.
+        peers = a.hosts[:1] if a.index else []
     else:
-        # The coordinator's own address routes through loopback.
-        interfaces = [i["dev"] for host in a.hosts for i in ip_json("route", "get", host) if i["dev"] != "lo"]
-    for interface in interfaces:
-        if not is_thunderbolt(interface):
-            raise SystemExit(f"{interface} is not a Thunderbolt link. The workers have no password or encryption, "
-                             "so --hosts must be the Thunderbolt addresses.")
+        peers = a.hosts
+    routes = {}
+    for host in peers:
+        try:
+            route = ip_json("route", "get", host)
+        except SystemExit as error:
+            raise SystemExit(f"{error}. {LINK_HINT}") from None
+        if not route or any(not entry.get("dev") for entry in route):
+            raise SystemExit(f"No route to {host}. {LINK_HINT}")
+        # A local destination routes through lo even when it belongs to Wi-Fi.
+        devices = []
+        for entry in route:
+            dev = entry["dev"]
+            devices.extend(local(host) if dev == "lo" else [dev])
+        routes[host] = check(host, devices)
+    return routes
+
+
+def network_hint(a):
+    return (f"{LINK_HINT} Check the firewall on the current Thunderbolt interfaces for TCP {a.rpc_port} "
+            f"on every worker and bootstrap TCP {a.rpc_port + 1000} on rank 0 ({a.hosts[0]}).")
+
+
+def check_workers(a, routes):
+    # The RPC server accepts a disconnect before HELLO. Never probe the
+    # bootstrap listener: it only accepts one connection per other rank.
+    for index, host in enumerate(a.hosts):
+        try:
+            with socket.create_connection((host, a.rpc_port), timeout=5):
+                pass
+        except OSError as error:
+            raise SystemExit(f"Cannot reach rank {index} at {host}:{a.rpc_port} via {routes[host]} ({error}). "
+                             f"Start all workers first. {network_hint(a)}") from None
+
+
+def watch_startup(a, delay=180, poll=1.0):
+    """Print network advice if the server is still loading after a while. Never stop it:
+    a large model can load slowly, and the server's log does not show the worker handshake."""
+    server = os.getpid()
+    if os.fork():
+        return
+    # The parent becomes the server, so this child goes away when it is ready or gone.
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_DFL)
+        deadline = time.monotonic() + delay
+        while os.getppid() == server:
+            try:
+                health = http.client.HTTPConnection("127.0.0.1", a.port, timeout=2)
+                health.request("GET", "/health")
+                if health.getresponse().status == 200:
+                    break
+            except (OSError, http.client.HTTPException):
+                pass
+            if time.monotonic() >= deadline:
+                os.write(2, (f"[agx-mesh] Still loading after {delay}s. A large model can take longer. If the GPUs "
+                             "and Thunderbolt links are idle, the workers may not reach each other. "
+                             f"{network_hint(a)} Restart all workers before retrying.\n").encode())
+                break
+            time.sleep(poll)
+    finally:
+        os._exit(0)
 
 
 def performance_cpus():
@@ -568,11 +646,13 @@ def preflight(a):
                 raise SystemExit(f"Expected an accessible character device at {dev}")
     if a.role in ("client", "solo") and not (a.model.is_file() and os.access(a.model, os.R_OK)):
         raise SystemExit("Pass a readable model or its first GGUF shard")
-    if a.role in ("rank", "client"):
-        check_link(a)
     program = BIN / {"rank": "ggml-rpc-server", "probe": "check-rms"}.get(a.role, "llama-server")
     if not os.access(program, os.X_OK):
         raise SystemExit(f"Build the executable at {program} first")
+    if a.role in ("rank", "client"):
+        routes = check_link(a)
+        if a.role == "client":
+            check_workers(a, routes)
     return render
 
 
@@ -654,6 +734,8 @@ def main():
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("GGML_", "LLAMA_")) and k != "LD_PRELOAD"}
     env.update(settings)
+    if args.role == "client":
+        watch_startup(args)
     os.execvpe(cmd[0], cmd, env)
 
 

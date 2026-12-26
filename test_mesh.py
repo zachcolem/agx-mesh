@@ -1,6 +1,7 @@
 """Run with python3 -B -m unittest. No hardware or network required."""
 import argparse
 import contextlib
+import http.server
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -369,6 +371,77 @@ mesh.main()
                 del owner["10.0.0.1"]
                 with self.assertRaisesRegex(SystemExit, "not an address on this Mac"):
                     rank("0")
+
+    def test_loopback_route_still_needs_a_thunderbolt_address(self):
+        args = mesh.parse(["client", *self.hosts, "--model", "m.gguf"])
+        def ip(*cmd):
+            if cmd[0] == "addr":
+                return [{"ifname": "wlan0", "addr_info": [{"local": args.hosts[0]}]}]
+            return [{"dev": "lo" if cmd[2] == args.hosts[0] else "thunderbolt1"}]
+        with patch.object(mesh, "ip_json", ip), patch.object(mesh, "is_thunderbolt", lambda dev: dev == "thunderbolt1"):
+            with self.assertRaisesRegex(SystemExit, "wlan0 is not a Thunderbolt link"):
+                mesh.check_link(args)
+
+    def test_worker_bootstrap_cannot_use_wifi(self):
+        args = mesh.parse(["rank", *self.hosts, "--index", "1", "--link", "/dev/tb_xdma0"])
+        own = [{"ifname": "thunderbolt2", "addr_info": [{"local": args.hosts[1]}]}]
+        for route in ([], [{"dev": "wlan0"}]):
+            with patch.object(mesh, "ip_json", side_effect=[own, route]), \
+                 patch.object(mesh, "is_thunderbolt", lambda dev: dev == "thunderbolt2"), \
+                 self.assertRaisesRegex(SystemExit, "ip -br"):
+                mesh.check_link(args)
+
+    def test_worker_ports_after_reboot(self):
+        options = ["client", *self.hosts, "--model", "m.gguf", "--rpc-port", "50200"]
+        args = mesh.parse(options)
+        routes = {host: "thunderbolt2" for host in args.hosts}
+        with patch("socket.create_connection") as connect:
+            mesh.check_workers(args, routes)
+            self.assertEqual([call.args[0] for call in connect.call_args_list],
+                             [(host, 50200) for host in args.hosts])
+            self.assertTrue(all(0 < call.kwargs["timeout"] <= 5 for call in connect.call_args_list))
+            connect.side_effect = TimeoutError("timed out")
+            with self.assertRaises(SystemExit) as error:
+                mesh.check_workers(args, routes)
+            for word in (args.hosts[0], "50200", "51200", "thunderbolt2", "firewall", "ip -br"):
+                self.assertIn(word, str(error.exception))
+
+    def test_slow_startup_gets_advice_but_is_never_stopped(self):
+        # The real launcher path: fork the watcher, then exec a stand-in server.
+        harness = """
+import mesh, os, sys
+args = mesh.parse(["client", "--model", "m.gguf", "--rpc-port", "50200", "--port", os.environ["PORT"], *sys.argv[1:]])
+mesh.watch_startup(args, delay=0.5, poll=0.05)
+os.execv(sys.executable, [sys.executable, "-c", os.environ["SERVER"]])
+"""
+        def run(code, port):
+            return subprocess.run([sys.executable, "-B", "-c", harness, *self.hosts], timeout=20,
+                                  env=dict(os.environ, SERVER=code, PORT=str(port)), capture_output=True, text=True)
+        class Health(http.server.BaseHTTPRequestHandler):
+            status = 503
+            def do_GET(self):
+                self.send_response(self.status)
+                self.end_headers()
+            def log_message(self, *args):
+                pass
+        finish = "import time; time.sleep(1.5); print('served'); raise SystemExit(17)"
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                # Still loading: advice once, and the server runs on to its own exit status.
+                result = run(finish, server.server_port)
+                self.assertEqual((result.returncode, result.stdout), (17, "served\n"))
+                self.assertEqual(result.stderr.count("Still loading"), 1)
+                for word in ("50200", "51200", "firewall", "ip -br", "Thunderbolt"):
+                    self.assertIn(word, result.stderr)
+                Health.status = 200
+                result = run(finish, server.server_port)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (17, "served\n", ""))
+            finally:
+                server.shutdown()
+        # A server that fails at once takes its watcher with it: run() returns only when stderr closes.
+        result = run("raise SystemExit(3)", server.server_port)
+        self.assertEqual((result.returncode, result.stderr), (3, ""))
 
     def test_chip_table_parses_every_entry(self):
         table = Path(mesh.__file__).parent / "agx-runtime" / "chips.def"
