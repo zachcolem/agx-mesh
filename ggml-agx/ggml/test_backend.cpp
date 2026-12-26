@@ -326,7 +326,7 @@ static void replay(Rig &r, ggml_backend_t backend)
         assert(next.encoded == 0);                                  // nothing was recorded
         assert(same(next.commands, first.commands) && next.slots == first.slots);
         assert(after.submits - before.submits == 3 && after.waits - before.waits == 3 && !after.timeouts);
-        assert(after.depth_max == 3 && after.idle_ns == 0);         // back to back on the GPU
+        assert(after.depth_max == (backend == r.sync ? 1u : 3u) && after.idle_ns == 0);
         assert(after.now_ns - before.now_ns == 3 * 40 * ms);
     }
     // The same graph on a device that has nothing saved is the same work.
@@ -482,10 +482,10 @@ static void turn_ring(Rig &r, ggml_backend_t backend)
     assert(run.status == GGML_STATUS_SUCCESS && run.synced && run.commands.size() == 1);
 }
 
-static unsigned env_depth()
+static unsigned env_depth(bool async)
 {
     const char *e = getenv("TEST_DEPTH");
-    return e ? unsigned(atoi(e)) : 4;
+    return e ? unsigned(atoi(e)) : (async ? 0u : 1u);
 }
 
 // A prefill graph: 100 commands of 135 ms each. Every command is healthy, so
@@ -493,7 +493,7 @@ static unsigned env_depth()
 // the GPU is never left without work.
 static void prefill(Rig &r, ggml_backend_t backend)
 {
-    const unsigned depth = env_depth(); // what GGML_AGX_QUEUE_DEPTH asks for
+    const unsigned depth = env_depth(backend == r.async); // what GGML_AGX_QUEUE_DEPTH asks for
     Variant v;
     v.layers = max_layers;
     for (unsigned ring = 0; ring < 32; ++ring) {
@@ -550,6 +550,8 @@ static void slow(Rig &r, ggml_backend_t backend)
 // most the queue depth of waits behind it.
 static void hang(Rig &r, ggml_backend_t backend)
 {
+    const unsigned d = env_depth(backend == r.async);
+    const unsigned max_live = d ? d : 32u;
     Variant v;
     v.layers = max_layers;
     node_times(135 * ms, 0);
@@ -558,9 +560,9 @@ static void hang(Rig &r, ggml_backend_t backend)
     const Run run = r.compute(backend, v, true, false);
     const auto after = node_stats();
     assert(backend == r.sync ? run.status == GGML_STATUS_FAILED : !run.synced);
-    assert(after.timeouts && after.timeouts <= 2 * env_depth() + 2);
-    assert(after.now_ns - before.now_ns <= (2 * int64_t(env_depth()) + 3) * 2000 * ms);
-    assert(after.commands - before.commands <= 5 + env_depth());
+    assert(after.timeouts && after.timeouts <= 2 * max_live + 2);
+    assert(after.now_ns - before.now_ns <= (2 * int64_t(max_live) + 3) * 2000 * ms);
+    assert(after.commands - before.commands <= 5 + max_live);
 }
 
 // A command the GPU reports as failed. In a long graph the error is found on
@@ -568,6 +570,8 @@ static void hang(Rig &r, ggml_backend_t backend)
 // commands (TEST_SHORT) only the wait at the end can find it.
 static void gpu_error(Rig &r, ggml_backend_t backend)
 {
+    const unsigned d = env_depth(backend == r.async);
+    const unsigned max_live = d ? d : 32u;
     const bool whole = !getenv("TEST_SHORT");
     Variant v;
     if (whole)
@@ -575,7 +579,7 @@ static void gpu_error(Rig &r, ggml_backend_t backend)
     node_times(135 * ms, 0);
     node_fail(whole ? 20 : 2);
     const Run run = r.compute(backend, v, true, false);
-    assert(run.commands.size() <= (whole ? 20 + env_depth() : 3));
+    assert(run.commands.size() <= (whole ? 20 + max_live : 3));
     assert(backend == r.sync ? run.status == GGML_STATUS_FAILED : !run.synced);
     assert(!node_stats().timeouts);
     const Run next = r.compute(backend, Variant(), true, false, false);
@@ -997,21 +1001,24 @@ static void matrix(const char *self)
             many.push_back({"TEST_GRAPHS", "600"});
             many.push_back({"TEST_VISITS", "4000"});
             run(self, "pressure", mode, many, "a saved plan: more graphs than there is room to save");
-            run(self, "prefill", mode, {{"GGML_AGX_PLAN_CACHE", plan}, {"TEST_DEPTH", "4"}},
+            const char *def_depth = !strcmp(mode, "async") ? "0" : "1";
+            run(self, "prefill", mode, {{"GGML_AGX_PLAN_CACHE", plan}, {"TEST_DEPTH", def_depth}},
                 "a saved plan: a prefill graph of 100 commands");
         }
         printf("PASS %s: with GGML_AGX_PLAN_CACHE a graph that repeats is planned once, and again when a tensor, "
                "a use count or a buffer changes\n",
                mode);
-        for (const char *depth : {static_cast<const char *>(nullptr), "0", "1", "2", "8", "junk"}) {
+        const char *def_depth = !strcmp(mode, "async") ? "0" : "1";
+        for (const char *depth : {static_cast<const char *>(nullptr), "0", "1", "2", "4", "8", "junk"}) {
             const bool fallback = !depth || !strcmp(depth, "junk");
-            run(self, "prefill", mode, {{"GGML_AGX_QUEUE_DEPTH", depth}, {"TEST_DEPTH", fallback ? "4" : depth}},
+            run(self, "prefill", mode, {{"GGML_AGX_QUEUE_DEPTH", depth}, {"TEST_DEPTH", fallback ? def_depth : depth}},
                 "a prefill graph of 100 commands");
         }
         run(self, "slow", mode, {}, "a command slower than the fence wait fails the graph");
         run(self, "slow", mode, {{"GGML_AGX_FENCE_WAIT_MS", "3000"}}, "GGML_AGX_FENCE_WAIT_MS allows a slower command");
         run(self, "hang", mode, {}, "a hung command");
         run(self, "hang", mode, {{"GGML_AGX_QUEUE_DEPTH", "1"}, {"TEST_DEPTH", "1"}}, "a hung command, depth 1");
+        run(self, "hang", mode, {{"GGML_AGX_QUEUE_DEPTH", "4"}, {"TEST_DEPTH", "4"}}, "a hung command, depth 4");
         run(self, "gpu_error", mode, {}, "a GPU error");
         run(self, "gpu_error", mode, {{"TEST_SHORT", "1"}}, "a GPU error in a graph of three commands");
         run(self, "one_command", mode, {{"GGML_AGX_COMMAND_BUDGET_MB", nullptr}}, "the default budget");

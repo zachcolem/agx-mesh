@@ -31,6 +31,10 @@ struct agx_q4_matrix {
 /* The decoder uses slots 0 and 1. Native ggml can queue independent
  * immutable streams ahead of the CPU, with one fence per outstanding submit. */
 #define AGX_FENCE_SLOTS 32u
+/* Default per-command fence wait, matching Aurora's compute watchdog poll
+ * interval. Keep in sync with BD_FENCE_WAIT_DEFAULT_MS in comm_direct.h so
+ * GPU comm_wait budgets always finish strictly before retire_slot() times out. */
+#define AGX_FENCE_WAIT_DEFAULT_MS 2000u
 struct agx {
     int fd;
     uint32_t vm, queue, fence[AGX_FENCE_SLOTS], cmd_flags; /* private DRM fd owns syncobjs */
@@ -73,6 +77,8 @@ int agx_submit(struct agx *ctx, size_t offset, size_t length);
  * max_live submissions are in flight. */
 int agx_retire(struct agx *ctx, unsigned slot);
 int agx_retire_oldest(struct agx *ctx, unsigned max_live);
+/* Whether agx_retire would return without waiting. Never blocks. */
+int agx_ready(struct agx *ctx, unsigned slot);
 int agx_drain(struct agx *ctx);
 int agx_enqueue(struct agx *ctx, unsigned slot, size_t offset, size_t length);
 #define AGX_MAX_COMMANDS 32u

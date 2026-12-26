@@ -17,7 +17,14 @@ struct ba_device {
     uint32_t *stream;
     void *scratch;
     struct ba_extra *extra;
+    uint8_t *wide_map; // private command buffers of ba_wide, mapped on first use
+    int wide;
 };
+
+// Wide packets (ba_wide): room for about 7,000 launches, less than one graph
+// stream may already hold. The region follows the 16 MiB reserved for the streams.
+#define BA_WIDE_BYTES (256u << 10)
+#define BA_WIDE_VA (BA_STREAM_VA + 0x1000000)
 
 static size_t pages(size_t n)
 {
@@ -116,6 +123,8 @@ void ba_close(struct ba_device *dev)
         munmap(dev->args, pages(dev->capacity * 256));
     if (dev->stream)
         munmap(dev->stream, dev->stream_size);
+    if (dev->wide_map)
+        munmap(dev->wide_map, AGX_FENCE_SLOTS * BA_WIDE_BYTES);
     agx_close(dev->ctx);
     free(dev);
 }
@@ -307,11 +316,32 @@ unsigned ba_batch_limit(const struct ba_device *dev)
     return dev->ctx->max_commands < BA_BATCH_MAX ? dev->ctx->max_commands : BA_BATCH_MAX;
 }
 
+size_t ba_wide(struct ba_device *dev, int enable)
+{
+    dev->wide = 0;
+#ifdef BA_G13
+    // Joined streams, so the same chips: those whose policy allows GGML_AGX_JOIN_CDM.
+    if (!enable || dev->policy[BA_JOIN_CDM] == BA_OFF)
+        return 0;
+    if (!dev->wide_map)
+        dev->wide_map = agx_map_bo(dev->ctx, BA_WIDE_VA, AGX_FENCE_SLOTS * BA_WIDE_BYTES, DRM_ASAHI_BIND_READ);
+    dev->wide = dev->wide_map != NULL;
+#else
+    (void)enable; // Joining is only tested on G13.
+#endif
+    return dev->wide ? BA_WIDE_BYTES : 0;
+}
+
+int ba_queue_ready(struct ba_device *dev)
+{
+    return agx_ready(dev->ctx, dev->next_fence);
+}
+
 int ba_queue_many(struct ba_device *dev, const struct ba_span *streams, unsigned n)
 {
-    if (!streams || !n || n > ba_batch_limit(dev))
+    if (!streams || !n || n > (dev->wide ? BA_SPANS_MAX : ba_batch_limit(dev)))
         return -1;
-    size_t offsets[BA_BATCH_MAX], lengths[BA_BATCH_MAX];
+    size_t offsets[BA_SPANS_MAX], lengths[BA_SPANS_MAX];
     for (unsigned i = 0; i < n; ++i) {
         const unsigned first = streams[i].first, count = streams[i].count;
         const unsigned max_words = count * BA_DISPATCH_WORDS;
@@ -326,17 +356,19 @@ int ba_queue_many(struct ba_device *dev, const struct ba_span *streams, unsigned
     if (agx_retire(dev->ctx, slot))
         return -1;
 #ifdef BA_G13
-    if (dev->join_offset && n > 1) {
-        // Join only the spans of this cut. In particular, outgoing mark
-        // and incoming wait must remain in different GPU jobs. Preserve
-        // the full barrier on each span and only the last termination.
+    if ((dev->join_offset || dev->wide) && n > 1) {
+        // Join only the spans of this cut. Preserve the full barrier on
+        // each span and only the last termination. Whether an outgoing mark
+        // and its incoming wait may share a GPU job is the caller's decision:
+        // it cuts between them unless it enabled wide packets.
+        const size_t room = dev->wide ? BA_WIDE_BYTES : BA_JOIN_BYTES;
         const size_t end = BA_END_WORDS * sizeof(uint32_t);
         size_t total = end;
         for (unsigned i = 0; i < n; ++i)
             total += lengths[i] - end;
-        if (total <= BA_JOIN_BYTES) {
-            const size_t offset = dev->join_offset + slot * BA_JOIN_BYTES;
-            uint8_t *dst = (uint8_t *)dev->stream + offset;
+        if (total <= room) {
+            const size_t offset = dev->wide ? BA_WIDE_VA - BA_STREAM_VA + slot * room : dev->join_offset + slot * room;
+            uint8_t *dst = dev->wide ? dev->wide_map + slot * room : (uint8_t *)dev->stream + offset;
             for (unsigned i = 0; i < n; ++i) {
                 const uint32_t *src = dev->stream + streams[i].first * BA_LAUNCH_WORDS;
                 const size_t bytes = lengths[i] - (i + 1 < n ? end : 0);
@@ -349,6 +381,9 @@ int ba_queue_many(struct ba_device *dev, const struct ba_span *streams, unsigned
         }
     }
 #endif
+    // More spans than the driver takes as separate commands must have been joined.
+    if (n > ba_batch_limit(dev))
+        return -1;
     if (n == 1 ? agx_enqueue(dev->ctx, slot, offsets[0], lengths[0])
                : agx_enqueue_many(dev->ctx, slot, offsets, lengths, n))
         return -1;

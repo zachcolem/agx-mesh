@@ -574,10 +574,12 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
     struct drm_asahi_params_global p;
     ctx->data_bytes = data_bytes;
     /* GGML_AGX_FENCE_WAIT_MS: how long a fence wait gives the command at the
-     * head of the queue. The default is the allowance the kernel's watchdog
-     * gives a compute command when the queue asks for none. */
+     * head of the queue. The default (AGX_FENCE_WAIT_DEFAULT_MS = 2000 ms) is
+     * the allowance the kernel's watchdog gives a compute command when the
+     * queue asks for none; comm_direct.cpp keeps GPU wait budgets strictly
+     * underneath this limit. */
     const char *wait_ms = getenv("GGML_AGX_FENCE_WAIT_MS");
-    ctx->fence_wait_ms = wait_ms && atoi(wait_ms) > 0 ? (unsigned)atoi(wait_ms) : 2000;
+    ctx->fence_wait_ms = wait_ms && atoi(wait_ms) > 0 ? (unsigned)atoi(wait_ms) : AGX_FENCE_WAIT_DEFAULT_MS;
     ctx->fd = identify(node, &p, purpose == COMPUTE_Q4);
     if (ctx->fd < 0)
         goto fail;
@@ -1537,7 +1539,7 @@ static int retire_slot(struct agx *ctx, unsigned slot)
     }
     struct drm_syncobj_wait wait = {
         .handles = (uintptr_t)&ctx->fence[slot], .count_handles = 1,
-        .timeout_nsec = now.tv_sec * 1000000000LL + now.tv_nsec + ctx->fence_wait_ms * 1000000LL,
+        .timeout_nsec = now.tv_sec * 1000000000LL + now.tv_nsec + (int64_t)ctx->fence_wait_ms * 1000000LL,
     };
     while (ioctl(ctx->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait)) {
         if (errno != EINTR) {
@@ -1589,6 +1591,28 @@ int agx_retire_oldest(struct agx *ctx, unsigned max_live)
         if (next == AGX_FENCE_SLOTS || retire_slot(ctx, next))
             return -1;
     }
+}
+
+/* Whether agx_retire would return without waiting: agx_retire waits for every
+ * older submission as well, so all of them have to be done. The slot itself
+ * comes first, it is the last to finish. Never blocks. */
+int agx_ready(struct agx *ctx, unsigned slot)
+{
+    if (slot >= AGX_FENCE_SLOTS)
+        return 0;
+    if (!ctx->live[slot])
+        return 1;
+    for (unsigned i = 0; i < AGX_FENCE_SLOTS; ++i) {
+        const unsigned s = (slot + i) % AGX_FENCE_SLOTS;
+        if (!ctx->live[s] || ctx->order[s] > ctx->order[slot])
+            continue;
+        struct drm_syncobj_wait wait = {
+            .handles = (uintptr_t)&ctx->fence[s], .count_handles = 1, .timeout_nsec = 0,
+        };
+        if (ioctl(ctx->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait))
+            return 0;
+    }
+    return 1;
 }
 
 /* Every live slot gets one wait, also after a failed one: a slot whose wait

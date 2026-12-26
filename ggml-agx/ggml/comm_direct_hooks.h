@@ -36,6 +36,11 @@ bool ba_comm_direct_start(void *direct_ctx, bool stats);
 // non-F32, non-contiguous, or oversized tensors).
 bool ba_comm_direct_allreduce(void *direct_ctx, struct ggml_tensor **tensors);
 
+// What runs on this rank once ba_comm_direct_start() has returned, for tools that compare settings
+// (bench_one_submit, through the registry name "ggml_agx_comm_direct_mode"). Bit 0: the GPU-direct reduction;
+// bit 1: chained submission; from bit 8: the mechanisms of the fast chained mode in effect (BD_FAST_* << 8).
+uint32_t ba_comm_direct_mode(void *direct_ctx);
+
 // Phase 1 of teardown (called BEFORE AgxComm closes xdma_fd): stop any worker thread,
 // drain GPU / unregister completion check, dump direct stats if enabled, and attempt
 // UNREG on xdma_fd (which may return EBUSY after a broken EXCHANGE_REG until close).

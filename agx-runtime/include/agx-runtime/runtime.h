@@ -71,6 +71,15 @@ struct ba_span {
 unsigned ba_batch_limit(const struct ba_device *dev);
 int ba_queue_many(struct ba_device *dev, const struct ba_span *streams, unsigned n);
 int ba_queue(struct ba_device *dev, unsigned first, unsigned count);
+// Wide packets, off by default and only on GPUs whose policy allows joined
+// streams (BA_JOIN_CDM). While enabled, ba_queue_many takes up to BA_SPANS_MAX
+// spans and joins them into a single CDM command of at most the returned number
+// of bytes, termination record included. Returns 0 when disabled or unavailable;
+// ba_queue_many is then unchanged.
+#define BA_SPANS_MAX 256u
+size_t ba_wide(struct ba_device *dev, int enable);
+// Whether ba_queue_many would find its fence slot free, without waiting for it.
+int ba_queue_ready(struct ba_device *dev);
 // Waits for every submission in flight, oldest first: each fence wait covers
 // one command at the head of the queue, however many are queued behind it.
 int ba_drain(struct ba_device *dev);

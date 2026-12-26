@@ -48,7 +48,9 @@
 #define MOCK_SLOT_BASE ((uint32_t)(BA_GRID_VA >> 6))
 #define MOCK_ARG_OFFSET 16
 #define MOCK_ARG_SHIFT 20
+#define MOCK_ID_OFFSET 64
 #else
+#define MOCK_ID_OFFSET 40
 #define MOCK_TEXT_VA TEXT_VA
 #define MOCK_DATA_VA DATA_VA
 #define MOCK_SLOT_WORD 1
@@ -112,6 +114,8 @@ static struct mock_drm mock;
  * or the other, so this is a property of the machine and mock_reset leaves it alone. */
 static int mock_g15_hal200;
 #endif
+/* The id mock_kernel gave the kernel of each dispatch decoded last. */
+static uint32_t mock_ids[MOCK_STEPS];
 
 int __real_ioctl(int fd, unsigned long req, ...);
 int __real_open(const char *path, int flags, ...);
@@ -226,6 +230,7 @@ static inline unsigned mock_decode(uint64_t base, uint64_t end, struct mock_step
             *first_slot = slot;
         uint8_t usc[BA_USC_BYTES];
         mock_read(BA_GRID_VA + (uint64_t)slot * BA_USC_BYTES, usc, sizeof(usc));
+        memcpy(&mock_ids[count], usc + MOCK_ID_OFFSET, 4);
 #ifndef BA_AGX3
         /* The two uniform records carry the slot's argument block. */
         for (unsigned j = 0; j < 2; ++j) {
@@ -403,6 +408,10 @@ static inline int mock_wait(struct drm_syncobj_wait *wait)
         return -1;
     }
     if (done > mock.now) {
+        if (!wait->timeout_nsec) { /* a look, not a wait: no time passes */
+            errno = ETIME;
+            return -1;
+        }
         if (done > wait->timeout_nsec) {
             if (wait->timeout_nsec > mock.now)
                 mock.now = wait->timeout_nsec;
@@ -607,7 +616,7 @@ static inline unsigned mock_kernel(struct ba_kernel *k, unsigned id, unsigned co
     k->arg_offset = MOCK_ARG_OFFSET;
     for (unsigned i = 0; i < BA_SLOT_BITS; ++i)
         k->arg_bits[i] = UINT64_C(1) << (MOCK_ARG_SHIFT + i);
-    memcpy(k->usc + 64, &id, 4);
+    memcpy(k->usc + MOCK_ID_OFFSET, &id, 4);
 #else
 #ifdef BA_G14X
     const uint32_t launch[BA_DISPATCH_WORDS] = {4, MOCK_SLOT_BASE, 0, 0x40000000, 32, 1, 1, 32, 1, 1, 0x600fffff};
@@ -617,7 +626,7 @@ static inline unsigned mock_kernel(struct ba_kernel *k, unsigned id, unsigned co
     const uint32_t entry = (uint32_t)(BA_PROGRAM_VA - USC_BASE);
     k->code_patch = 22;
     memcpy(k->usc + k->code_patch, &entry, 4);
-    memcpy(k->usc + 40, &id, 4);
+    memcpy(k->usc + MOCK_ID_OFFSET, &id, 4);
 #endif
     memcpy(k->launch, launch, sizeof(launch));
     return code_cursor + ((k->code_size + 127) & ~127u);

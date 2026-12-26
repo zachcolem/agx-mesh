@@ -11,6 +11,8 @@
 //         transmit slot k for receive slot k over the cable, rings doorbell k
 //   GPU   comm_wait  polls doorbell k, one new line per poll, bounded
 //         comm_add   tensor += receive slot k
+// With GGML_AGX_COMM_FUSE_MARK=1 and a pack that has comm_copy_mark, the last copy of a step also stores the
+// mark: one launch less per step, the same words in the slot and the same host checks.
 //
 // One dma-buf (the backend's staging object) holds both rings, the control
 // page and the doorbells; only the rings are registered with tb_xdma. Tensors
@@ -19,9 +21,32 @@
 // order with the GPU-path reductions, because a registered link refuses the
 // pool calls.
 //
+// How reductions are cut into GPU jobs is local to a rank:
+//   deferred (GGML_AGX_COMM_DEFER=1): one cut per reduction, between its mark
+//   and its wait, so that the end of the job makes the mark visible;
+//   chained (GGML_AGX_COMM_ONE_SUBMIT=1): no cut there. The full barrier after
+//   the mark is enough on G13 (chain_probe checks it), and one job runs from
+//   exchange to exchange. A mark is then not on the GPU until its job is
+//   submitted, and the peer cannot go on without it. Nothing may therefore
+//   wait on this side while a mark it depends on is still open: see feed().
+//
+// The fast chained mode (GGML_AGX_COMM_FAST_CHAIN=1) is chained submission with four additions, each with a
+// switch of its own and each local to a rank. They take the time out of a cut that the cable does not need:
+//   scan      the host follows a transmit slot sixteen words a step and looks at every word once, however
+//             far the copy has got (comm_fast.h). Without it the one look at the whole slot is as fast, but
+//             only good for a slot that is complete; behind a first word, as markless has it, most are not;
+//   markless  no comm_mark. The slot is refilled with BD_EMPTY after every exchange, so its words say
+//             themselves that the copy has run: one launch less, and the host starts that much earlier.
+//             "Mark" below then stands for the copy, and a mark that is open for a copy not yet submitted;
+//   wait      comm_wait_f, whose first lines keep a short pause, so that the GPU sees the ring sooner;
+//   pin       the comm thread keeps to the largest cores this process may use.
+// Without the mark the host depends on the copy's own stores being visible while the job runs on, which the
+// start-up test asks of this GPU before anything relies on it (chain_probe); a GPU that fails it keeps the mark.
+//
 // Doorbells follow local queue order. Check headers follow cable order:
 // the two endpoints can have different numbers of exchanges on other links.
 #include "comm_direct.h"
+#include "comm_fast.h"
 #include "comm_ring.h"
 #include "ggml.h"
 #include <tb_xdma_sum.h>
@@ -39,6 +64,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <mutex>
+#include <pthread.h>
 #include <sched.h>
 #include <string>
 #include <sys/ioctl.h>
@@ -56,6 +82,15 @@ int (*ba_comm_direct_ioctl)(int fd, unsigned long request, void *arg) = nullptr;
 
 namespace {
 
+// Warm pinned boltlink/lib/tb_xdma_sum.h's x86_64 static AVX2/F16C dispatch
+// cache once single-threaded at load time (harmless no-op on aarch64 NEON) so
+// multi-rank in-process TSan runs never race on its lazy initialization.
+[[maybe_unused]] const bool kTbxSumWarmed = [] {
+    float z = 0.0f;
+    tbx_sum_f32(&z, &z, &z, 1);
+    return true;
+}();
+
 // DRM_IOCTL_PRIME_HANDLE_TO_FD, spelled out so this file needs no DRM headers.
 struct PrimeHandle {
     uint32_t handle;
@@ -66,6 +101,8 @@ constexpr unsigned long kPrimeHandleToFd = _IOWR('d', 0x2d, PrimeHandle);
 
 constexpr uint32_t kHelloMagic = 0x44584741u; // "AGXD"
 constexpr uint32_t kHelloVersion = 1;
+constexpr uint32_t kProbeRounds = 4;                // chain_probe: exchanges in its job
+constexpr size_t kProbeBytes = 3 * (size_t)BD_PAGE; // control page and data, doorbells, received copy
 constexpr size_t kSampleCap = 8192;
 constexpr size_t kSlowKeep = 40;
 constexpr size_t kTraceCap = 200000; // statistics level 2: about five 256-token requests
@@ -164,6 +201,18 @@ struct Direct {
     ba_direct_counters n{};
     Samples t_ready, t_xchg;
     Samples t_chain, t_enq_mark, t_enq_wait; // doorbell to next mark (back to back only); time inside each enqueue
+    // A burst is a run of reductions that were each queued before the exchange of the one before: one token of a
+    // decode. t_chain_pos splits t_chain by the position of the reduction in its burst: [1] the 2nd, 4th, ...,
+    // [0] the 3rd, 5th, ... With two reductions per layer these are the two kinds of graph slice. t_turn is the
+    // time between two bursts, from the refilled slot of the last reduction to the first mark of the next burst
+    // (everything a token costs outside its reductions: the last slice, the client's turn, the first slice).
+    Samples t_chain_pos[2], t_turn;
+    Samples t_scan, t_ring, t_refill; // mark seen to whole slot seen; exchange done to doorbells written; then to slot refilled
+    uint64_t burst_pos = 0;           // comm thread
+    // BD_C_SPINS of the last finished comm_wait, read once after each exchange: the doorbell lines it found not
+    // rung before the one that was. 0: the host had rung before the GPU looked (the GPU side of that cut was the
+    // slower one); more: the GPU waited for the host. Buckets: 0, 1, 2, 3-4, 5-8, 9-16, 17-32, 33-64, more.
+    uint64_t spin_hist[9] = {};
     // Caller thread: the cut alone, wall and thread CPU time (a gap between
     // the two is time the caller was not running), and the time from the end
     // of one reduce call to the start of the next.
@@ -194,16 +243,34 @@ struct Direct {
     uint64_t wait_hist[28] = {};  // by log2 of the wait in microseconds
     uint64_t t_first = 0, t_prev_freed = 0; // comm thread
     bool deferring = false;
+    // Chained submission. Under mu: the marks enqueued but, as far as is
+    // known, not submitted yet, each with the submission it is part of.
+    struct OpenMark {
+        uint64_t ordinal, packet;
+    };
+    std::deque<OpenMark> open_marks;
+    bool chain = false;
+    uint32_t chain_marks = 0;     // most marks in one job
+    uint64_t probe_off = 0;       // chain_probe's private pages in the staging buffer
+    uint64_t jobs0 = UINT64_MAX;  // submissions before start
+    bool solo = false;            // the four kernels as a job of their own, for the eviction experiment
     // Experiment: GGML_AGX_COMM_EVICT_KB=<n> adds a kernel touching n KiB of a private buffer between the mark
     // and the wait of a one-submission reduction (GGML_AGX_COMM_EVICT_W=1: it also writes each line).
     uint64_t evict_gpu = 0;
     uint32_t evict_lines = 0;
     bool evict_write = false;
     uint64_t t_bell = 0; // comm thread: doorbell of the previous reduction, when the next was already queued
+    // The fast chained mode, settled by ba_comm_direct_start() and constant while reductions run.
+    bool fast_scan = false;      // transmit slots are looked at sixteen words a step
+    bool markless = false;       // no comm_mark: the first word of a transmit slot stands for it
+    uint32_t fine[2] = {0, 0};   // comm_wait_f: lines that do not grow, and their idle count
+    int pinned = 0;              // CPUs the comm thread was confined to (0: left where it was)
     std::thread thread;
     // Host heartbeat for comm_wait (see beat_thread).
     std::thread beat;
+    const char *submit_mode = "not started"; // for the log
     const char *wait_kernel = "comm_wait"; // "comm_wait_hb" when the heartbeat is on and the pack has it
+    const char *copy_mark_kernel = nullptr; // "comm_copy_mark[_c]" when p.fuse_mark is set and the pack has it
     uint64_t stall_at = 0; // GGML_AGX_COMM_STALL (comm_thread)
     uint32_t stall_ms = 0;
     bool beat_started = false;
@@ -267,8 +334,94 @@ bool params_ok(const ba_direct_params &p)
            p.bell_sets <= 1024 && p.wait_lines >= 1 && p.wait_lines <= BD_BELL_LINES && p.check <= 1 &&
            (!p.check || p.slot_bytes > BD_FRAME) && p.xchg_timeout_ms && p.mark_timeout_ms && p.land_timeout_ms &&
            // The shader adds pauses to a 32-bit count of idle iterations without a heartbeat.
+           p.wait_pause[0] >= 1 && p.wait_pause[0] <= p.wait_pause[2] &&
            p.wait_pause[2] <= (1u << 30) && p.wait_pause[3] <= (1u << 30) &&
-           (!p.wait_pause[3] || (p.beat_us >= 100 && p.beat_us <= 1000000));
+           (!p.wait_pause[3] || (p.beat_us >= 100 && p.beat_us <= 1000000)) &&
+           p.fast_wait[0] <= BD_BELL_LINES && (!p.fast_wait[0] || (p.fast_wait[1] >= 1 && p.fast_wait[1] <= (1u << 30)));
+}
+
+struct WaitCost {
+    uint64_t total_iters;   // all-miss idle iterations across every polled line
+    uint64_t max_gap_iters; // longest uninterruptible pause between two bell/heartbeat polls
+};
+
+// Total and worst-case single-poll-gap idle iterations of a wait, as comm.comp runs it.
+// `fine`: comm_wait_f's two words ({0, 0} for all other wait kernels).
+// `coherent_wait`: comm_wait_c polls inside the pause in steps of 4 (ceil(n/4) serial loads).
+WaitCost wait_cost(const ba_direct_params &p, const uint32_t *fine, bool coherent_wait)
+{
+    WaitCost cost{0, 0};
+    uint32_t n = fine[0] ? fine[1] : p.wait_pause[0];
+    for (uint32_t k = 0; k < p.wait_lines; ++k) {
+        const uint64_t step = coherent_wait ? (((uint64_t)n + 3u) / 4u) * 4u : (uint64_t)n;
+        cost.total_iters += step;
+        if (step > cost.max_gap_iters)
+            cost.max_gap_iters = step;
+        if (k + 1 < fine[0])
+            continue;
+        n = k + 1 == fine[0] ? p.wait_pause[0] : std::min(n + (n >> (p.wait_pause[1] & 31)), p.wait_pause[2]);
+    }
+    return cost;
+}
+
+// Idle iterations of a wait that polls every line, as comm.comp counts them. `fine`: comm_wait_f's two words.
+uint64_t wait_budget(const ba_direct_params &p, const uint32_t *fine)
+{
+    return wait_cost(p, fine, false).total_iters;
+}
+
+// Match agx.c's GGML_AGX_FENCE_WAIT_MS parsing so GPU wait budgets stay
+// strictly below retire_slot()'s deadline (and Aurora's 2 s compute watchdog).
+uint32_t fence_wait_ms()
+{
+    const char *v = getenv("GGML_AGX_FENCE_WAIT_MS");
+    const int ms = v ? atoi(v) : 0;
+    return ms > 0 ? (uint32_t)ms : BD_FENCE_WAIT_DEFAULT_MS;
+}
+
+struct WaitLimits {
+    uint64_t max_total_ns;
+    uint64_t max_gap_ns;
+};
+
+WaitLimits wait_limits_for_fence(uint32_t fence_ms)
+{
+    const uint64_t max_total_ns = (uint64_t)fence_ms * BD_WAIT_BUDGET_PCT * 10000ull;
+    const uint64_t max_gap_ns = std::min<uint64_t>((uint64_t)BD_WAIT_POLL_GAP_MAX_MS * 1000000ull,
+                                                   (uint64_t)fence_ms * 1000000ull / BD_WAIT_POLL_GAP_DIV);
+    return {max_total_ns, max_gap_ns};
+}
+
+// Clamp wait_pause[2] so even at BD_WAIT_ITER_NS_MAX the default GPU wait finishes within
+// BD_WAIT_BUDGET_PCT% of fence_ms and keeps each uninterruptible poll gap within max_gap_ns.
+void fit_wait_to_fence(ba_direct_params &p, uint32_t fence_ms, bool custom_dead)
+{
+    const uint32_t none[2] = {0, 0};
+    const bool coherent = p.coherent_wait != 0;
+    const WaitLimits lim = wait_limits_for_fence(fence_ms);
+    const auto fits = [&](const ba_direct_params &q) {
+        const WaitCost cost = wait_cost(q, none, coherent);
+        return cost.total_iters * BD_WAIT_ITER_NS_MAX <= lim.max_total_ns &&
+               cost.max_gap_iters * BD_WAIT_ITER_NS_MAX <= lim.max_gap_ns;
+    };
+    if (!fits(p)) {
+        uint32_t lo = p.wait_pause[0], hi = p.wait_pause[2];
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo + 1) / 2;
+            ba_direct_params q = p;
+            q.wait_pause[2] = mid;
+            if (fits(q))
+                lo = mid;
+            else
+                hi = mid - 1;
+        }
+        p.wait_pause[2] = lo;
+    }
+    if (!custom_dead && p.wait_pause[3]) {
+        const uint64_t cap = wait_budget(p, none) / 2;
+        if (p.wait_pause[3] > cap)
+            p.wait_pause[3] = (uint32_t)std::max<uint64_t>(p.wait_pause[0], cap);
+    }
 }
 
 // Release every comm_wait queued so far. A wait accepts its own tag or any
@@ -362,10 +515,11 @@ void fail(Direct *c, uint64_t seq, const char *stage, int err, const char *fmt, 
         fprintf(stderr,
                 "[ggml-agx comm direct] rank %d FAILED at reduction seq=%" PRIu64 ", stage: %s, errno %d (%s)%s%s\n"
                 "[ggml-agx comm direct] rank %d view: handed=%" PRIu64 " exchanged=%" PRIu64
-                " marks_queued=%" PRIu64 " gpu_out_seq=%u gpu_fail=%u gpu_fail_seq=%u gpu_wait_lines=%u"
+                " marks_queued=%" PRIu64 " gpu_out_seq=%u%s gpu_fail=%u gpu_fail_seq=%u gpu_wait_lines=%u"
                 " (slot=%u ring=%u check=%u)\n",
                 c->rank, seq, stage, err, strerror(err), detail[0] ? ": " : "", detail, c->rank, c->handed.load(),
                 c->done, c->sync_target.load(), c->ctrl ? rd(c->ctrl + BD_C_OUT_SEQ) : 0,
+                c->markless ? " (no comm_mark runs: it stays)" : "",
                 c->ctrl ? rd(c->ctrl + BD_C_FAIL) : 0, c->ctrl ? rd(c->ctrl + BD_C_FAIL_SEQ) : 0,
                 c->ctrl ? rd(c->ctrl + BD_C_SPINS) : 0, c->p.slot_bytes, c->p.ring_slots, c->p.check);
     }
@@ -423,7 +577,8 @@ bool gpu_failed(Direct *c)
              bits, c->p.wait_pause[3]);
     else if (bits & BD_FAIL_WAIT)
         fail(c, seq, "GPU wait limit (comm_wait polled every doorbell line before the host rang)", ETIMEDOUT,
-             "gpu_fail=0x%x; raise GGML_AGX_COMM_WAIT_PAUSE if the peer is merely slow", bits);
+             "gpu_fail=0x%x; raise GGML_AGX_COMM_WAIT_PAUSE (and GGML_AGX_FENCE_WAIT_MS) if the peer is merely slow",
+             bits);
     else
         fail(c, seq, "GPU read a stale receive slot (check mode header)", EIO, "gpu_fail=0x%x", bits);
     return true;
@@ -506,19 +661,76 @@ bool exchange(Direct *c, const Item &it, const Item *next, tb_xdma_xreg *totals)
     return true;
 }
 
-// Wait for comm_mark of this reduction, then for the slot itself: the mark
-// can reach memory before the last lines of the copy it follows.
+// c->mu held. The first reduction whose mark is enqueued but not submitted.
+uint64_t first_open(Direct *c)
+{
+    const uint64_t sent = ba_submitted(c->backend);
+    while (!c->open_marks.empty() && c->open_marks.front().packet < sent)
+        c->open_marks.pop_front();
+    return c->open_marks.empty() ? UINT64_MAX : c->open_marks.front().ordinal;
+}
+
+// Chained submission, comm thread, while it waits for the mark of the oldest
+// unfinished reduction. Submit the open job when that mark is in it, or when
+// the GPU will run dry behind that mark.
+//
+// The first case is what keeps two ranks from waiting for each other. The
+// caller cuts only now and then, and it may have no reason to come back: an
+// rpc-server whose tensors nobody reads never synchronizes, while the peer
+// cannot complete this exchange, nor anything queued behind it, without the
+// mark. Only this thread knows that somebody waits, so it submits.
+//
+// It must not wait for the device lock: the holder may be draining the GPU,
+// which can take until this thread has rung a doorbell. It need not, either.
+// A holder that waits for the GPU waits for submitted jobs; those precede the
+// open mark in the queue, so all their waits are for exchanges already done.
+// It finishes without this thread and the next try succeeds.
+bool feed(Direct *c)
+{
+    {
+        std::lock_guard<std::mutex> lock(c->mu);
+        if (first_open(c) > c->done + 1)
+            return true;
+    }
+    const int rc = ba_try_cut(c->backend);
+    if (rc > 0) {
+        std::lock_guard<std::mutex> lock(c->mu);
+        ++c->n.flushes;
+    }
+    return rc >= 0;
+}
+
+// Wait for the sign that the copy of this reduction has run, then for the slot itself. The sign is the mark
+// (comm_mark or comm_copy_mark), which can reach memory before the last lines of the copy. Markless, it is the
+// first word of the slot; the other words are waited for in the same way, and no slot is sent before every
+// word is there.
 bool wait_slot(Direct *c, const Item &it, uint64_t *t_mark, bool *late)
 {
     const uint32_t tag = tag_of(it.seq);
     const uint64_t t0 = now_ns();
+    // Markless: every stripe has a copy of its own, in this order, so the first word of the first is first.
+    const uint32_t *first_word = nullptr;
+    for (unsigned lane = 0; c->markless && lane < c->plan.lanes() && !first_word; ++lane) {
+        const Stripe part = stripe(c, it, lane);
+        if (part.bytes)
+            first_word = (const uint32_t *)(c->ring + c->tx_off(it.seq) + part.off + c->data_off);
+    }
     for (;;) {
+        if (c->chain && !feed(c)) {
+            fail(c, it.seq, "submission of an open mark refused by the backend", EIO, nullptr);
+            return false;
+        }
         for (int spin = 0; spin < 1024; ++spin) {
-            if ((int32_t)(rd(c->ctrl + BD_C_OUT_SEQ) - tag) >= 0)
+            if (c->markless ? !first_word || rd(first_word) != BD_EMPTY
+                            : (int32_t)(rd(c->ctrl + BD_C_OUT_SEQ) - tag) >= 0)
                 goto marked;
             relax();
         }
         if (c->err.load())
+            return false;
+        // Markless: a GPU that gave up a wait writes no slot from then on (comm_copy), and there is no mark
+        // to show that its queue went on. The failure word shows it.
+        if (c->markless && gpu_failed(c))
             return false;
         {
             std::lock_guard<std::mutex> lock(c->mu);
@@ -527,8 +739,12 @@ bool wait_slot(Direct *c, const Item &it, uint64_t *t_mark, bool *late)
         }
         const uint64_t waited = now_ns() - t0;
         if (waited > (uint64_t)c->p.mark_timeout_ms * 1000000ull) {
-            fail(c, it.seq, "mark timeout (the GPU never ran comm_mark for this reduction)", ETIMEDOUT,
-                 "waited %u ms", c->p.mark_timeout_ms);
+            if (c->markless)
+                fail(c, it.seq, "slot timeout (the GPU never ran comm_copy for this reduction)", ETIMEDOUT,
+                     "waited %u ms", c->p.mark_timeout_ms);
+            else
+                fail(c, it.seq, "mark timeout (the GPU never ran comm_mark for this reduction)", ETIMEDOUT,
+                     "waited %u ms", c->p.mark_timeout_ms);
             return false;
         }
         // The GPU is computing a layer: stay on the core for the first
@@ -547,18 +763,27 @@ marked:
         const uint32_t *slot = (const uint32_t *)(c->ring + c->tx_off(it.seq) + part.off + c->data_off);
         const size_t words = part.bytes / 4;
         size_t i = 0;
-        for (bool first = true;; first = false) {
-            while (i < words && __atomic_load_n(slot + i, __ATOMIC_ACQUIRE) != BD_EMPTY)
-                ++i;
+        if (!c->fast_scan) {
+            // The usual case: every word is there at the first look (comm_fast.h). Otherwise word by word
+            // from the start of the slot.
+            if (ba_none_equal(slot, words, BD_EMPTY))
+                continue;
+            *late = true;
+        }
+        for (;;) {
+            // fast_scan: sixteen words a step, and on from the word that was still empty, so that every word
+            // is looked at once however far the copy has got.
+            i = ba_first_empty(slot, i, words, BD_EMPTY, c->fast_scan);
             if (i == words)
                 break;
-            if (first)
-                *late = true;
+            // Counted as late after a mark. Markless the host follows the copy as it lands, and this counts
+            // the slots it had to wait for.
+            *late = true;
             if (c->err.load())
                 return false;
             if (now_ns() - *t_mark > (uint64_t)c->p.land_timeout_ms * 1000000ull) {
-                fail(c, it.seq, "transmit slot incomplete after comm_mark", ETIMEDOUT,
-                     "word %zu of %zu still empty after %u ms", i, words, c->p.land_timeout_ms);
+                fail(c, it.seq, c->markless ? "transmit slot incomplete after its first word" : "transmit slot incomplete after comm_mark",
+                     ETIMEDOUT, "word %zu of %zu still empty after %u ms", i, words, c->p.land_timeout_ms);
                 return false;
             }
             relax();
@@ -581,14 +806,21 @@ void comm_thread(Direct *c)
             it = c->q.front();
             named = c->named;
         }
-        uint64_t t_mark = now_ns();
+        uint64_t t_mark = now_ns(), t_landed = 0;
         bool late = false;
         if (it.gpu) {
             if (!wait_slot(c, it, &t_mark, &late))
                 return;
-            if (c->stats && c->t_bell && t_mark > c->t_bell) {
+            if (c->stats) {
+                t_landed = now_ns();
+                c->burst_pos = c->t_bell ? c->burst_pos + 1 : 0;
                 std::lock_guard<std::mutex> lock(c->mu);
-                c->t_chain.add(t_mark - c->t_bell);
+                if (c->t_bell && t_mark > c->t_bell) {
+                    c->t_chain.add(t_mark - c->t_bell);
+                    c->t_chain_pos[c->burst_pos & 1].add(t_mark - c->t_bell);
+                } else if (!c->t_bell && c->t_prev_freed && t_mark > c->t_prev_freed) {
+                    c->t_turn.add(t_mark - c->t_prev_freed);
+                }
             }
         }
         c->t_bell = 0;
@@ -685,6 +917,15 @@ void comm_thread(Direct *c)
             if (c->stats) {
                 c->t_ready.add(t_start - t_mark);
                 c->t_xchg.add(t_end - t_start);
+                if (it.gpu) {
+                    c->t_scan.add(t_landed - t_mark);
+                    c->t_ring.add(t_belled - t_end);
+                    c->t_refill.add(t_freed - t_belled);
+                    unsigned b = spins ? 1 : 0;
+                    while (b && b < 8 && (1u << (b - 1)) < spins)
+                        ++b;
+                    ++c->spin_hist[b];
+                }
             }
         }
         c->cv_done.notify_all();
@@ -967,6 +1208,11 @@ bool reduce_step(Direct *c, ggml_tensor *t, unsigned link, bool zero)
                         // The kernels use 32-bit loads and stores on every binding.
                         ((map.gpu_base + map.offset) & 3) == 0;
     if (!direct) {
+        // Chained: the marks of the queued reductions may still be open.
+        if (c->chain && !ba_cut(c->backend)) {
+            fail(c, c->seq_of(c->handed), "cut before a host-path reduction refused by the backend", EIO, nullptr);
+            return false;
+        }
         // Let the queued reductions finish, then take the GPU out of the way.
         uint64_t handed;
         {
@@ -1023,6 +1269,8 @@ bool reduce_step(Direct *c, ggml_tensor *t, unsigned link, bool zero)
     };
     common(b[0], 1);
     second[0] = c->wait_kernel;
+    b[0].push[BD_P_FINE] = c->fine[0];
+    b[0].push[BD_P_FINE + 1] = c->fine[1];
     b[0].buffers[0] = c->gpu(c->ctrl_off);
     b[0].buffers[1] = c->gpu(c->bell_off(seq));
     unsigned parts = 0;
@@ -1045,11 +1293,21 @@ bool reduce_step(Direct *c, ggml_tensor *t, unsigned link, bool zero)
         add.buffers[3] = c->gpu(c->rx_off(seq) + part.off);
         ++parts;
     }
-    common(a[parts], 1);
-    a[parts].buffers[0] = c->gpu(c->ctrl_off);
-    first[parts] = "comm_mark";
-    if (c->p.one_submit) {
-        // All kernels in one submission: one job boundary less per reduction.
+    // The mark: a launch of its own, or stored by the last copy (its control page is binding 2 already).
+    // Markless: the copies are all of it, and the slot they fill is the mark.
+    unsigned n_first = parts + 1;
+    if (c->markless) {
+        n_first = parts;
+    } else if (c->copy_mark_kernel && parts) {
+        first[parts - 1] = c->copy_mark_kernel;
+        n_first = parts;
+    } else {
+        common(a[parts], 1);
+        a[parts].buffers[0] = c->gpu(c->ctrl_off);
+        first[parts] = "comm_mark";
+    }
+    if (c->solo) {
+        // The eviction experiment: all kernels in one submission of their own.
         // comm_mark's coherent store must reach the host while comm_wait
         // spins later in the same job; if it does not, the wait limit ends it.
         ba_args ev{};
@@ -1061,7 +1319,7 @@ bool reduce_step(Direct *c, ggml_tensor *t, unsigned link, bool zero)
         const char *all[9]{};
         ba_args ops[9]{};
         unsigned used = 0;
-        for (unsigned i = 0; i <= parts; ++i) {
+        for (unsigned i = 0; i < n_first; ++i) {
             all[used] = first[i];
             ops[used++] = a[i];
         }
@@ -1081,15 +1339,28 @@ bool reduce_step(Direct *c, ggml_tensor *t, unsigned link, bool zero)
         return true;
     }
     const uint64_t e0 = c->stats ? now_ns() : 0, e0c = c->stats ? thread_cpu_ns() : 0;
-    if (!ba_enqueue_many(c->backend, first, a, parts + 1)) {
-        fail(c, seq, "enqueue of comm_copy + comm_mark refused by the backend", EIO, nullptr);
+    uint64_t packet = 0;
+    if (!ba_enqueue_many(c->backend, first, a, n_first, &packet)) {
+        fail(c, seq, c->markless ? "enqueue of comm_copy refused by the backend" : "enqueue of comm_copy + comm_mark refused by the backend",
+             EIO, nullptr);
         return false;
     }
-    // The host must see this mark before the GPU starts waiting, and a store
-    // is not visible to it from inside a submission: submit here.
+    // Deferred: the host must see this mark before the GPU starts waiting, and
+    // a store is not visible to it from inside a submission: submit here.
+    bool cut = c->deferring;
+    if (c->chain) {
+        // Chained: go on collecting while the GPU has more than the oldest
+        // unfinished reduction ahead of it. A job must not come back to a ring
+        // slot or a doorbell set it has used: the GPU may still hold those
+        // lines, and only the job boundary is known to drop them.
+        std::lock_guard<std::mutex> lock(c->mu);
+        c->open_marks.push_back({ordinal, packet});
+        cut = first_open(c) <= c->done + 1 || c->open_marks.size() >= c->chain_marks;
+    }
     const uint64_t k0 = c->stats ? now_ns() : 0, k0c = c->stats ? thread_cpu_ns() : 0;
-    if (c->deferring && !ba_cut(c->backend)) {
-        fail(c, seq, "cut after comm_copy + comm_mark refused by the backend", EIO, nullptr);
+    if (cut && !ba_cut(c->backend)) {
+        fail(c, seq, c->markless ? "cut after comm_copy refused by the backend" : "cut after comm_copy + comm_mark refused by the backend",
+             EIO, nullptr);
         return false;
     }
     const uint64_t e1 = c->stats ? now_ns() : 0, k1c = c->stats ? thread_cpu_ns() : 0;
@@ -1103,7 +1374,7 @@ bool reduce_step(Direct *c, ggml_tensor *t, unsigned link, bool zero)
         std::lock_guard<std::mutex> lock(c->mu);
         c->t_enq_mark.add(e1 - e0);
         c->t_enq_wait.add(e2 - e1);
-        if (c->deferring) {
+        if (cut) {
             c->t_cut.add(e1 - k0);
             c->t_cut_cpu.add(k1c - k0c);
         }
@@ -1120,6 +1391,111 @@ bool reduce_step(Direct *c, ggml_tensor *t, unsigned link, bool zero)
     return true;
 }
 
+// Chained submission rests on one property of the GPU: what a kernel stores is
+// visible to the host after the barrier that follows it, while the job runs on,
+// and a wait in the same job sees the host's answer. Try exactly that, before
+// anything depends on it, with one job of a few copy, mark, wait rounds on
+// private pages, with the kernels the reductions will use: a mark stored by the
+// copy itself (GGML_AGX_COMM_FUSE_MARK) has to pass as well. The host rings only
+// after it has seen the mark and the whole copy, so a job without a failed wait
+// proves both directions. The waits are bounded to about half a second, well
+// inside the driver's fence deadline.
+//
+// Markless, the rounds are copy and wait alone, as the reductions will be: the
+// host then has to see the copy with nothing behind it but the wait that it
+// ends, which is more than the test with a mark shows. The wait is the kernel
+// the reductions will use, with a few of its lines fine when it is comm_wait_f.
+// 1: passed. 0: this GPU does not do it. -1: the backend failed.
+int chain_probe(Direct *c, bool markless)
+{
+    constexpr uint32_t words = BD_FRAME / 4, lines = 32;
+    uint8_t *base = (uint8_t *)c->stage.cpu_base + c->probe_off;
+    auto *ctrl = (uint32_t *)base;
+    auto *src = (uint32_t *)(base + BD_FRAME);
+    auto *bells = (uint32_t *)(base + BD_PAGE);
+    auto *dst = (uint32_t *)(base + 2 * BD_PAGE);
+    memset(base, 0, kProbeBytes);
+    ctrl[BD_C_HOT] = 1;
+    for (uint32_t i = 0; i < words; ++i)
+        src[i] = 0x5a000000u + i;
+    std::fill_n(dst, kProbeRounds * words, (uint32_t)BD_EMPTY);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    const char *names[3 * kProbeRounds];
+    ba_args args[3 * kProbeRounds] = {};
+    const uint32_t pause[4] = {256, 1, 1u << 20, 0};
+    size_t used = 0;
+    for (uint32_t r = 0; r < kProbeRounds; ++r) {
+        auto add = [&](const char *name, uint32_t groups, uint64_t b0, uint64_t b1, uint64_t b2) -> ba_args & {
+            ba_args &a = args[used];
+            names[used++] = name;
+            a.push[BD_P_COUNT] = words;
+            a.push[BD_P_SEQ] = r + 1;
+            a.push[BD_P_LINES] = lines;
+            memcpy(a.push + BD_P_PAUSE, pause, sizeof(pause));
+            a.buffers[0] = b0;
+            a.buffers[1] = b1;
+            a.buffers[2] = b2;
+            a.groups[0] = groups;
+            a.groups[1] = a.groups[2] = 1;
+            return a;
+        };
+        const uint64_t page = c->gpu(c->probe_off);
+        // The copy that stores the mark is no part of a markless reduction, and so none of its test.
+        const char *mark_in_copy = markless ? nullptr : c->copy_mark_kernel;
+        add(mark_in_copy ? mark_in_copy : c->p.coherent_data ? "comm_copy_c" : "comm_copy", words / 32,
+            page + BD_FRAME, page + 2 * BD_PAGE + r * BD_FRAME, page);
+        if (!markless && !mark_in_copy)
+            add("comm_mark", 1, page, 0, 0);
+        ba_args &wait = add(c->wait_kernel, 1, page, page + BD_PAGE + r * lines * BD_BELL_STRIDE, 0);
+        // Four fine lines leave the wait most of its half second.
+        wait.push[BD_P_FINE] = c->fine[0] ? 4 : 0;
+        wait.push[BD_P_FINE + 1] = c->fine[0] ? pause[0] : 0;
+    }
+    const uint64_t t0 = now_ns();
+    if (!ba_enqueue_many(c->backend, names, args, used))
+        return -1;
+    uint32_t seen = 0;
+    uint64_t first = 0;
+    for (; seen < kProbeRounds; ++seen) {
+        const uint32_t *slot = dst + seen * words;
+        uint32_t i = 0;
+        while (!markless && rd(ctrl + BD_C_OUT_SEQ) < seen + 1 && !rd(ctrl + BD_C_FAIL) && now_ns() - t0 < 1500000000ull)
+            relax();
+        while (i < words && !rd(ctrl + BD_C_FAIL) && now_ns() - t0 < 1500000000ull)
+            if (rd(slot + i) == src[i])
+                ++i;
+        if (i < words)
+            break;
+        if (!seen)
+            first = now_ns() - t0;
+        for (uint32_t k = 0; k < lines; ++k)
+            wr(bells + (seen * lines + k) * (BD_BELL_STRIDE / 4), seen + 1);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    const uint64_t t1 = now_ns();
+    const bool drained = ba_synchronize(c->backend);
+    const bool ok = drained && seen == kProbeRounds && !rd(ctrl + BD_C_FAIL);
+    char how[64] = "";
+    if (markless || c->fine[0])
+        snprintf(how, sizeof(how), " (%s, %s)", markless ? "no mark" : "with mark", c->wait_kernel);
+    fprintf(stderr,
+            "[ggml-agx comm direct] rank %d: chained submission test%s: %u of %u exchanges inside one GPU job, "
+            "first after %.1f us, all after %.1f us, %s\n",
+            c->rank, how, seen, kProbeRounds, first / 1e3, (t1 - t0) / 1e3, ok ? "passed" : "FAILED");
+    return ok ? 1 : drained ? 0 : -1;
+}
+
+// Counters that live elsewhere while the reductions run.
+void count_jobs(Direct *c)
+{
+    std::lock_guard<std::mutex> lock(c->mu);
+    if (c->quiesced || c->jobs0 == UINT64_MAX)
+        return;
+    c->n.jobs = ba_submitted(c->backend) - c->jobs0;
+    c->n.polled = rd(c->ctrl + BD_C_POLLED);
+}
+
 // Teardown is two steps because only the caller may close the link, and after
 // a failed exchange the driver keeps its registration (UNREG: EBUSY) until the
 // link is closed:
@@ -1132,9 +1508,32 @@ void quiesce(Direct *c, bool link_open)
 {
     if (c->thread_started) {
         // Let reductions already queued finish while the comm thread lives.
+        bool synced = true;
         if (c->started && !c->err.load())
-            ba_synchronize(c->backend);
+            synced = ba_synchronize(c->backend);
+        if (!synced) {
+            int none = 0;
+            c->err.compare_exchange_strong(none, ETIMEDOUT);
+        }
+        if (!synced || c->err.load() || !c->started) {
+            // The GPU did not drain cleanly (for example, a fence wait timed
+            // out before the completion check ran) or an error is already
+            // latched. Release every spinning comm_wait right away so it does
+            // not stay stuck on the GPU while we wait for comm_thread.
+            uint64_t handed;
+            {
+                std::lock_guard<std::mutex> lock(c->mu);
+                c->stop = true;
+                handed = c->handed;
+            }
+            if (c->bells)
+                release_waiters(c, handed);
+            c->cv_work.notify_all();
+            c->cv_done.notify_all();
+        }
         if (c->deferring) {
+            if (c->chain)
+                ba_chain(c->backend, false);
             if (!ba_defer(c->backend, false))
                 fprintf(stderr, "[ggml-agx comm direct] rank %d: could not leave deferred submission\n", c->rank);
             c->deferring = false;
@@ -1150,7 +1549,8 @@ void quiesce(Direct *c, bool link_open)
         c->thread.join();
         c->thread_started = false;
         // Anything still queued on the GPU must not wait for a ring now.
-        release_waiters(c, handed);
+        if (c->bells)
+            release_waiters(c, handed);
     }
     c->started = false;
     // The check must go before the staging object does. This drains the GPU.
@@ -1174,11 +1574,34 @@ void quiesce(Direct *c, bool link_open)
         agx_stop_hook(stop_release, c, 0);
         c->stop_hooked = false;
     }
+    count_jobs(c);
     if (c->stats) {
-        c->t_ready.print("mark seen to exchange start", c->rank);
+        // Markless the first word of the slot is what the host sees first, and the copy is still landing then.
+        c->t_ready.print(c->markless ? "first slot word seen to exchange start" : "mark seen to exchange start", c->rank);
         c->t_xchg.print("exchange", c->rank);
-        c->t_chain.print("doorbell to next mark seen (next already queued)", c->rank);
-        c->t_enq_mark.print("inside enqueue of copy+mark", c->rank);
+        c->t_chain.print(c->markless ? "doorbell to next first slot word seen (next already queued)"
+                                     : "doorbell to next mark seen (next already queued)",
+                         c->rank);
+        c->t_chain_pos[1].print(c->markless ? "doorbell to next first slot word seen, 2nd, 4th, ... reduction of a burst"
+                                            : "doorbell to next mark seen, 2nd, 4th, ... reduction of a burst",
+                                c->rank);
+        c->t_chain_pos[0].print(c->markless ? "doorbell to next first slot word seen, 3rd, 5th, ... reduction of a burst"
+                                            : "doorbell to next mark seen, 3rd, 5th, ... reduction of a burst",
+                                c->rank);
+        c->t_turn.print(c->markless ? "between bursts: slot refilled to next first slot word seen (nothing was queued)"
+                                    : "between bursts: slot refilled to next mark seen (nothing was queued)",
+                        c->rank);
+        c->t_scan.print(c->markless ? "first slot word seen to whole slot seen" : "mark seen to whole slot seen", c->rank);
+        c->t_ring.print("exchange done to doorbells written", c->rank);
+        c->t_refill.print("doorbells written to slot refilled", c->rank);
+        fprintf(stderr,
+                "[ggml-agx comm direct] rank=%d doorbell lines comm_wait found not rung (0: rung before its first look), "
+                "sampled after each exchange: 0:%" PRIu64
+                " 1:%" PRIu64 " 2:%" PRIu64 " 3-4:%" PRIu64 " 5-8:%" PRIu64 " 9-16:%" PRIu64 " 17-32:%" PRIu64 " 33-64:%" PRIu64
+                " more:%" PRIu64 "\n",
+                c->rank, c->spin_hist[0], c->spin_hist[1], c->spin_hist[2], c->spin_hist[3], c->spin_hist[4],
+                c->spin_hist[5], c->spin_hist[6], c->spin_hist[7], c->spin_hist[8]);
+        c->t_enq_mark.print(c->markless ? "inside enqueue of copy" : "inside enqueue of copy+mark", c->rank);
         c->t_enq_wait.print("inside enqueue of wait+add", c->rank);
         c->t_cut.print("inside the cut alone, wall", c->rank);
         c->t_cut_cpu.print("inside the cut alone, thread CPU", c->rank);
@@ -1214,6 +1637,17 @@ void quiesce(Direct *c, bool link_open)
                 " late_slots=%" PRIu64 " max_wait_lines=%u/%u\n",
                 c->rank, c->n.exchanges, c->n.gpu, c->n.host_chunks, c->n.rx_direct, c->n.rx_copied,
                 c->n.named, c->n.late, c->n.max_spins, c->p.wait_lines);
+        fprintf(stderr,
+                "[ggml-agx comm direct] rank=%d submit=%s gpu_jobs=%" PRIu64 " (%.2f per GPU-path reduction) "
+                "flushed_by_comm_thread=%" PRIu64 " wait=%s one_line_rings=%" PRIu64 "\n",
+                c->rank, c->submit_mode, c->n.jobs, c->n.gpu ? (double)c->n.jobs / (double)c->n.gpu : 0.0,
+                c->n.flushes, c->wait_kernel, c->n.polled);
+        if (c->n.fast)
+            fprintf(stderr,
+                    "[ggml-agx comm direct] rank=%d fast chain: scan=%d markless=%d fine_wait_lines=%u fine_wait_idle=%u "
+                    "pinned_cpus=%d%s\n",
+                    c->rank, (int)c->fast_scan, (int)c->markless, c->fine[0], c->fine[1], c->pinned,
+                    c->markless ? " (late_slots: slots still landing when their first word was seen)" : "");
         fprintf(stderr,
                 "[ggml-agx comm direct] rank=%d host_path_ms=%.1f large_wire=%s chunks16=%" PRIu64 " clamped16=%" PRIu64 "\n",
                 c->rank, c->host_ns / 1e6, c->p.large_wire == 1 ? "f16" : c->p.large_wire == 2 ? "bf16" : "f32",
@@ -1266,25 +1700,59 @@ ba_direct_params ba_direct_default_params()
     p.check = env_u32("GGML_AGX_COMM_CHECK", 0) ? 1 : 0;
     p.coherent_data = env_u32("GGML_AGX_COMM_COHERENT", 0) ? 1 : 0;
     p.one_submit = env_u32("GGML_AGX_COMM_ONE_SUBMIT", 0) ? 1 : 0;
+    p.coherent_wait = env_u32("GGML_AGX_COMM_COHERENT_WAIT", 0) ? 1 : 0;
     p.defer = env_u32("GGML_AGX_COMM_DEFER", 0) ? 1 : 0;
+    p.fuse_mark = env_u32("GGML_AGX_COMM_FUSE_MARK", 0) ? 1 : 0;
     p.wait_lines = env_u32("GGML_AGX_COMM_WAIT_LINES", BD_BELL_LINES);
     // Initial idle count, growth shift, maximum count, and heartbeat timeout
     // in idle iterations. A zero heartbeat timeout uses the whole wait budget.
-    const uint32_t pause[4] = {64, 3, 1u << 23, env_u32("GGML_AGX_COMM_DEAD_ITERS", 1u << 25)};
+    // The default cap (3<<18 = 786432) keeps both comm_wait_hb (~1.17 s @ 26.7 ns,
+    // <= 1.53 s @ 35 ns) and comm_wait_f (~0.67 s @ 26.7 ns, <= 0.87 s @ 35 ns)
+    // strictly inside agx.c's 2000 ms fence wait (and Aurora's compute watchdog),
+    // with the dead-host heartbeat timeout (1<<24 ~= 0.45 s) strictly below both.
+    const char *dead_env = getenv("GGML_AGX_COMM_DEAD_ITERS");
+    const bool custom_dead = dead_env && *dead_env;
+    const uint32_t pause[4] = {64, 3, 3u << 18, env_u32("GGML_AGX_COMM_DEAD_ITERS", 1u << 24)};
     memcpy(p.wait_pause, pause, sizeof(pause));
     p.beat_us = env_u32("GGML_AGX_COMM_BEAT_US", 10000);
+    bool custom_pause = false;
     if (const char *v = getenv("GGML_AGX_COMM_WAIT_PAUSE")) {
-        unsigned a, b, c;
-        if (sscanf(v, "%u,%u,%u", &a, &b, &c) == 3 && a >= 1 && b <= 31 && c >= a) {
-            const uint32_t set[4] = {a, b, c, p.wait_pause[3]};
+        unsigned long long a = 0, b = 0, c = 0;
+        if (sscanf(v, "%llu,%llu,%llu", &a, &b, &c) == 3 && a >= 1 && b <= 31 && c >= a) {
+            const uint32_t set[4] = {
+                (uint32_t)std::min<unsigned long long>(a, UINT32_MAX),
+                (uint32_t)b,
+                (uint32_t)std::min<unsigned long long>(c, UINT32_MAX),
+                p.wait_pause[3],
+            };
             memcpy(p.wait_pause, set, sizeof(set));
+            custom_pause = true;
         }
     }
+    if (!custom_pause)
+        fit_wait_to_fence(p, fence_wait_ms(), custom_dead);
     p.xchg_timeout_ms = env_u32("GGML_AGX_COMM_XCHG_MS", 5000);
     p.mark_timeout_ms = env_u32("GGML_AGX_COMM_MARK_MS", 30000);
     p.land_timeout_ms = env_u32("GGML_AGX_COMM_LAND_MS", 2000);
     if (const char *v = getenv("GGML_AGX_COMM_LARGE_WIRE"))
         p.large_wire = !strcmp(v, "f16") ? 1 : !strcmp(v, "bf16") ? 2 : 0;
+    // The fast chained mode: one switch for chained submission with every mechanism, and one for each.
+    const uint32_t fast = env_u32("GGML_AGX_COMM_FAST_CHAIN", 0) ? 1 : 0;
+    if (fast)
+        p.one_submit = 1;
+    p.fast_scan = env_u32("GGML_AGX_COMM_FAST_SCAN", fast) ? 1 : 0;
+    p.fast_markless = env_u32("GGML_AGX_COMM_FAST_MARKLESS", fast) ? 1 : 0;
+    p.fast_pin = env_u32("GGML_AGX_COMM_FAST_PIN", fast) ? 1 : 0;
+    // 24 lines at the first idle count cover a usual exchange and leave the wait a third of its budget.
+    const uint32_t fine[2] = {24, p.wait_pause[0]};
+    unsigned long long lines = 0, idle = 0;
+    const char *v = getenv("GGML_AGX_COMM_FAST_WAIT");
+    if (v && sscanf(v, "%llu,%llu", &lines, &idle) == 2) {
+        p.fast_wait[0] = (uint32_t)std::min<unsigned long long>(lines, UINT32_MAX);
+        p.fast_wait[1] = (uint32_t)std::min<unsigned long long>(idle, UINT32_MAX);
+    } else if (env_u32("GGML_AGX_COMM_FAST_WAIT", fast)) {
+        memcpy(p.fast_wait, fine, sizeof(fine));
+    }
     return p;
 }
 
@@ -1315,8 +1783,11 @@ void *ba_comm_direct_prepare_params(ggml_backend_t backend, int rank, int xdma_f
 {
     const ba_direct_params p = params ? *params : ba_direct_default_params();
     if (!backend || xdma_fd < 0 || !params_ok(p)) {
-        fprintf(stderr, "[ggml-agx comm direct] rank %d: invalid settings (slot=%u ring=%u bells=%u lines=%u)\n",
-                rank, p.slot_bytes, p.ring_slots, p.bell_sets, p.wait_lines);
+        char fine[48] = "";
+        if (p.fast_wait[0])
+            snprintf(fine, sizeof(fine), " fast_wait=%u,%u", p.fast_wait[0], p.fast_wait[1]);
+        fprintf(stderr, "[ggml-agx comm direct] rank %d: invalid settings (slot=%u ring=%u bells=%u lines=%u%s)\n",
+                rank, p.slot_bytes, p.ring_slots, p.bell_sets, p.wait_lines, fine);
         return nullptr;
     }
     auto *c = new Direct();
@@ -1328,7 +1799,8 @@ void *ba_comm_direct_prepare_params(ggml_backend_t backend, int rank, int xdma_f
     const uint64_t ring_bytes = 2ull * p.ring_slots * p.slot_bytes;
     c->ctrl_off = ring_bytes;
     c->bells_off = ring_bytes + BD_PAGE;
-    const size_t total = (size_t)(c->bells_off + (uint64_t)p.bell_sets * BD_BELL_SET_BYTES);
+    c->probe_off = c->bells_off + (uint64_t)p.bell_sets * BD_BELL_SET_BYTES;
+    const size_t total = (size_t)c->probe_off + (p.one_submit ? kProbeBytes : 0);
     if (!ba_staging_alloc(backend, total, &c->stage) || !c->stage.cpu_base || c->stage.offset ||
         c->stage.size < total) {
         fprintf(stderr, "[ggml-agx comm direct] rank %d: no staging buffer of %zu bytes\n", rank, total);
@@ -1363,11 +1835,18 @@ void *ba_comm_direct_prepare_params(ggml_backend_t backend, int rank, int xdma_f
     return c;
 }
 
+uint64_t ba_direct_wait_budget(const ba_direct_params *p, bool fine)
+{
+    const uint32_t none[2] = {0, 0};
+    return p && params_ok(*p) ? wait_budget(*p, fine ? p->fast_wait : none) : 0;
+}
+
 bool ba_comm_direct_counters(void *direct_ctx, ba_direct_counters *out)
 {
     auto *c = static_cast<Direct *>(direct_ctx);
     if (!c || !out)
         return false;
+    count_jobs(c);
     std::lock_guard<std::mutex> lock(c->mu);
     *out = c->n;
     return true;
@@ -1501,6 +1980,24 @@ bool ba_comm_direct_start(void *direct_ctx, bool stats)
             c->p.wait_pause[3] = 0;
         }
     }
+    // As for comm_wait_hb: a pack built before comm_copy_mark keeps the separate mark.
+    if (c->p.fuse_mark) {
+        const char *name = c->p.coherent_data ? "comm_copy_mark_c" : "comm_copy_mark";
+        if (ba_has_kernel(c->backend, name)) {
+            c->copy_mark_kernel = name;
+        } else {
+            fprintf(stderr, "[ggml-agx comm direct] rank %d: this pack has no %s; the mark stays a launch of its own\n",
+                    c->rank, name);
+            c->p.fuse_mark = 0;
+        }
+    }
+    if (c->p.coherent_wait) {
+        if (ba_has_kernel(c->backend, "comm_wait_c"))
+            c->wait_kernel = "comm_wait_c";
+        else
+            fprintf(stderr, "[ggml-agx comm direct] rank %d: this pack has no comm_wait_c, using %s\n", c->rank,
+                    c->wait_kernel);
+    }
     try {
         c->thread = std::thread(comm_thread, c);
         c->thread_started = true;
@@ -1523,27 +2020,141 @@ bool ba_comm_direct_start(void *direct_ctx, bool stats)
         }
         c->stop_hooked = true;
     }
+    const bool prev_async = ba_is_async(c->backend);
     if (!ba_async_enable(c->backend)) {
         fprintf(stderr, "[ggml-agx comm direct] rank %d: the backend refused asynchronous mode\n", c->rank);
         return false;
     }
+    bool chain = false, markless = false;
+    auto rollback = [&]() {
+        if (c->deferring) {
+            ba_defer(c->backend, false);
+            c->deferring = false;
+        }
+        if (chain) {
+            ba_chain(c->backend, false);
+            chain = false;
+        }
+        if (c->check_set) {
+            ba_set_completion_check(c->backend, nullptr, nullptr);
+            c->check_set = false;
+        }
+        if (!prev_async)
+            ba_async_disable(c->backend);
+    };
     if (!ba_set_completion_check(c->backend, completion_check, c)) {
         fprintf(stderr, "[ggml-agx comm direct] rank %d: the backend refused the completion check\n", c->rank);
+        rollback();
         return false;
     }
     c->check_set = true;
+    const uint32_t evict_kb = c->p.one_submit ? env_u32("GGML_AGX_COMM_EVICT_KB", 0) : 0;
+    c->solo = evict_kb != 0;
+    // Chaining needs a GPU that joins streams and shows stores inside a job.
+    // Without either, deferred submission does the same work with more jobs.
+    const char *const plain_wait = c->wait_kernel;
+    if (c->p.one_submit && !c->solo) {
+        chain = ba_chain(c->backend, true);
+        // The two fast mechanisms that change what the GPU runs are part of the test, and a GPU that fails
+        // it gives them up one at a time: first the mark comes back, then the plain wait.
+        bool fine = c->p.fast_wait[0] != 0;
+        markless = c->p.fast_markless != 0;
+        const bool poll_one = !strcmp(plain_wait, "comm_wait_c");
+        if (chain && fine && (poll_one || !ba_has_kernel(c->backend, "comm_wait_f"))) {
+            fprintf(stderr, "[ggml-agx comm direct] rank %d: %s, using %s\n", c->rank,
+                    poll_one ? "comm_wait_c was asked for, which has no fine lines" : "this pack has no comm_wait_f",
+                    plain_wait);
+            fine = false;
+        }
+        while (chain) {
+            c->wait_kernel = fine ? "comm_wait_f" : plain_wait;
+            c->fine[0] = fine ? c->p.fast_wait[0] : 0;
+            c->fine[1] = fine ? c->p.fast_wait[1] : 0;
+            const int rc = chain_probe(c, markless);
+            if (rc > 0)
+                break;
+            if (rc == 0 && markless) {
+                fprintf(stderr,
+                        "[ggml-agx comm direct] rank %d: this GPU does not show a copy to the host without comm_mark "
+                        "behind it: keeping the mark\n",
+                        c->rank);
+                markless = false;
+            } else if (rc == 0 && fine) {
+                fprintf(stderr, "[ggml-agx comm direct] rank %d: comm_wait_f failed the test, using %s\n", c->rank,
+                        plain_wait);
+                fine = false;
+            } else {
+                ba_chain(c->backend, false);
+                chain = false;
+            }
+        }
+        if (!chain) {
+            fprintf(stderr, "[ggml-agx comm direct] rank %d: no chained submission on this GPU, using deferred\n",
+                    c->rank);
+            c->wait_kernel = plain_wait;
+            c->fine[0] = c->fine[1] = 0;
+        }
+    }
+    if (!chain && (c->p.fast_scan || c->p.fast_markless || c->p.fast_wait[0] || c->p.fast_pin))
+        fprintf(stderr, "[ggml-agx comm direct] rank %d: the fast chained mode needs chained submission: off\n", c->rank);
+    // Validate the wait schedule AFTER selecting the actual wait kernel (comm_wait,
+    // comm_wait_hb, comm_wait_f, or comm_wait_c). Refuse any override whose total
+    // worst-case wait exceeds BD_WAIT_BUDGET_PCT% of GGML_AGX_FENCE_WAIT_MS or whose
+    // longest single uninterruptible gap between polls exceeds the poll-gap limit
+    // (which would delay abort tags and heartbeat checks). Never warn-and-continue.
+    {
+        const uint32_t fence_ms = fence_wait_ms();
+        const WaitLimits lim = wait_limits_for_fence(fence_ms);
+        const bool is_coherent = !strcmp(c->wait_kernel, "comm_wait_c");
+        const WaitCost cost = wait_cost(c->p, c->fine, is_coherent);
+        const uint64_t total_ns = cost.total_iters * BD_WAIT_ITER_NS_MAX;
+        const uint64_t gap_ns = cost.max_gap_iters * BD_WAIT_ITER_NS_MAX;
+        if (total_ns > lim.max_total_ns || gap_ns > lim.max_gap_ns) {
+            rollback();
+            fprintf(stderr,
+                    "[ggml-agx comm direct] rank %d: refusing unsafe %s wait schedule: total budget %" PRIu64
+                    " iters (%.1f ms @ %u ns/iter; limit %.1f ms = %u%% of GGML_AGX_FENCE_WAIT_MS=%u ms), "
+                    "longest poll gap %" PRIu64 " iters (%.1f ms; limit %.1f ms); lower GGML_AGX_COMM_WAIT_PAUSE / "
+                    "GGML_AGX_COMM_FAST_WAIT or raise GGML_AGX_FENCE_WAIT_MS\n",
+                    c->rank, c->wait_kernel, cost.total_iters, (double)total_ns / 1e6, BD_WAIT_ITER_NS_MAX,
+                    (double)lim.max_total_ns / 1e6, BD_WAIT_BUDGET_PCT, fence_ms, cost.max_gap_iters,
+                    (double)gap_ns / 1e6, (double)lim.max_gap_ns / 1e6);
+            return false;
+        }
+    }
     // Graph slices and reduction kernels then share submissions; reduce_step()
-    // cuts once, between the mark and the wait.
-    if (c->p.defer && !c->p.one_submit) {
+    // decides where they are cut.
+    if ((c->p.defer || c->p.one_submit) && !c->solo) {
         if (!ba_defer(c->backend, true)) {
+            rollback();
             fprintf(stderr, "[ggml-agx comm direct] rank %d: the backend refused deferred submission\n", c->rank);
             return false;
         }
         c->deferring = true;
     }
-    if (const uint32_t kb = env_u32("GGML_AGX_COMM_EVICT_KB", 0); kb && c->p.one_submit) {
+    if (chain) {
+        c->chain_marks = std::min(c->p.ring_slots, c->p.bell_sets);
+        if (c->p.fast_pin) {
+            // Only ever fewer CPUs than the process was given, and none when they are all one size.
+            const char *root = getenv("GGML_AGX_COMM_CPU_SYSFS"); // tests
+            cpu_set_t allowed, big;
+            if (!pthread_getaffinity_np(c->thread.native_handle(), sizeof(allowed), &allowed) &&
+                ba_big_cpus(&allowed, &big, root && *root ? root : "/sys/devices/system/cpu") &&
+                !pthread_setaffinity_np(c->thread.native_handle(), sizeof(big), &big))
+                c->pinned = CPU_COUNT(&big);
+        }
+        std::lock_guard<std::mutex> lock(c->mu);
+        c->chain = true;
+        c->n.chained = true;
+        c->fast_scan = c->p.fast_scan != 0;
+        c->markless = markless;
+        c->n.fast = (c->fast_scan ? BD_FAST_SCAN : 0) | (c->markless ? BD_FAST_MARKLESS : 0) |
+                    (c->fine[0] ? BD_FAST_WAIT : 0) | (c->pinned ? BD_FAST_PIN : 0);
+    }
+    if (const uint32_t kb = evict_kb) {
         const size_t bytes = size_t(kb) << 10;
         if (!ba_evict_buffer || !ba_evict_buffer(c->backend, bytes, &c->evict_gpu)) {
+            rollback();
             fprintf(stderr, "[ggml-agx comm direct] rank %d: no buffer for the eviction experiment\n", c->rank);
             return false;
         }
@@ -1552,15 +2163,46 @@ bool ba_comm_direct_start(void *direct_ctx, bool stats)
         fprintf(stderr, "[ggml-agx comm direct] rank %d: eviction experiment, %u KiB (%u lines), %s\n", c->rank, kb,
                 c->evict_lines, c->evict_write ? "read and write" : "read");
     }
+    c->submit_mode = c->chain ? "chained" : c->deferring ? "deferred" : c->solo ? "one" : "two";
+    c->jobs0 = ba_submitted(c->backend);
     c->started = true;
     fprintf(stderr,
             "[ggml-agx comm direct] rank %d started: %u slots of %u bytes each way, %u doorbell sets, check=%u, "
-            "wait %u lines pause %u growing by >>%u to %u, heartbeat every %u us, dead after %u idle iterations, submit=%s\n",
+            "wait %u lines pause %u growing by >>%u to %u, heartbeat every %u us, dead after %u idle iterations, submit=%s, "
+            "mark=%s\n",
             c->rank, c->p.ring_slots, c->p.slot_bytes, c->p.bell_sets, c->p.check, c->p.wait_lines,
             c->p.wait_pause[0], c->p.wait_pause[1], c->p.wait_pause[2], c->p.wait_pause[3] ? c->p.beat_us : 0,
             c->p.wait_pause[3],
-            c->deferring ? "deferred" : c->p.one_submit ? "one" : "two");
+            c->submit_mode, c->markless ? "none" : c->copy_mark_kernel ? "fused" : "own");
+    if (c->chain)
+        fprintf(stderr, "[ggml-agx comm direct] rank %d chains up to %u reductions into one GPU job\n", c->rank,
+                c->chain_marks);
+    if (c->chain && (c->p.fast_scan || c->p.fast_markless || c->p.fast_wait[0] || c->p.fast_pin)) {
+        const uint32_t none[2] = {0, 0};
+        char wait[160] = "as before", pin[64] = "not asked for";
+        if (c->fine[0])
+            snprintf(wait, sizeof(wait), "%u lines of %u idle iterations first, %" PRIu64 " in a whole wait (%" PRIu64 " without)",
+                     c->fine[0], c->fine[1], wait_budget(c->p, c->fine), wait_budget(c->p, none));
+        if (c->pinned)
+            snprintf(pin, sizeof(pin), "on the %d largest CPUs", c->pinned);
+        else if (c->p.fast_pin)
+            snprintf(pin, sizeof(pin), "left alone, the CPUs it may use are one size");
+        fprintf(stderr,
+                "[ggml-agx comm direct] rank %d fast chain: slot scan %s, %s, wait %s (%s), comm thread %s\n",
+                c->rank, c->fast_scan ? "sixteen words a step, every word once" : "one look, then word by word",
+                c->markless ? "no comm_mark (the slot is the sign)" : c->copy_mark_kernel ? "mark kept, in the copy" : "comm_mark kept",
+                c->wait_kernel, wait, pin);
+    }
     return true;
+}
+
+uint32_t ba_comm_direct_mode(void *direct_ctx)
+{
+    auto *c = static_cast<Direct *>(direct_ctx);
+    if (!c || !c->started)
+        return 0;
+    std::lock_guard<std::mutex> lock(c->mu);
+    return 1u | (c->n.chained ? 2u : 0u) | c->n.fast << 8;
 }
 
 bool ba_comm_direct_allreduce(void *direct_ctx, struct ggml_tensor **tensors)

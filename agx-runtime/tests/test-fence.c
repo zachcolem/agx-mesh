@@ -157,6 +157,38 @@ static void test_throttle(void)
     puts("PASS a window keeps at most that many submissions in flight, GPU never idle from 2 up");
 }
 
+// Wide packets (ba_wide): each is one command in the same fence ring. ba_queue_ready tells whether the next one
+// would have to wait, and the region of a slot is not written before its fence was waited for (mock_verify).
+static void test_wide(void)
+{
+    open_device();
+#ifdef BA_G13
+    assert(ba_wide(dev, 1));
+    mock.command_ns = 30 * MOCK_MS;
+    mock.submit_ns = 0;
+    struct ba_span spans[100];
+    unsigned refused = 0;
+    for (unsigned round = 0; round < 400; ++round) {
+        const unsigned n = 2 + random32() % 99;
+        for (unsigned i = 0; i < n; ++i)
+            spans[i] = (struct ba_span){(round * 7 + i) % 512, 1, 0};
+        const unsigned commands = mock.commands;
+        const int ready = ba_queue_ready(dev);
+        const int64_t t0 = mock.now;
+        refused += !ready;
+        assert(!ba_queue_many(dev, spans, n) && mock.commands == commands + 1);
+        assert(ready == (mock.now == t0) && !mock.timeouts);
+        mock_host(random32() % (50 * MOCK_MS));
+    }
+    assert(!ba_drain(dev) && !ba_busy(dev) && mock.depth_max == AGX_FENCE_SLOTS);
+    assert(refused && refused < 400 && !ba_wide(dev, 0));
+#else
+    assert(!ba_wide(dev, 1));
+#endif
+    close_device();
+    puts("PASS wide packets take their turn in the fence ring, and a look at the next slot never waits");
+}
+
 // Every way to use the slots: the waits still go oldest first.
 static void test_order(void)
 {
@@ -166,6 +198,7 @@ static void test_order(void)
     quiet(saved);
     assert(ctx && ctx->fence_wait_ms == 2000);
     const size_t offset = offsetof(struct image, single), length = ctx->lengths[ADD];
+    unsigned looks_ready = 0, looks_busy = 0;
     for (unsigned round = 0; round < 20000; ++round) {
         unsigned live = 0, free_slot = AGX_FENCE_SLOTS;
         const unsigned start = random32() % AGX_FENCE_SLOTS;
@@ -185,7 +218,13 @@ static void test_order(void)
             const unsigned slot = random32() % AGX_FENCE_SLOTS;
             const uint64_t mine = ctx->order[slot];
             const int was_live = ctx->live[slot] != 0;
+            // agx_ready takes no time and tells whether agx_retire will, older submissions included.
+            const int64_t t0 = mock.now;
+            const int ready = agx_ready(ctx, slot);
+            assert(mock.now == t0 && (ready || was_live));
             assert(!agx_retire(ctx, slot) && !ctx->live[slot]);
+            assert(ready == (mock.now == t0) && agx_ready(ctx, slot));
+            ready ? ++looks_ready : ++looks_busy;
             // It took every older submission with it and nothing newer.
             for (unsigned i = 0; was_live && i < AGX_FENCE_SLOTS; ++i)
                 assert(!ctx->live[i] || ctx->order[i] > mine);
@@ -205,6 +244,7 @@ static void test_order(void)
         assert(!mock.timeouts);
     }
     assert(!agx_drain(ctx) && mock.submits > 5000);
+    assert(looks_ready > 500 && looks_busy > 500 && !agx_ready(ctx, AGX_FENCE_SLOTS));
     agx_close(ctx);
     close(mock.fd);
     puts("PASS waits go oldest submission first for any use of the fence slots");
@@ -350,6 +390,7 @@ int main(void)
         test_prefill();
         test_throttle();
         test_order();
+        test_wide();
         test_limit();
         test_error(0);
         test_error(1);

@@ -812,6 +812,14 @@ layout(binding = 7) """ + gdn[last:]
                 shutil.copyfile(Path(__file__).with_name(filename), root / filename)
                 for rows in (2, 4):
                     add(f"mv_{fmt}_fast_r{rows}", filename, f"ROWS={rows}")
+    # Append last, after every kernel above: these were added later and must not move an older code offset.
+    if os.environ.get("GGML_AGX_COMM") == "1":
+        from comm_pack import build_late as build_comm_late
+        build_comm_late(root, add)
+
+    # G13S kernels added after the late comm kernels. Every block below is appended after all of the above,
+    # in the order the blocks were added, so each older pack stays an exact prefix of a newer one.
+    if g13:
         # Single-token decode kernels selected by GGML_AGX_SOLO3 at runtime. Append last.
         if os.environ.get("GGML_AGX_SOLO3") == "1":
             for src in ("solo3_post.comp", "solo3_norm.comp", "solo3_attn.comp", "solo3_q8_qgkv.comp"):
@@ -910,6 +918,11 @@ layout(binding = 7) """ + gdn[last:]
             add("id_mmr_gu_q4k_8x8", "q36_id_mmr.comp", "FMT=4 MR=1 FUSED_GU=1")
             add("id_mmr_q8_32x8", "q36_id_mmr.comp", "FMT=8 MR=4 FUSED_GU=0")
             add("id_mmr_gu_q8_16x8", "q36_id_mmr.comp", "FMT=8 MR=2 FUSED_GU=1")
+
+    # Appended last so earlier packs stay an exact prefix.
+    if os.environ.get("GGML_AGX_COMM") == "1":
+        from comm_pack import build_last
+        build_last(add)
 
     # Decode-once dense matmul for wide batches: the weights of a 256-wide block become FP16 once and
     # a dense FP16 loop multiplies them with every column (dqg.comp). GGML_AGX_DEQUANT_GEMM selects

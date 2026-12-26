@@ -542,6 +542,12 @@ static void agx_comm_free(void *comm_ctx_v) {
     destroy_comm(static_cast<AgxComm *>(comm_ctx_v));
 }
 
+// See ba_comm_direct_mode(). 0 on the host-staged path.
+static uint32_t agx_comm_direct_mode(void *comm_ctx_v) {
+    auto *comm = static_cast<AgxComm *>(comm_ctx_v);
+    return comm && comm->direct ? ba_comm_direct_mode(comm->direct) : 0;
+}
+
 static bool agx_comm_allreduce_tensor(void *comm_ctx_v, struct ggml_tensor **tensors) {
     if (!comm_ctx_v || !tensors || !tensors[0])
         return false;
@@ -670,6 +676,8 @@ __attribute__((weak)) bool ba_comm_direct_allreduce(void *, struct ggml_tensor *
     return false;
 }
 
+__attribute__((weak)) uint32_t ba_comm_direct_mode(void *) { return 0; }
+
 __attribute__((weak)) void ba_comm_direct_quiesce(void *) {}
 
 __attribute__((weak)) void ba_comm_direct_free(void *) {}
@@ -685,5 +693,7 @@ void *ba_comm_get_proc_address(const char *name) {
         return (void *)agx_comm_free;
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0)
         return (void *)agx_comm_allreduce_tensor;
+    if (strcmp(name, "ggml_agx_comm_direct_mode") == 0)
+        return (void *)agx_comm_direct_mode;
     return nullptr;
 }

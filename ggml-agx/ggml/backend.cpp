@@ -46,14 +46,19 @@ using u64 = uint64_t;
 // moves it (default 8192): each command must still end within the fence wait.
 static size_t setting(const char *name, size_t least, size_t fallback);
 static const size_t command_budget = setting("GGML_AGX_COMMAND_BUDGET_MB", 1, 8192) << 20;
-// GGML_AGX_QUEUE_DEPTH: how many commands may be in flight at once (default
-// 4; 0 leaves it to the fence ring, 1 waits for each command before the next
-// is submitted). From 2 up the GPU always has the next command when one ends,
-// so a deeper queue buys no speed: the depth only bounds how much GPU work
-// stands behind a stop, a failed command or a process that is killed. A
-// backend whose transport defers submissions or checks completions is never
-// held back: its commands can wait for the peer.
-static const unsigned queue_depth = unsigned(setting("GGML_AGX_QUEUE_DEPTH", 0, 4));
+// GGML_AGX_QUEUE_DEPTH: how many commands may be in flight at once. Unset,
+// synchronous backends wait for each command before submitting the next (1)
+// and queued backends leave it to the fence ring (0), matching c9d6a67.
+// Setting a number >= 0 overrides both (0 leaves it to the fence ring, 1
+// waits for each command, 2+ overlaps CPU encoding with GPU execution while
+// bounding unretired work). A backend whose transport defers submissions or
+// checks completions is never held back: its commands can wait for the peer.
+static const int64_t queue_depth = []() -> int64_t {
+    const char *e = getenv("GGML_AGX_QUEUE_DEPTH");
+    char *end = nullptr;
+    const unsigned long long v = e && *e >= '0' && *e <= '9' ? strtoull(e, &end, 10) : 0;
+    return end && !*end && v <= UINT32_MAX ? int64_t(v) : -1;
+}();
 // A whole number of at least `least`, or the default for anything else.
 static size_t setting(const char *name, size_t least, size_t fallback)
 {
@@ -180,8 +185,13 @@ struct Device {
     bool early_cut = false, standalone = false;
     std::string early_marker;
     bool pending = false;
-    ba_span open[BA_BATCH_MAX]{};
+    ba_span open[BA_SPANS_MAX]{};
     unsigned nopen = 0;
+    // Chained packets (ba_chain): bytes one packet may hold, 0 when off, and
+    // what the open one holds. The counters are kept in every mode.
+    size_t wide = 0, open_bytes = 0, open_work = 0;
+    std::atomic<u64> submitted{0}; // packets given to the driver; the open one has this number
+    u64 last_packet = 0;           // number of the packet that took the last stream
     ba_mapping staging{};
     bool (*check)(void *) = nullptr;
     void *check_arg = nullptr;
@@ -385,12 +395,14 @@ struct Device {
         if (nopen) {
             const unsigned n = nopen;
             nopen = 0;
+            open_bytes = open_work = 0;
             // Never retry a rejected batch or overwrite prior live fences.
             const u64 t0 = timeline.file ? Timeline::now() : 0;
             if (ba_queue_many(dev, open, n))
                 failed = true;
             else
                 pending = true;
+            submitted.fetch_add(1, std::memory_order_release);
             if (timeline.file)
                 timeline.add('S', t0, Timeline::now(), n);
         }
@@ -491,6 +503,17 @@ struct Device {
                 fprintf(stderr, "AGX graph cache %s (marker)\n", cached ? "LRU" : "legacy");
             }
         }
+        // A chained packet collects the slices of many reductions. Close it before a stream that would not fit,
+        // or that would make the whole job read more than one graph command may. Closing early is always safe.
+        size_t bytes = 0, work = 0;
+        if (wide) {
+            bytes = count * BA_DISPATCH_WORDS * sizeof(u32);
+            for (size_t i = 0; i < count; ++i)
+                work += steps[i].work;
+            if (nopen && (nopen == BA_SPANS_MAX || open_bytes + bytes + BA_END_WORDS * sizeof(u32) > wide ||
+                          open_work + work > command_budget) && !cut())
+                return false;
+        }
         size_t first = 0;
         bool replay = false;
         if (!control) {
@@ -563,10 +586,13 @@ struct Device {
         // Never split an open packet or submit a control kernel early.
         standalone = (early_cut || !early_marker.empty()) && cached && defer && !control && !pending && !nopen;
         open[nopen++] = {unsigned(first), unsigned(count), words};
+        last_packet = submitted.load(std::memory_order_relaxed);
+        open_bytes += bytes;
+        open_work += work;
         if (standalone && replay && cache.take_standalone() &&
             (early_marker.empty() || access(early_marker.c_str(), F_OK) == 0))
             return cut();
-        return (defer && nopen < ba_batch_limit(dev)) || cut();
+        return (defer && (wide || nopen < ba_batch_limit(dev))) || cut();
     }
     bool init()
     {
@@ -3118,7 +3144,7 @@ static bool expert_gu_q8_fast(Plan &p, const ggml_cgraph *graph, int &j)
         has_matmul_scales(n0) || has_matmul_scales(n1) ||
         ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->op_params[1] != 0 ||
         !ggml_node_has_n_uses(graph, j, 1) || !ggml_node_has_n_uses(graph, j + 1, 1) ||
-        !(glu->flags & GGML_TENSOR_FLAG_COMPUTE))
+        !(n1->flags & GGML_TENSOR_FLAG_COMPUTE) || !(glu->flags & GGML_TENSOR_FLAG_COMPUTE))
         return false;
     Tensor gate = glu->src[0], up = glu->src[1];
     if (!((gate == n0 && up == n1) || (gate == n1 && up == n0)))
@@ -3749,7 +3775,10 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
         // graph that needs several commands is replayed like any other, and
         // the GPU runs them back to back.
         const size_t recorded = d->recorded, commands = d->recorded + d->replayed;
-        const unsigned depth = stream->defer || d->check ? 0 : queue_depth;
+        const unsigned depth = stream->defer || d->check ? 0
+                               : queue_depth >= 0        ? unsigned(queue_depth)
+                               : stream->async           ? 0u
+                                                         : 1u;
         // Where each command ends, and which barriers within it can go.
         std::vector<size_t> ends;
         for (size_t first = 0; first < p.steps.size();) {
@@ -3992,6 +4021,28 @@ bool ba_async_enable(ggml_backend_t backend)
     return b->async;
 }
 
+bool ba_is_async(ggml_backend_t backend)
+{
+    auto *b = instance(backend);
+    if (!b)
+        return false;
+    std::lock_guard<std::mutex> lock(b->owner->mutex);
+    return b->async;
+}
+
+bool ba_async_disable(ggml_backend_t backend)
+{
+    auto *b = instance(backend);
+    if (!b)
+        return false;
+    std::lock_guard<std::mutex> lock(b->owner->mutex);
+    if (b->defer)
+        return false;
+    const bool ok = b->owner->drain();
+    b->async = false;
+    return ok;
+}
+
 bool ba_defer(ggml_backend_t backend, bool enable)
 {
     auto *b = instance(backend);
@@ -4012,6 +4063,43 @@ bool ba_cut(ggml_backend_t backend)
         return false;
     std::lock_guard<std::mutex> lock(b->owner->mutex);
     return b->async && b->owner->cut();
+}
+
+bool ba_chain(ggml_backend_t backend, bool enable)
+{
+    auto *b = instance(backend);
+    if (!b)
+        return false;
+    Device &d = *b->owner;
+    std::lock_guard<std::mutex> lock(d.mutex);
+    // The open packet was collected under the limits that are about to change.
+    const bool ok = d.cut();
+    // Chaining is deferral with wider packets: both of the chip's policies have to allow it
+    // (ba_wide asks for BA_JOIN_CDM itself).
+    d.wide = ba_wide(d.dev, enable && ok && b->async && d.permits(BA_DEFER));
+    return enable ? d.wide != 0 : ok;
+}
+
+int ba_try_cut(ggml_backend_t backend)
+{
+    auto *b = instance(backend);
+    if (!b)
+        return -1;
+    Device &d = *b->owner;
+    std::unique_lock<std::mutex> lock(d.mutex, std::try_to_lock);
+    if (!lock.owns_lock())
+        return 0;
+    if (!b->async || d.failed)
+        return -1;
+    if (!d.nopen || !ba_queue_ready(d.dev))
+        return 0;
+    return d.cut() ? 1 : -1;
+}
+
+uint64_t ba_submitted(ggml_backend_t backend)
+{
+    auto *b = instance(backend);
+    return b ? b->owner->submitted.load(std::memory_order_acquire) : 0;
 }
 
 bool ba_synchronize(ggml_backend_t backend)
@@ -4109,7 +4197,8 @@ bool ba_has_kernel(ggml_backend_t backend, const char *name)
     return d.shaders.find(name) != d.shaders.end();
 }
 
-bool ba_enqueue_many(ggml_backend_t backend, const char *const *names, const ba_args *args, size_t count)
+bool ba_enqueue_many(ggml_backend_t backend, const char *const *names, const ba_args *args, size_t count,
+                     uint64_t *packet)
 {
     auto *b = instance(backend);
     if (!b || !names || !args || !count || count > max_steps)
@@ -4132,7 +4221,10 @@ bool ba_enqueue_many(ggml_backend_t backend, const char *const *names, const ba_
                     return false;
         v.push_back({&it->second, args[i], 0});
     }
-    return d.queue(v.data(), count, true, b->defer);
+    const bool ok = d.queue(v.data(), count, true, b->defer);
+    if (packet)
+        *packet = d.last_packet;
+    return ok;
 }
 
 bool ba_enqueue(ggml_backend_t backend, const char *name, const ba_args *args)

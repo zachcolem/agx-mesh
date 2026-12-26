@@ -146,6 +146,31 @@ of several commands repeats or changes, and that long prefill graphs are never
 waited for longer than the fence wait allows. It needs the DRM headers that
 `make -C agx-runtime fetch-uapi` downloads.
 
+Two more tests of `make test` cover chained submission
+(`GGML_AGX_COMM_ONE_SUBMIT=1`), where one GPU job holds many reductions.
+`./ggml/test_chain_backend.sh "$LLAMA" "$LLAMA_BUILD" "$AGX_RUNTIME/build/uapi" g13s`
+checks the limits of a chained job in `backend.cpp` and the real runtime, and
+that `g14x`, `g15s` and `g16s` refuse to chain. `./ggml/test_comm_stack.sh "$LLAMA"`
+runs two ranks, one process each, with the real backend, GPU-direct
+communicator and runtime. A thread per rank stands for the GPU and executes the
+commands it is given, and every sum is compared bit for bit. It covers each
+submission mode with the plan cache off, on and in `verify` mode, and takes
+`asan` and `tsan` like the first suite.
+
+`GGML_AGX_COMM_FAST_CHAIN=1` selects chained submission with four additions
+around each exchange: a slot scan that looks at every word once, no
+`comm_mark`, a wait whose first lines stay short (`comm_wait_f`) and a comm
+thread kept to the largest CPUs. Each has a switch of its own
+(`GGML_AGX_COMM_FAST_SCAN`, `_MARKLESS`, `_WAIT`, `_PIN`; see the top of
+`ggml/comm_direct.cpp`), and a GPU that fails the start-up test gives them up
+one at a time. Both suites run the mode with every other submission setting,
+`test_comm_stack.sh` together with the plan cache and
+`GGML_AGX_COMM_FUSE_MARK`.
+
+`make bench_one_submit` builds `build/bench_one_submit`, which times those modes
+between two machines without a model and checks every sum. Its options are at
+the top of `ggml/bench_one_submit.cpp`.
+
 `make test` also runs the batched matmul kernels of `mmr.comp` (Q4_K, Q8_0 and
 Q4_0, and the kernels that fuse the gate and up products of an FFN with SwiGLU)
 in a CPU lane emulator (`test_mmr`) and checks the plans the backend makes with

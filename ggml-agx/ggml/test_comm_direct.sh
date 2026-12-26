@@ -3,6 +3,15 @@
 # tb_xdma. Usage: test_comm_direct.sh <llama.cpp source> [plain|asan|tsan|all]
 # Builds in a fresh temporary directory. BD_TEST_SCALE=<percent> sizes the
 # stress cases (default 100; the tsan run uses 30 unless set).
+# BD_TEST_JOB_MS=<ms> is how long the mock backend of the GPU-direct suite
+# waits for a job (default 10000, the real one waits 2000; the tsan run uses
+# 20000 unless set: its mock GPU idles several times slower). Raise it on a
+# loaded machine if a start fails with "the backend refused deferred submission".
+# BD_TEST_IDLE_X=<n> slows the mock GPU's wait n times (default 1; the tsan
+# run is not changed by it). On a loaded machine the plain and asan runs
+# fail without it in cases that have nothing wrong: the mock GPU's wait
+# budgets last milliseconds, less than a host thread can be off the CPU.
+# Use it together with BD_TEST_JOB_MS, e.g. 16 and 20000.
 set -eu
 here=$(dirname "$(realpath "$0")")
 llama=$1
@@ -24,6 +33,11 @@ warn="-Wall -Wextra -Werror"
 run() { # name, compiler flags
     name=$1
     flags=$2
+    # The host's looks at a transmit slot against their word-by-word definition, and the other host piece of
+    # the fast chained mode (comm_fast.h).
+    compile_cpp $flags $warn "$here/test_comm_fast.cpp" -lpthread -o "$tmp/$name-fast"
+    echo "== $name: test_comm_fast"
+    "$tmp/$name-fast"
     cc -std=gnu11 -O2 -g $flags -DTB_XDMA_FAKE -I"$BOLTLINK/include" -c "$BOLTLINK/lib/libtbxdma.c" -o "$tmp/$name-tbx.o"
     compile_cpp $flags $warn -c "$here/comm_direct.cpp" -o "$tmp/$name-direct.o"
     compile_cpp $flags -DTB_XDMA_FAKE -c "$here/comm.cpp" -o "$tmp/$name-comm.o"
@@ -48,12 +62,14 @@ run() { # name, compiler flags
 
 case $what in plain | all) run plain "" ;; esac
 case $what in asan | all)
-    ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+    # Options the caller has set stay in front (verify_asan_link_order=0, when something is preloaded).
+    ASAN_OPTIONS=${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
         run asan "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
     ;;
 esac
 case $what in tsan | all)
-    BD_TEST_SCALE=${BD_TEST_SCALE:-30} TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+    BD_TEST_SCALE=${BD_TEST_SCALE:-30} BD_TEST_JOB_MS=${BD_TEST_JOB_MS:-20000} \
+        TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
         run tsan "-fsanitize=thread -fno-omit-frame-pointer -Wno-tsan"
     ;;
 esac

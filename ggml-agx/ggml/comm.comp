@@ -6,6 +6,9 @@
 //   comm_mark  tell the host the slot is written
 //   comm_wait  poll the doorbell the host rings after the cable exchange
 //   comm_add   tensor += receive slot
+// comm_copy_mark is comm_copy and comm_mark in one launch (GGML_AGX_COMM_FUSE_MARK=1): three launches.
+// The fast chained mode (GGML_AGX_COMM_FAST_CHAIN=1) can leave comm_mark out: the host then takes the words
+// of the transmit slot themselves for the sign that the copy has run. comm_wait_f is its wait.
 // The word offsets and push block below are mirrored by comm_direct.h
 // (BD_* constants) and by the mock kernels in test_comm_direct_mock.cpp.
 layout(local_size_x=32) in;
@@ -16,6 +19,9 @@ layout(push_constant) uniform Args {
     uint lines;  // wait: doorbell lines to poll, at most 128
     uvec4 pause; // wait: idle iterations after the first miss, growth shift, most per miss,
                  // idle iterations without a host heartbeat before giving up (0: never)
+#ifdef WAIT_FINE
+    uvec2 fine;  // comm_wait_f: lines at the start that do not grow, and their idle iterations
+#endif
 };
 
 // Control page, in 32-bit words. GPU-written words sit on their own 128-byte
@@ -24,6 +30,7 @@ layout(push_constant) uniform Args {
 #define C_FAIL 32
 #define C_FAIL_SEQ 33
 #define C_SPINS 64
+#define C_POLLED 65
 #define C_SCRATCH 96
 #define C_HOT 128
 #define C_ZERO 129
@@ -51,6 +58,12 @@ layout(binding=1) DATA writeonly buffer Tx { uint d[]; };
 layout(binding=2) volatile buffer Ctrl { uint w[]; };
 void main(){
     uint i=gl_GlobalInvocationID.x;
+#ifdef COPY_MARK
+    // comm_copy_mark: the mark of comm_mark, from the first invocation of the copy. As there, it does not depend
+    // on C_FAIL: the host must see the queue move after a failure too. It can reach memory before the words of
+    // the other invocations; the host looks at the whole slot after the mark in any case (wait_slot).
+    if(i==0u)w[C_OUT_SEQ]=seq;
+#endif
     if(i>=count)return;
     // After a failure the queue runs on without waiting; its slots may still
     // be on the cable, and nothing computed from here on may be sent.
@@ -76,6 +89,18 @@ void main(){
 //    so it cannot be folded to a constant delay of zero.
 // A fresh 128-byte line per poll is required by the hardware as well: the
 // GPU does not see a host store to a line it already holds.
+//
+// POLL_ONE (comm_wait_c, GGML_AGX_COMM_COHERENT_WAIT=1) asks whether that holds
+// for this GPU's coherent loads: the idle loop loads the set's first line over
+// and over instead of a control word. If the ring shows up there, the wait ends
+// within one load of it and C_POLLED counts it. If it never does, the
+// fresh line per outer step still ends the wait, exactly as without POLL_ONE.
+//
+// WAIT_FINE (comm_wait_f, GGML_AGX_COMM_FAST_WAIT): the first fine.x lines pause fine.y idle iterations each,
+// and the growing count starts behind them as if the wait began there. A ring that comes within those lines
+// is seen at most one such pause late however long the exchange took, where the growing count alone is late
+// by a share of the time waited. The lines spent on this shorten the whole budget: comm_direct.cpp prints it.
+// With fine.x zero this is comm_wait_hb.
 layout(binding=0) volatile buffer Ctrl { uint w[]; };
 layout(binding=1) volatile buffer Bell { uint bell[]; };
 void main(){
@@ -95,6 +120,9 @@ void main(){
     // unmaps this queue's memory 5 s after the process died, so give up now.
     uint k=0u,v=0u,n=pause.x,beat=0u,still=0u;
     bool dead=false;
+#ifdef WAIT_FINE
+    if(fine.x!=0u)n=fine.y;
+#endif
     for(;k<lines;k++){
         uint at=k*32u+w[C_ZERO];
         v=bell[at];
@@ -103,10 +131,26 @@ void main(){
         uint h=bell[at+1u];
         if(k==0u||h!=beat){beat=h;still=0u;}
         else if(pause.w!=0u&&still>=pause.w){dead=true;break;}
+#ifdef POLL_ONE
+        uint one=w[C_ZERO];
+        bool rung=false;
+        // Each of these loads is waited for. The compiler overlaps the ones of the
+        // loop below, about four in the same time, and the budgets count those.
+        for(uint j=0u;j<n;j+=4u){
+            v=bell[one];
+            if(v-seq<0x40000000u){rung=true;break;}
+        }
+        if(rung){w[C_POLLED]=w[C_POLLED]+1u;break;}
+#else
         uint acc=0u;
         for(uint j=0u;j<n;j++)acc+=w[C_HOT];
         w[C_SCRATCH]=acc;
+#endif
         still+=n;
+#ifdef WAIT_FINE
+        if(k+1u<fine.x)continue;
+        if(k+1u==fine.x){n=pause.x;continue;}
+#endif
         n=min(n+(n>>pause.y),pause.z);
     }
     w[C_SPINS]=k;

@@ -1,4 +1,5 @@
 AGX_RUNTIME ?= $(abspath ../agx-runtime)
+UAPI ?= $(AGX_RUNTIME)/build/uapi
 
 .PHONY: compiler test bench_mmr bench_attn_batch bench_dequant_gemm
 compiler:
@@ -31,6 +32,10 @@ bench_dequant_gemm:
 test:
 	./ggml/test_comm_direct.sh "$(LLAMA)" plain
 	./ggml/test_backend.sh "$(LLAMA)"
+	@set -e; for target in g13s g14x g15s g16s; do \
+		./ggml/test_chain_backend.sh "$(LLAMA)" "$(LLAMA_BUILD)" "$(UAPI)" $$target; \
+	done
+	./ggml/test_comm_stack.sh "$(LLAMA)" plain
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	for target in BA_G13 BA_G14X BA_G15S BA_G16; do \
 		c++ -D$$target -std=c++17 -O2 -Wall -Wextra -Werror -I"$(AGX_RUNTIME)/include" \
@@ -113,6 +118,14 @@ test:
 		GGML_AGX_DEQUANT_GEMM=$$setting GGML_AGX_FAST_PREFILL=1,gu LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" \
 			"$$tmp/test-dqg-dispatch" --other-chip; \
 	done
+
+# build/bench_one_submit times the GPU-direct link's submission modes between two machines, without a
+# model (ggml/bench_one_submit.cpp). Needs LLAMA and LLAMA_BUILD.
+.PHONY: bench_one_submit
+bench_one_submit:
+	@mkdir -p build
+	$(CXX) -std=c++17 -O3 -Wall -Wextra -Werror -isystem "$(LLAMA)/ggml/include" ggml/bench_one_submit.cpp \
+		-L"$(LLAMA_BUILD)/bin" -lggml -lggml-base -pthread -o build/bench_one_submit
 
 # Optional G13S A/B benchmark of the GGML_AGX_SOLO3 kernels. Build the runtime first.
 .PHONY: bench_solo3

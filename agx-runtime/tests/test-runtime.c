@@ -22,7 +22,8 @@ static struct backend target = {.magic = BA_MAGIC, .usc_base = BA_BASE};
 static struct agx ctx = {.backend = &target, .chip_id = MOCK_CHIP, .max_commands = AGX_MAX_COMMANDS};
 static uint8_t *code, *grid, *args;
 static struct ba_extra *extra_table;
-static uint32_t *stream;
+static uint32_t *stream, *wide;
+static unsigned wide_maps;
 static unsigned submits, scratches, releases;
 static size_t submitted_bytes;
 
@@ -59,6 +60,11 @@ void *agx_map_owned(struct agx *device, uint64_t va, size_t bytes, uint32_t acce
         break;
     case BA_SCRATCH_VA:
         ++scratches;
+        break;
+    case BA_STREAM_VA + 0x1000000:
+        assert(!handle && access == DRM_ASAHI_BIND_READ);
+        wide = p;
+        ++wide_maps;
         break;
     default:
         assert(va == BA_BUFFERS_VA && handle && (access & DRM_ASAHI_BIND_WRITE));
@@ -128,6 +134,11 @@ int agx_retire(struct agx *device, unsigned slot)
     }
     ctx.live[slot] = 0;
     return 0;
+}
+int agx_ready(struct agx *device, unsigned slot)
+{
+    assert(device == &ctx && slot < AGX_FENCE_SLOTS);
+    return !ctx.live[slot] || !fail_wait;
 }
 int agx_drain(struct agx *device)
 {
@@ -329,6 +340,8 @@ static void test_launch(int hal200)
     assert(stream[10] == 0x600215fe && stream[11] == (hal200 ? k.launch_1d : k.launch[0]));
     assert(stream[21] == 0x600215fe && stream[22] == 0x40000000);
     assert(!ba_run(dev) && submitted_bytes == 92);
+    // No wide packets on G15S either.
+    assert(!ba_wide(dev, 1) && !wide_maps);
     assert(!ba_begin(dev, last) && !ba_record(dev, &k, &a));
     const uint32_t *d = stream + last * BA_LAUNCH_WORDS;
     assert(d[0] == (hal200 ? k.launch_1d : k.launch[0]));
@@ -404,6 +417,7 @@ int main(void)
     assert(word == kernel.arg_bits[0]);
 
     const struct ba_span spans[] = {{0, 1, 0}, {1, 1, 0}};
+    assert(!ba_wide(dev, 1) && !wide_maps);
     assert(!ba_queue_many(dev, spans, 2) && last_batch == 2 && queued_bytes == 48);
     assert(queued_offset == BA_STREAM_VA - BA_TEXT_VA + BA_LAUNCH_WORDS * 4);
     fail_wait = -1;
@@ -507,6 +521,7 @@ int main(void)
     assert(patched == entry + 128);
     assert(!ba_run(dev) && submits == 2 && submitted_bytes == (22 + 2) * 4);
 
+    assert(!ba_wide(dev, 1) && !wide_maps);
     // Stream joining stays disabled on G14X even with GGML_AGX_JOIN_CDM=1.
     assert(!ba_begin(dev, 2) && !ba_record(dev, &kernel, &a));
     const struct ba_span spans[] = {{0, 2, 0}, {2, 1, 0}};
@@ -596,6 +611,66 @@ static void check_join(struct ba_kernel kernel, struct ba_args args)
     assert(!ba_queue_many(dev, large, 2) && last_batch == 2 && !ba_drain(dev));
     ba_close(dev);
     assert(!unsetenv("GGML_AGX_JOIN_CDM"));
+}
+
+static void check_wide(struct ba_kernel kernel, struct ba_args args)
+{
+    struct ba_device *dev = ba_open(256, 8192);
+    const uint32_t entry = BA_PROGRAM_VA - USC_BASE;
+    memcpy(kernel.usc + kernel.code_patch, &entry, sizeof(entry));
+    assert(dev && !ba_upload(dev, &kernel, "kernel1"));
+    // 256 spans of two launches: a wait and an add, a layer, a copy and a mark, over and over.
+    struct ba_span packet[BA_SPANS_MAX + 1];
+    for (unsigned i = 0; i <= BA_SPANS_MAX; ++i) {
+        packet[i] = (struct ba_span){2 * i, 2, 0};
+        assert(!(i % 3 == 1 ? ba_begin(dev, 2 * i) : ba_begin_control(dev, 2 * i)));
+        for (unsigned j = 0; j < 2; ++j) {
+            args.groups[0] = 1 + 2 * i + j;
+            assert(!ba_record(dev, &kernel, &args));
+        }
+    }
+    // Off: only as many spans as separate commands, and nothing is mapped.
+    assert(!wide_maps && ba_queue_many(dev, packet, 4) < 0);
+    assert(!ba_queue_many(dev, packet, 3) && last_batch == 3 && !ba_drain(dev));
+    const size_t room = ba_wide(dev, 1);
+    assert(room == 256 << 10 && wide_maps == 1 && ba_wide(dev, 1) == room && wide_maps == 1);
+    for (unsigned round = 0; round < AGX_FENCE_SLOTS + 2; ++round) {
+        const unsigned n = BA_SPANS_MAX - round;
+        assert(ba_queue_ready(dev) && !ba_queue_many(dev, packet, n) && last_batch == 1);
+        assert(queued_bytes == (n * 18 + 2) * 4);
+        const size_t at = queued_offset - (BA_STREAM_VA + 0x1000000 - TEXT_VA);
+        assert(at % room == 0 && at / room < AGX_FENCE_SLOTS);
+        const uint32_t *joined = wide + at / 4;
+        // Every launch in order, each span closed by a full barrier, one termination at the end.
+        for (unsigned i = 0; i < n; ++i) {
+            assert(!memcmp(joined + 18 * i, stream + 2 * i * BA_LAUNCH_WORDS, 18 * 4));
+            assert(joined[18 * i + 2] == (1 + 2 * i) * 32 && joined[18 * i + 17] == 0x600fffffu);
+        }
+        assert(joined[18 * n] == 789);
+    }
+    // A slot the GPU still uses is neither overwritten nor waited for.
+    fail_wait = -1;
+    assert(!ba_queue_ready(dev) && ba_queue_many(dev, packet, 5) < 0);
+    fail_wait = 0;
+    assert(ba_queue_ready(dev) && !ba_drain(dev));
+    // Too many spans, or too many bytes for the region, never reach the driver.
+    const unsigned before = calls;
+    assert(ba_queue_many(dev, packet, BA_SPANS_MAX + 1) < 0);
+    assert(!ba_begin(dev, 600));
+    for (unsigned j = 0; j < 7300; ++j)
+        assert(!ba_record(dev, &kernel, &args));
+    const struct ba_span big[] = {{600, 7300, 0}, {0, 2, 0}, {2, 2, 0}, {4, 2, 0}};
+    assert(ba_queue_many(dev, big, 4) < 0 && calls == before);
+    // One long graph alone needs no copy, as before.
+    assert(!ba_queue_many(dev, big, 1) && last_batch == 1 && queued_bytes == (7300 * 9 + 2) * 4);
+    assert(queued_offset == BA_STREAM_VA - TEXT_VA + 600 * BA_LAUNCH_WORDS * 4 && !ba_drain(dev));
+    assert(!ba_wide(dev, 0) && ba_queue_many(dev, packet, 4) < 0 && wide_maps == 1);
+    ba_close(dev);
+    ctx.chip_unvalidated = 1;
+    dev = ba_open(256, 16);
+    assert(dev && !ba_wide(dev, 1) && wide_maps == 1);
+    ba_close(dev);
+    ctx.chip_unvalidated = 0;
 }
 
 static void check_elide(struct ba_kernel kernel, struct ba_args args)
@@ -746,6 +821,7 @@ int main(void)
     ba_close(dev);
     check_masks(kernel, a);
     check_join(kernel, a);
+    check_wide(kernel, a);
     check_elide(kernel, a);
     check_unvalidated(kernel, a);
     check_extra(kernel);
