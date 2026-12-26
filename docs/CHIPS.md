@@ -118,6 +118,96 @@ switch on as without it, with no speed gain beyond the variation between
 runs. Leave it off for that model. Other models, and long prompts with
 the switch on, have not been tested.
 
+## Other M1 Pro switches
+
+More kernels and link modes sit behind switches of their own. All are
+off by default and none belongs to a profile, so a run that omits
+`--fast-dense` and `--tune` selects the same launcher settings and
+environment variables as before (note that GPU-direct wait shaders in
+this build use a shorter ~1.2–1.5 s single-wait budget even without
+`--fast-dense`; see [Fixed 2-second GPU fence timeout](KNOWN-ISSUES.md#fixed-2-second-gpu-fence-timeout)).
+The new kernel switches have run on M1 Pro only, and no benchmark or
+accuracy measurement for them is published here yet. Treat each as
+opt-in and compare its output with the CPU.
+
+### Fast dense bundle (`--fast-dense`)
+
+On tested M1 Pro (`t6000`, `g13s`) only, `./mesh.py rank --fast-dense`
+and `./mesh.py solo --fast-dense` enable the combined M1 Pro dense
+stack with one opt-in flag instead of passing each switch separately.
+The option stays off by default. The launcher rejects `--fast-dense` on
+every other chip (M1, M1 Max, M2, M2 Pro, M2 Max, M3 Pro, M4, M4 Pro
+and M4 Max) and on `--profile qwen4`. On `rank`, omitting `--profile`
+with `--fast-dense` selects `--profile generic`.
+
+- **`rank --fast-dense` (GPU-direct active):** sets `PLAN_CACHE=1`,
+  `BARRIER=0x174`, `JOIN_CDM=1`, `ELIDE_BARRIERS=1`, `CACHE=1`,
+  `EARLY_CUT=1`, `PREFILL_SHARED=1`, `FAST_DENSE=1`, `Q4K_V3=r8`,
+  `DENSE_FUSE=1`, `FAST_Q56K=1`, `SOLO3=1`, `FAST_PREFILL=1,gu`,
+  `ATTN_BATCH=1`, `DEQUANT_GEMM=1`, plus `COMM_DIRECT=1` and
+  `COMM_DEFER=1` (deferred submission — at most one GPU wait per
+  submitted job, with no multi-reduction chaining). With
+  `--gpu-direct off`, it keeps host staging and omits all direct-mode
+  `COMM_*` switches.
+- **`solo --fast-dense`:** sets the same compute, cache, plan-cache,
+  prefill and fusion switches plus `QUEUE_DEPTH=4`, with no `COMM_*`
+  switches.
+- **`--no-fusions` and `--tune`:** `--no-fusions` still sets
+  `GGML_AGX_DISABLE_FUSIONS=1`, and any `--tune NAME=VALUE` (or empty
+  `NAME=` to unset) overrides individual switches cleanly.
+
+### Individual `--tune` switches
+
+The kernel switches follow the `FAST_DENSE` policy. M1, M1 Max and M2
+share the `g13s` pack but cannot select these kernels, even through the
+environment, and no other target has them. On M1 Pro the launcher
+passes on only what `--fast-dense` or `--tune` names:
+
+| `--tune` name | Values | Selects |
+| --- | --- | --- |
+| `DENSE_FUSE` | `1` | Fused single-token steps of a dense decoder block. `DENSE_FUSE_FFN=0` leaves its FFN unfused. |
+| `Q4K_V3` | `1`, `2` or `r8` | Other single-token Q4_K kernels where `FAST_DENSE=1` applies. |
+| `FAST_Q56K` | `1` | Single-token Q6_K and Q5_K kernels. |
+| `ID_Q8_FAST` | `1` or `gu` | Routed Q8_0 expert kernels. |
+| `TILE_Q4_0` | `1` | A four-column tile for dense Q4_0 products. |
+| `SOLO3` | `1`, or a list of `post`, `norm`, `attn`, `block` | Single-token decode kernels on top of `DENSE_FUSE`. `block` is one launch for the four projections of an attention block. |
+| `FAST_PREFILL` | `1`, `1,gu` and [mmr options](../ggml-agx/ggml/backend.cpp) | Batched Q4_K, Q8_0 and Q4_0 products on the matrix-unit kernels of `mmr.comp`. |
+| `DEQUANT_GEMM` | `1`, `all` and [dqg options](../ggml-agx/README.md#decode-once-kernels-ggml_agx_dequant_gemm) | Decode-once kernels for wide batches. |
+| `ID_Q4K_V3` | `1` | Routed Q4_K expert kernels. The dense K=4096 route follows them: `Q36_FAST=0` keeps it off and `Q36_FAST=1` selects it alone. |
+| `DFLASH_TURBO` | `1` | Kernels for the DFlash drafter and Muse, and operations the backend otherwise leaves to the CPU. |
+| `Q36_TURBO` | `1`, optionally followed by `pair_id_mmr`, `all` or `noidmmr` | Kernels and fusions for Qwen3.6-35B-A3B. |
+| `ATTN_BATCH` | `1`, or a list of `bn8`, `bn16`, `nosplit`, `split`, `min=<n>` | Batched attention for heads of 128. |
+
+A direct plugin user sets the same names with the `GGML_AGX_` prefix.
+
+`./build.sh pack g13s` builds all twelve G13S opt-in kernel families
+(`DENSE_FUSE`, `Q4K_V3`, `FAST_Q56K`, `ID_Q8_FAST`, `TILE_Q4_0`,
+`SOLO3`, `FAST_PREFILL`, `ID_Q4K_V3`, `DFLASH_TURBO`, `Q36_TURBO`,
+`ATTN_BATCH` and `DEQUANT_GEMM`) into `ggml-agx/build/pack-g13s.bin`,
+followed by `./build.sh plugin g13s`. Their kernels follow those of the
+ordinary pack, which stay the same bytes in the same place, and have no
+effect when their switches are off. Non-G13S targets (`g14x`, `g15s`
+and `g16s`) do not build these G13S-only families.
+
+Runtime and link switches are also selectable through `--tune`:
+
+- **Chip-neutral runtime switches (`rank`, `solo`, `probe`):**
+  `PLAN_CACHE` (`0`, `1` or `verify`), `QUEUE_DEPTH` (`0`..`64`),
+  `COMMAND_BUDGET_MB` (`1`..`65536`) and `FENCE_WAIT_MS`
+  (`1`..`600000`). `PLAN_CACHE=1` keeps the plan of a graph that
+  repeats tensor for tensor, and `verify` plans every graph anyway and
+  stops when a saved plan differs.
+- **GPU-direct link switches (`rank` only):** `COMM_FUSE_MARK` and
+  `COMM_COHERENT_WAIT` (gated on `GPU_DIRECT`), and `COMM_DEFER` (gated
+  on `GPU_DIRECT` and `DEFER`). Multi-reduction chaining and fast-wait
+  overrides (`COMM_ONE_SUBMIT`, `COMM_FAST_CHAIN`, `COMM_RING`,
+  `COMM_FAST_SCAN`, `COMM_FAST_MARKLESS`, `COMM_FAST_PIN` and
+  `COMM_FAST_WAIT`) are not exposed through `mesh.py`; the launcher
+  keeps GPU-direct ranks on deferred submission (at most one GPU wait
+  per job) so a chain of exchanges cannot accumulate past the 2 s GPU
+  fence timeout. The link switches are local to a rank: the wire is the
+  same, and the peer need not use them.
+
 ## Mixed model run
 
 On 23 December 2026, two M1 Pros and one M4 Pro ran Qwen4-35B-A3B

@@ -90,6 +90,9 @@ pack_algorithms() {
 }
 pack_inputs() {
     pack_algorithms
+    if [[ "$target" = g13s ]]; then
+        printf '%s\n' 'DENSE_FUSE Q4K_V3 FAST_Q56K ID_Q8_FAST TILE_Q4_0 SOLO3 FAST_PREFILL ID_Q4K_V3 DFLASH_TURBO Q36_TURBO ATTN_BATCH DEQUANT_GEMM'
+    fi
     file_sha256 "$AGX_RUNTIME/mesa.lock"
     file_sha256 "$AGX_RUNTIME/uapi.sha256"
     file_sha256 "$pack_path"
@@ -101,7 +104,7 @@ check_pack_inputs() {
 }
 pack() (
     # All packs include the general algorithms. The chip table controls use.
-    # Keep chip-specific tile and occupancy variants separate.
+    # Keep chip-specific tile, occupancy and opt-in kernel families separate.
     algorithms=$(pack_algorithms)
     for flag in $algorithms; do export "GGML_AGX_$flag=1"; done
     cd "$plugin"
@@ -110,6 +113,10 @@ pack() (
         export GGML_AGX_MM_TILES='kq:128:64:32:32:16:k kqw:256:64:64:32:16:k'
         export GGML_AGX_REGCMAT=1
         export GGML_AGX_Q8OCC=1 GGML_AGX_Q8OCC2=1 GGML_AGX_Q8OCC3=1
+        export GGML_AGX_DENSE_FUSE=1 GGML_AGX_Q4K_V3=1 GGML_AGX_FAST_Q56K=1
+        export GGML_AGX_ID_Q8_FAST=1 GGML_AGX_TILE_Q4_0=1 GGML_AGX_SOLO3=1
+        export GGML_AGX_FAST_PREFILL=1 GGML_AGX_ID_Q4K_V3=1 GGML_AGX_DFLASH_TURBO=1
+        export GGML_AGX_Q36_TURBO=1 GGML_AGX_ATTN_BATCH=1 GGML_AGX_DEQUANT_GEMM=1
     fi
     ./generate.sh "$target"
     pack_inputs > "$pack_path.sha256"

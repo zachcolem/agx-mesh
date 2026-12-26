@@ -206,6 +206,190 @@ class Capabilities(unittest.TestCase):
                     self.launch(*self.rank, "--dry-run", "--target", chip.target, "--profile", profile,
                                 "--tune", "FAST_DENSE=1", error=f"FAST_DENSE is disabled on {chip.name}")
 
+    # name, values --tune passes on, values it refuses
+    experiments = (
+        ("DENSE_FUSE", ("1", "0"), ("2", "on")),
+        ("DENSE_FUSE_FFN", ("0", "1"), ("off",)),
+        ("Q4K_V3", ("1", "2", "r8", "0"), ("3", "r4", "on")),
+        ("FAST_Q56K", ("1", "0"), ("2", "on")),
+        ("ID_Q8_FAST", ("1", "gu", "0"), ("2", "r4", "on")),
+        ("TILE_Q4_0", ("1", "0"), ("2", "4")),
+        ("SOLO3", ("1", "post,norm", "block,attn,post,norm", "0"), ("fast", "post,,norm", "2")),
+        ("FAST_PREFILL",
+         ("1", "1,gu", "all", "mm,q4k=32x8,gu=8x16,swap,min=5", "all=q4k,c8,split,noswap",
+          "q40=16x8,q8=32x16,fixed,half", "0"),
+         ("2", "1,,gu", "min=1", "min=0", "min=x", "q4k=16x32", "q4k=0x8", "q4k=16x8x", "bad")),
+        ("DEQUANT_GEMM",
+         ("1", "auto", "all,tile=32x16", "force,tile=32x32,fused", "64,mb=4,chunk=128,rows=4096,strips=16",
+          "slab,kslab=2,srows=64,noswap,x32,q4k,q8", "0"),
+         ("mb=0", "mb=9", "chunk=8", "srows=16", "tile=16x16", "min=0", "1,,all", "08", "bad")),
+        ("ID_Q4K_V3", ("1", "0"), ("2", "r8")),
+        ("Q36_FAST", ("0", "1"), ("2", "r8")),
+        ("DFLASH_TURBO", ("1", "0"), ("2", "on")),
+        ("Q36_TURBO", ("1", "1,pair_id_mmr", "1,noidmmr", "all", "0"), ("2", "1,,noidmmr", "fast")),
+        ("ATTN_BATCH", ("1", "bn8", "1,nosplit", "split,min=4", "0"), ("2", "1,,bn8", "min=0", "min=x")),
+    )
+
+    runtime_switches = (
+        ("PLAN_CACHE", ("1", "verify", "0"), ("2", "true", "on")),
+        ("QUEUE_DEPTH", ("0", "1", "4", "64"), ("65", "-1", "04", "x")),
+        ("COMMAND_BUDGET_MB", ("1", "4096", "8192", "65536"), ("0", "65537", "01", "x")),
+        ("FENCE_WAIT_MS", ("1", "2000", "20000", "600000"), ("0", "600001", "02", "x")),
+    )
+
+    comm_switches = (
+        ("COMM_FUSE_MARK", ("1", "0"), ("2", "on")),
+        ("COMM_COHERENT_WAIT", ("1", "0"), ("2", "on")),
+        ("COMM_DEFER", ("1", "0"), ("2", "on")),
+    )
+
+    forbidden_comm_switches = (
+        ("COMM_ONE_SUBMIT", "1"),
+        ("COMM_FAST_CHAIN", "1"),
+        ("COMM_RING", "32"),
+        ("COMM_FAST_SCAN", "1"),
+        ("COMM_FAST_MARKLESS", "1"),
+        ("COMM_FAST_PIN", "1"),
+        ("COMM_FAST_WAIT", "1"),
+        ("COMM_FAST_WAIT", "1,1073741824"),
+        ("COMM_WAIT_PAUSE", "1073741824"),
+    )
+
+    def test_runtime_switches_are_chip_neutral(self):
+        self.assertEqual({name for name, _, _ in self.runtime_switches}, set(mesh.RUNTIME_SWITCHES))
+        os.environ["AGX_ALLOW_UNVALIDATED"] = "1"
+        for soc in ("t6000", "t6040", "t6030", "t6001"):
+            self.compat.write_text("apple," + soc + "\0")
+            for role in (self.rank, ["solo", "--model", "model.gguf"], ["probe"]):
+                args = [*role, "--dry-run"]
+                default, _ = self.launch(*args)
+                for name, kept, refused in self.runtime_switches:
+                    self.assertNotIn(name, default)
+                    for value in kept:
+                        with self.subTest(soc=soc, role=role[0], name=name, value=value):
+                            cmd, _ = self.launch(*args, "--tune", f"{name}={value}")
+                            setting = f"GGML_AGX_{name}={value} "
+                            self.assertIn(setting, cmd)
+                            self.assertEqual(cmd.replace(setting, ""), default)
+                            self.assertEqual(self.launch(*args, "--tune", f"{name}={value}", "--tune", name + "=")[0],
+                                             default)
+                    for value in refused:
+                        with self.subTest(soc=soc, role=role[0], name=name, value=value):
+                            self.launch(*args, "--tune", f"{name}={value}", error=f"{name} does not take")
+
+    def test_comm_switches_respect_role_and_chip_policy(self):
+        self.assertEqual({name for name, _, _ in self.comm_switches}, set(mesh.COMM_SWITCHES))
+        os.environ["AGX_ALLOW_UNVALIDATED"] = "1"
+        # M1 Pro allows non-chaining comm switches on rank and rejects them on solo/probe.
+        self.compat.write_bytes(b"apple,t6000\0")
+        default, _ = self.launch(*self.rank, "--profile", "generic", "--dry-run")
+        for name, kept, refused in self.comm_switches:
+            for value in kept:
+                with self.subTest(name=name, value=value):
+                    cmd, _ = self.launch(*self.rank, "--profile", "generic", "--dry-run", "--tune", f"{name}={value}")
+                    self.assertIn(f"GGML_AGX_{name}={value} ", cmd)
+                    unset_cmd, _ = self.launch(*self.rank, "--profile", "generic", "--dry-run",
+                                               "--tune", f"{name}={value}", "--tune", name + "=")
+                    self.assertNotIn(f"GGML_AGX_{name}=", unset_cmd)
+                    if name != "COMM_DEFER":
+                        self.assertEqual(unset_cmd, default)
+            for value in refused:
+                with self.subTest(name=name, refused=value):
+                    self.launch(*self.rank, "--profile", "generic", "--dry-run",
+                                "--tune", f"{name}={value}", error=f"{name} does not take")
+            for role in (["solo", "--model", "model.gguf"], ["probe"]):
+                self.launch(*role, "--dry-run", "--tune", f"{name}={kept[0]}", error="--tune needs")
+        # Chaining and fast-wait overrides are refused on every role, profile and chip (including M1 Pro --fast-dense).
+        for name, value in self.forbidden_comm_switches:
+            with self.subTest(forbidden=name, value=value):
+                for extra in (["--profile", "generic"], ["--fast-dense"], ["--profile", "qwen4"]):
+                    self.launch(*self.rank, *extra, "--dry-run", "--tune", f"{name}={value}", error="--tune needs")
+                self.launch("solo", "--model", "model.gguf", "--fast-dense", "--dry-run",
+                            "--tune", f"{name}={value}", error="--tune needs")
+        # M4 Pro allows GPU_DIRECT/DEFER switches on rank.
+        self.compat.write_bytes(b"apple,t6040\0")
+        for name in ("COMM_FUSE_MARK", "COMM_COHERENT_WAIT", "COMM_DEFER"):
+            cmd, _ = self.launch(*self.rank, "--dry-run", "--tune", f"{name}=1")
+            self.assertIn(f"GGML_AGX_{name}=1 ", cmd)
+        for name, value in self.forbidden_comm_switches:
+            self.launch(*self.rank, "--dry-run", "--tune", f"{name}={value}", error="--tune needs")
+        # Opt-in chips refuse all policy-gated comm switches and all forbidden chaining switches.
+        for soc in ("t8103", "t6001", "t8112", "t6020", "t6030"):
+            self.compat.write_text("apple," + soc + "\0")
+            chip = mesh.CHIPS[soc]
+            for name in ("COMM_FUSE_MARK", "COMM_COHERENT_WAIT", "COMM_DEFER"):
+                self.launch(*self.rank, "--dry-run", "--tune", f"{name}=1",
+                            error=f"{name} is disabled on {chip.name}")
+            self.launch(*self.rank, "--dry-run", "--tune", "COMM_RING=16", error="--tune needs")
+
+    def test_fast_dense_option_is_strictly_gated_to_tested_m1_pro(self):
+        os.environ["AGX_ALLOW_UNVALIDATED"] = "1"
+        for chip in mesh.CHIPS.values():
+            if chip.soc == "t6000":
+                continue
+            self.compat.write_text("apple," + chip.soc + "\0")
+            with self.subTest(soc=chip.soc):
+                self.launch(*self.rank, "--dry-run", "--target", chip.target, "--fast-dense",
+                            error=f"--fast-dense is only available on tested M1 Pro (g13s), not {chip.name}")
+                self.launch("solo", "--model", "model.gguf", "--dry-run", "--target", chip.target, "--fast-dense",
+                            error=f"--fast-dense is only available on tested M1 Pro (g13s), not {chip.name}")
+        # Offline preview also rejects non-g13s targets and allows g13s.
+        self.compat.unlink()
+        for target in ("g14x", "g15s", "g16s"):
+            self.launch(*self.rank, "--dry-run", "--target", target, "--fast-dense",
+                        error="--fast-dense is only available on tested M1 Pro (g13s)")
+            self.launch("solo", "--model", "model.gguf", "--dry-run", "--target", target, "--fast-dense",
+                        error="--fast-dense is only available on tested M1 Pro (g13s)")
+        cmd, err = self.launch(*self.rank, "--dry-run", "--target", "g13s", "--fast-dense")
+        self.assertIn("GGML_AGX_COMM_DIRECT=1 ", cmd)
+        self.assertIn("GGML_AGX_COMM_DEFER=1 ", cmd)
+        self.assertNotIn("GGML_AGX_COMM_FAST_CHAIN", cmd)
+        self.assertNotIn("GGML_AGX_COMM_RING", cmd)
+        self.assertIn("GGML_AGX_FAST_PREFILL=1,gu ", cmd)
+        self.assertIn("experimental (", err)
+        # Reject combining --fast-dense with --profile qwen4.
+        self.compat.write_bytes(b"apple,t6000\0")
+        self.launch(*self.rank, "--profile", "qwen4", "--fast-dense", "--dry-run",
+                    error="--fast-dense is for dense models (--profile generic)")
+
+    def test_experimental_kernel_switches_are_explicit_m1_pro_switches(self):
+        self.assertEqual({name for name, _, _ in self.experiments}, set(mesh.EXPERIMENTS))
+        self.compat.write_bytes(b"apple,t6000\0")
+        for profile in ("generic", "qwen4"):
+            args = [*self.rank, "--profile", profile, "--dry-run"]
+            default, err = self.launch(*args)
+            for name, kept, refused in self.experiments:
+                self.assertNotIn(name, default + err)
+                for value in kept:
+                    with self.subTest(profile=profile, name=name, value=value):
+                        cmd, err = self.launch(*args, "--tune", f"{name}={value}")
+                        setting = f"GGML_AGX_{name}={value} "
+                        self.assertIn(setting, cmd)
+                        self.assertEqual(cmd.replace(setting, ""), default)
+                        self.assertEqual(f"experimental ({name})" in err, value != "0")
+                        self.assertEqual(self.launch(*args, "--tune", f"{name}={value}", "--tune", name + "=")[0],
+                                         default)
+                for value in refused:
+                    with self.subTest(profile=profile, name=name, value=value):
+                        self.launch(*args, "--tune", f"{name}={value}", error=f"{name} does not take")
+        # An ambient variable is not a request: the launcher passes on what --tune names, nothing else.
+        before = self.launch(*self.rank, "--dry-run")
+        os.environ.update({"GGML_AGX_" + name: kept[0] for name, kept, _ in self.experiments})
+        self.assertEqual(self.launch(*self.rank, "--dry-run"), before)
+
+    def test_experimental_kernel_switches_need_the_m1_pro(self):
+        os.environ["AGX_ALLOW_UNVALIDATED"] = "1"
+        for chip in mesh.CHIPS.values():
+            if chip.soc == "t6000":
+                continue
+            self.compat.write_text("apple," + chip.soc + "\0")
+            for name, kept, _ in self.experiments:
+                with self.subTest(soc=chip.soc, name=name):
+                    # The chips that share the g13s pack know the name and refuse it. The others do not know it.
+                    error = f"{name} is disabled on {chip.name}" if chip.target == "g13s" else "--tune needs"
+                    self.launch(*self.rank, "--dry-run", "--target", chip.target, "--tune", f"{name}={kept[0]}",
+                                error=error)
+
     def test_m4_shared_gate_is_independent(self):
         self.compat.write_bytes(b"apple,t6040\0")
         args = [*self.rank, "--gpu-direct", "on", "--dry-run"]

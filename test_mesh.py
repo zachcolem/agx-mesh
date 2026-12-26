@@ -99,6 +99,91 @@ class Commands(unittest.TestCase):
                               ("--ctx-checkpoints", "8"), ("--cache-ram", "0")):
             self.assertEqual(cmd[cmd.index(option) + 1], value)
 
+    def test_fast_dense_rank_and_solo(self):
+        expected_compute = {
+            "GGML_AGX_PLAN_CACHE": "1",
+            "GGML_AGX_BARRIER": "0x174",
+            "GGML_AGX_JOIN_CDM": "1",
+            "GGML_AGX_ELIDE_BARRIERS": "1",
+            "GGML_AGX_CACHE": "1",
+            "GGML_AGX_EARLY_CUT": "1",
+            "GGML_AGX_PREFILL_SHARED": "1",
+            "GGML_AGX_FAST_DENSE": "1",
+            "GGML_AGX_Q4K_V3": "r8",
+            "GGML_AGX_DENSE_FUSE": "1",
+            "GGML_AGX_FAST_Q56K": "1",
+            "GGML_AGX_SOLO3": "1",
+            "GGML_AGX_FAST_PREFILL": "1,gu",
+            "GGML_AGX_ATTN_BATCH": "1",
+            "GGML_AGX_DEQUANT_GEMM": "1",
+        }
+        rank_base = ["rank", *self.hosts, "--index", "0", "--link", "/dev/tb_xdma0"]
+        # Both implicit profile and explicit --profile generic produce the deferred M1 Pro --fast-dense rank stack (no chaining).
+        for extra in (["--fast-dense"], ["--profile", "generic", "--fast-dense"]):
+            env, _ = mesh.plan(mesh.parse([*rank_base, *extra]))
+            gpu = {k: v for k, v in env.items() if k.startswith("GGML_AGX_")}
+            self.assertEqual(gpu, {
+                **expected_compute,
+                "GGML_AGX_XDMA_DEV": "/dev/tb_xdma0",
+                "GGML_AGX_COMM_STATS": "1",
+                "GGML_AGX_COMM_DIRECT": "1",
+                "GGML_AGX_COMM_DEFER": "1",
+            })
+            for forbidden in ("GGML_AGX_COMM_FAST_CHAIN", "GGML_AGX_COMM_ONE_SUBMIT",
+                              "GGML_AGX_COMM_RING", "GGML_AGX_QUEUE_DEPTH"):
+                self.assertNotIn(forbidden, env)
+        # Host-staged rank (--gpu-direct off) omits all direct-mode link switches cleanly.
+        env_host, _ = mesh.plan(mesh.parse([*rank_base, "--fast-dense", "--gpu-direct", "off"]))
+        gpu_host = {k: v for k, v in env_host.items() if k.startswith("GGML_AGX_")}
+        self.assertEqual(gpu_host, {
+            **expected_compute,
+            "GGML_AGX_XDMA_DEV": "/dev/tb_xdma0",
+            "GGML_AGX_COMM_STATS": "1",
+        })
+        for k in ("GGML_AGX_COMM_DIRECT", "GGML_AGX_COMM_DEFER", "GGML_AGX_COMM_FAST_CHAIN", "GGML_AGX_COMM_RING"):
+            self.assertNotIn(k, env_host)
+        # --no-fusions preserves GGML_AGX_DISABLE_FUSIONS=1.
+        env_nf, _ = mesh.plan(mesh.parse([*rank_base, "--fast-dense", "--no-fusions"]))
+        self.assertEqual(env_nf["GGML_AGX_DISABLE_FUSIONS"], "1")
+        self.assertEqual(env_nf["GGML_AGX_FAST_DENSE"], "1")
+        # Explicit --tune overrides and unsets individual switches cleanly.
+        env_ov, _ = mesh.plan(mesh.parse([
+            *rank_base, "--fast-dense",
+            "--tune", "Q4K_V3=1", "--tune", "FAST_PREFILL=1",
+            "--tune", "DEQUANT_GEMM=", "--tune", "COMM_FUSE_MARK=1",
+            "--tune", "BARRIER=", "--tune", "COMM_DEFER=",
+        ]))
+        self.assertEqual(env_ov["GGML_AGX_Q4K_V3"], "1")
+        self.assertEqual(env_ov["GGML_AGX_FAST_PREFILL"], "1")
+        self.assertEqual(env_ov["GGML_AGX_COMM_FUSE_MARK"], "1")
+        for unset_key in ("GGML_AGX_DEQUANT_GEMM", "GGML_AGX_BARRIER", "GGML_AGX_COMM_DEFER"):
+            self.assertNotIn(unset_key, env_ov)
+        # Solo emits the exact Solo subset (compute switches + QUEUE_DEPTH=4, NO COMM_* switches).
+        env_solo, cmd_solo = mesh.plan(mesh.parse(["solo", "--model", "model.gguf", "--fast-dense"]))
+        gpu_solo = {k: v for k, v in env_solo.items() if k.startswith("GGML_AGX_")}
+        self.assertEqual(gpu_solo, {**expected_compute, "GGML_AGX_QUEUE_DEPTH": "4"})
+        self.assertFalse(any(k.startswith("GGML_AGX_COMM_") for k in env_solo))
+        self.assertNotIn("--rpc", cmd_solo)
+        # Solo --no-fusions and --tune override.
+        env_solo_ov, _ = mesh.plan(mesh.parse([
+            "solo", "--model", "model.gguf", "--fast-dense", "--no-fusions",
+            "--tune", "QUEUE_DEPTH=2", "--tune", "SOLO3=", "--tune", "PLAN_CACHE=verify",
+        ]))
+        self.assertEqual(env_solo_ov["GGML_AGX_DISABLE_FUSIONS"], "1")
+        self.assertEqual(env_solo_ov["GGML_AGX_QUEUE_DEPTH"], "2")
+        self.assertEqual(env_solo_ov["GGML_AGX_PLAN_CACHE"], "verify")
+        self.assertNotIn("GGML_AGX_SOLO3", env_solo_ov)
+        # Default (no --fast-dense) emits no --fast-dense switches on rank or solo.
+        env_def_rank, _ = mesh.plan(mesh.parse([*rank_base, "--profile", "generic"]))
+        self.assertEqual({k: v for k, v in env_def_rank.items() if k.startswith("GGML_AGX_")}, {
+            "GGML_AGX_XDMA_DEV": "/dev/tb_xdma0",
+            "GGML_AGX_COMM_STATS": "1",
+            "GGML_AGX_COMM_DIRECT": "1",
+            "GGML_AGX_COMM_DEFER": "1",
+        })
+        env_def_solo, _ = mesh.plan(mesh.parse(["solo", "--model", "model.gguf"]))
+        self.assertFalse(any(k.startswith("GGML_AGX_") for k in env_def_solo))
+
     def test_probe(self):
         env, cmd = mesh.plan(mesh.parse(["probe"]))
         self.assertEqual(cmd, [str(mesh.BIN / "check-rms"), "AGX0"])
@@ -363,11 +448,38 @@ class Packs(unittest.TestCase):
                                     ("g15s", 0x1500AB01, 1248), ("g16s", 0x1600AB01, 1232)):
             def record(name):
                 return struct.pack("<32sII", name.encode(), tag, 4) + bytes(length - 8) + b"test"
-            data = b"".join(record("comm_" + name) for name in ("copy", "mark", "wait", "add"))
-            self.assertEqual(check_pack.validate(target, data), 4)
-            for bad in (data[:-1], data + data, b"", data[:32] + bytes(4) + data[36:]):
+            expected = check_pack.expected_kernels(target)
+            data = b"".join(record(name) for name in expected)
+            self.assertEqual(check_pack.validate(target, data), len(expected))
+            comm_only = b"".join(record("comm_" + name) for name in ("copy", "mark", "wait", "add"))
+            for bad in (data[:-1], data + data, b"", data[:32] + bytes(4) + data[36:], comm_only):
                 with self.assertRaises(ValueError):
                     check_pack.validate(target, bad)
+
+    def test_require_fast_dense(self):
+        def record(name, tag=0x1300AB01, length=156):
+            return struct.pack("<32sII", name.encode(), tag, 4) + bytes(length - 8) + b"test"
+        base_names = check_pack.expected_kernels("g13s", base_only=True)
+        full_names = check_pack.expected_kernels("g13s")
+        self.assertEqual(len(base_names), 322)
+        self.assertEqual(len(full_names), 417)
+        self.assertEqual(full_names, check_pack.expected_kernels("g13s", require_fast_dense=True))
+        base_pack = b"".join(record(n) for n in base_names)
+        # Full 417-kernel inventory is enforced by default for g13s; legacy 322-kernel pack requires --base-only.
+        with self.assertRaisesRegex(ValueError, "missing 95 expected g13s kernel"):
+            check_pack.validate("g13s", base_pack)
+        self.assertEqual(check_pack.validate("g13s", base_pack, base_only=True), 322)
+        with self.assertRaisesRegex(ValueError, "missing 95 expected g13s kernel"):
+            check_pack.validate("g13s", base_pack, require_fast_dense=True)
+        full = b"".join(record(n) for n in full_names)
+        self.assertEqual(check_pack.validate("g13s", full), 417)
+        self.assertEqual(check_pack.validate("g13s", full, require_fast_dense=True), 417)
+        for target, tag, length in (("g14x", 0x1400AB01, 156), ("g15s", 0x1500AB01, 1248), ("g16s", 0x1600AB01, 1232)):
+            other = b"".join(record(n, tag, length) for n in check_pack.expected_kernels(target))
+            with self.assertRaisesRegex(ValueError, "only to g13s"):
+                check_pack.validate(target, other, require_fast_dense=True)
+            with self.assertRaisesRegex(ValueError, "only to g13s"):
+                check_pack.validate(target, other, base_only=True)
 
 
 class Benchmarks(unittest.TestCase):

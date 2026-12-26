@@ -141,11 +141,18 @@ def parse(argv):
             mode.add_argument("--profile", choices=("auto", "generic", *MODEL_PROFILES), default="auto",
                               help="model settings (default: detect from the first GGUF shard)")
         else:
-            mode.add_argument("--profile", choices=("generic", *MODEL_PROFILES), default="qwen4",
-                              help="GPU settings (default: qwen4, workers do not read the model)")
+            mode.add_argument("--profile", choices=("generic", *MODEL_PROFILES),
+                              default=None if role == "rank" else "qwen4",
+                              help="GPU settings (default: qwen4, or generic with --fast-dense; "
+                                   "workers do not read the model)" if role == "rank" else
+                                   "GPU settings (default: qwen4, workers do not read the model)")
+        if role in ("rank", "solo"):
+            mode.add_argument("--fast-dense", action="store_true",
+                              help="opt-in M1 Pro dense model stack (g13s)")
         if role in ("rank", "solo", "probe"):
             mode.add_argument("--tune", action="append", default=[], metavar="NAME=VALUE",
-                              help="override a profile setting or try FAST_DENSE=1 on M1 Pro "
+                              help="override a profile setting, or try FAST_DENSE=1 or another "
+                                   "opt-in kernel, link or runtime switch "
                                    "(omit GGML_AGX_, repeatable, empty value unsets)")
             mode.add_argument("--no-fusions", action="store_true",
                               help="compare with separate GPU operations, keeping other tuning unchanged")
@@ -199,6 +206,8 @@ def parse(argv):
         parser.error("RPC port must leave room for the bootstrap listener (maximum 64535)")
     if args.cpus and not all(x.isdigit() or x in ",-" for x in args.cpus):
         parser.error("expected a CPU list")
+    if args.role == "rank" and args.profile is None:
+        args.profile = "generic" if args.fast_dense else "qwen4"
     if args.role in ("solo", "client"):
         try:
             args.profile = model_profile(args.model, args.profile)
@@ -208,12 +217,20 @@ def parse(argv):
         try:
             args.chip = resolve_chip(args)
             args.target = args.chip.target
-            args.tuning = gpu_settings(args.profile, args.chip, args.tune)
+            if getattr(args, "fast_dense", False):
+                if args.chip.target != "g13s" or args.chip.policy("FAST_DENSE") == "OFF":
+                    raise ValueError(f"--fast-dense is only available on tested M1 Pro (g13s), "
+                                     f"not {args.chip.name} ({args.chip.soc})")
+                if args.profile != "generic":
+                    raise ValueError(f"--fast-dense is for dense models (--profile generic), "
+                                     f"not --profile {args.profile}")
+            if args.role == "rank" and args.gpu_direct == "on" and args.chip.policy("GPU_DIRECT") == "OFF":
+                raise ValueError(f"--gpu-direct on is unavailable on {args.chip.name}. "
+                                 "The runtime requires tested GPU access to CPU-written link buffers.")
+            args.tuning = gpu_settings(args.profile, args.chip, args.tune, role=args.role,
+                                       fast_dense=getattr(args, "fast_dense", False))
         except (OSError, ValueError) as error:
             parser.error(str(error))
-        if args.role == "rank" and args.gpu_direct == "on" and args.chip.policy("GPU_DIRECT") == "OFF":
-            parser.error(f"--gpu-direct on is unavailable on {args.chip.name}. "
-                         "The runtime requires tested GPU access to CPU-written link buffers.")
     return args
 
 
@@ -236,7 +253,139 @@ TUNING = {
 }
 
 
-def gpu_settings(profile, chip, overrides=()):
+def _int_in(value, low, high):
+    return (value.isascii() and value.isdecimal() and (value == "0" or not value.startswith("0"))
+            and low <= int(value) <= high)
+
+
+def _valid_fast_prefill(value):
+    if value == "0":
+        return True
+    simple = {"1", "all", "all=q4k", "all=q8", "mm", "mm=q4k", "mm=q8",
+              "fixed", "gu", "split", "half", "c8", "swap", "noswap"}
+    for part in value.split(","):
+        if part in simple:
+            continue
+        if part.startswith("min="):
+            if not _int_in(part[4:], 2, 1 << 30):
+                return False
+            continue
+        key, sep, rest = part.partition("=")
+        if sep and key in ("q4k", "q8", "q40", "gu"):
+            rows, x, cols = rest.partition("x")
+            if x and _int_in(rows, 1, 1 << 30) and cols in ("8", "16"):
+                continue
+        return False
+    return True
+
+
+def _valid_dequant_gemm(value):
+    if value == "0":
+        return True
+    simple = {"1", "auto", "all", "force", "fused", "slab",
+              "q4k", "q8", "swap", "noswap", "x32", "tile=32x16", "tile=32x32"}
+    bounds = {
+        "min": (1, 1 << 30),
+        "rows": (1, 1 << 30),
+        "mb": (1, 8),
+        "strips": (1, 1 << 30),
+        "chunk": (16, 1 << 30),
+        "kslab": (1, 1 << 30),
+        "srows": (32, 1 << 30),
+    }
+    for part in value.split(","):
+        if part in simple or _int_in(part, 2, 1 << 30):
+            continue
+        key, sep, rest = part.partition("=")
+        if sep and key in bounds and _int_in(rest, *bounds[key]):
+            continue
+        return False
+    return True
+
+
+# Opt-in G13S kernels behind a switch of their own. Only M1 Pro has run them, so a switch is passed on
+# only where the chip table allows that chip's kind of experiment (FAST_DENSE), and only when --tune
+# or --fast-dense asks. Each entry says which values its switch takes: an empty one unsets it.
+EXPERIMENTS = {
+    "DENSE_FUSE": lambda value: value in ("0", "1"),
+    "DENSE_FUSE_FFN": lambda value: value in ("0", "1"),
+    # Single-token Q4_K v3/r8 kernels where FAST_DENSE=1 applies.
+    "Q4K_V3": lambda value: value in ("0", "1", "2", "r8"),
+    # Single-token Q6_K and Q5_K fast decode kernels.
+    "FAST_Q56K": lambda value: value in ("0", "1"),
+    # Routed Q8_0 expert kernels (1, or gu for fused gate+up+SwiGLU).
+    "ID_Q8_FAST": lambda value: value in ("0", "1", "gu"),
+    # Four-column tile for dense Q4_0 products.
+    "TILE_Q4_0": lambda value: value in ("0", "1"),
+    # The decode kernels on top of DENSE_FUSE: all of them, or a list of their parts.
+    "SOLO3": lambda value: value in ("0", "1") or set(value.split(",")) <= {"post", "norm", "attn", "block"},
+    # Batched Q4_K, Q8_0 and Q4_0 products on the register-fed matrix-unit kernels of mmr.comp.
+    "FAST_PREFILL": _valid_fast_prefill,
+    # Decode-once dense kernels (dqg.comp) for wide batches.
+    "DEQUANT_GEMM": _valid_dequant_gemm,
+    # Routed Q4_K experts. The dense K=4096 route follows them unless Q36_FAST says otherwise: 0 keeps it
+    # off, 1 enables it alone.
+    "ID_Q4K_V3": lambda value: value in ("0", "1"),
+    "Q36_FAST": lambda value: value in ("0", "1"),
+    # Kernels for the DFlash drafter and Muse, and operations the backend otherwise leaves to the CPU.
+    "DFLASH_TURBO": lambda value: value in ("0", "1"),
+    # Kernels for Qwen3.6-35B-A3B: on, with the routed matrix-unit kernels also at the halved widths of a
+    # Pair (pair_id_mmr, or all), or without them (noidmmr).
+    "Q36_TURBO": lambda value: value == "0" or set(value.split(",")) <= {"1", "pair_id_mmr", "all", "noidmmr"},
+    # Batched attention for heads of 128: on, or a list of its options (bn8, bn16, nosplit, split, min=<n>).
+    "ATTN_BATCH": lambda value: value == "0" or all(
+        part in ("1", "bn8", "bn16", "nosplit", "split") or
+        (part.startswith("min=") and _int_in(part[4:], 1, 1 << 30))
+        for part in value.split(",")),
+}
+
+# GPU-direct link switches (rank only). Each entry lists the chip capabilities that must not be OFF
+# and a validator for non-empty values. Empty value unsets the switch.
+# Multi-reduction chaining and fast-wait overrides are intentionally omitted so the launcher keeps
+# GPU-direct ranks on deferred submission (at most one GPU wait per job).
+COMM_SWITCHES = {
+    "COMM_FUSE_MARK": (("GPU_DIRECT",), lambda value: value in ("0", "1")),
+    "COMM_COHERENT_WAIT": (("GPU_DIRECT",), lambda value: value in ("0", "1")),
+    "COMM_DEFER": (("GPU_DIRECT", "DEFER"), lambda value: value in ("0", "1")),
+}
+
+# Chip-neutral runtime switches (rank, solo and probe). Empty value unsets the switch.
+RUNTIME_SWITCHES = {
+    "PLAN_CACHE": lambda value: value in ("0", "1", "verify"),
+    "QUEUE_DEPTH": lambda value: _int_in(value, 0, 64),
+    "COMMAND_BUDGET_MB": lambda value: _int_in(value, 1, 65536),
+    "FENCE_WAIT_MS": lambda value: _int_in(value, 1, 600000),
+}
+
+# Opt-in M1 Pro (g13s) dense compute/cache/plan-cache/prefill/fusion stack.
+# Opt-in via --fast-dense. Each switch maps to (value, required chip features).
+FAST_DENSE_COMPUTE = {
+    "PLAN_CACHE": ("1", ()),
+    "BARRIER": ("0x174", ("BARRIER",)),
+    "JOIN_CDM": ("1", ("JOIN_CDM",)),
+    "ELIDE_BARRIERS": ("1", ("ELIDE_BARRIERS",)),
+    "CACHE": ("1", ("CACHE",)),
+    "EARLY_CUT": ("1", ("CACHE",)),
+    "PREFILL_SHARED": ("1", ("PREFILL_SHARED",)),
+    "FAST_DENSE": ("1", ("FAST_DENSE",)),
+    "Q4K_V3": ("r8", ("FAST_DENSE",)),
+    "DENSE_FUSE": ("1", ("FAST_DENSE",)),
+    "FAST_Q56K": ("1", ("FAST_DENSE",)),
+    "SOLO3": ("1", ("FAST_DENSE",)),
+    "FAST_PREFILL": ("1,gu", ("FAST_DENSE",)),
+    "ATTN_BATCH": ("1", ("FAST_DENSE",)),
+    "DEQUANT_GEMM": ("1", ("FAST_DENSE",)),
+}
+
+
+def gpu_settings(profile, chip, overrides=(), *, role="rank", fast_dense=False):
+    if fast_dense:
+        if chip.target != "g13s" or chip.policy("FAST_DENSE") == "OFF":
+            raise ValueError(f"--fast-dense is only available on tested M1 Pro (g13s), "
+                             f"not {chip.name} ({chip.soc})")
+        if profile != "generic":
+            raise ValueError(f"--fast-dense is for dense models (--profile generic), "
+                             f"not --profile {profile}")
     # The generic profile remains the control. Algorithm eligibility is
     # independent of shader tiles, precision and per-chip parameter choices.
     groups = {}
@@ -248,20 +397,40 @@ def gpu_settings(profile, chip, overrides=()):
     for feature, flags in groups.items():
         if chip.enabled(feature) and (feature != "FUSIONS" or chip.enabled("KERNEL_TUNING")):
             settings.update(flags)
-    # Only explicit requests may add a kernel switch to the generic profile.
-    allowed = {name: feature for feature, flags in groups.items() for name in flags}
-    allowed.update({name: name for name in chip_caps.MANUAL_KERNELS})
+    # Only explicit requests may add a kernel, link or runtime switch to the generic profile.
+    allowed = {name: (feature,) for feature, flags in groups.items() for name in flags}
+    allowed.update({name: (name,) for name in chip_caps.MANUAL_KERNELS})
+    allowed.update({name: () for name in RUNTIME_SWITCHES})
+    if role == "rank":
+        allowed.update({name: features for name, (features, _) in COMM_SWITCHES.items()})
+    if chip.target == "g13s":
+        allowed.update({name: ("FAST_DENSE",) for name in EXPERIMENTS})
+    if fast_dense:
+        for name, (value, features) in FAST_DENSE_COMPUTE.items():
+            for feature in features:
+                if chip.policy(feature) == "OFF":
+                    raise ValueError(f"--fast-dense requires {feature}, which is OFF on {chip.name}")
+            settings[name] = value
+            allowed[name] = features
+        if role == "solo":
+            settings["QUEUE_DEPTH"] = "4"
     for override in overrides:
         name, sep, value = override.partition("=")
-        feature = allowed.get(name)
-        if not sep or feature is None:
+        features = allowed.get(name)
+        if not sep or features is None:
             raise ValueError(f"--tune needs NAME=VALUE from the {profile} profile for {chip.target}")
         if name in chip_caps.MANUAL_KERNELS and value not in ("", "0", "1"):
             raise ValueError(f"--tune {name} expects 0, 1 or an empty value")
+        validator = (EXPERIMENTS.get(name) or RUNTIME_SWITCHES.get(name)
+                     or (COMM_SWITCHES[name][1] if name in COMM_SWITCHES else None))
+        if validator is not None and value and not validator(value):
+            raise ValueError(f"--tune {name} does not take the value {value}")
         # An opt-in chip may try individual kernel choices. It may never
         # override a native restriction on synchronization, caching or fusing.
-        if value and chip.policy(feature) == "OFF":
-            raise ValueError(f"--tune {name} is disabled on {chip.name} ({feature} is OFF)")
+        if value:
+            for feature in features:
+                if chip.policy(feature) == "OFF":
+                    raise ValueError(f"--tune {name} is disabled on {chip.name} ({feature} is OFF)")
         settings[name] = value
     return {"GGML_AGX_" + key: value for key, value in settings.items() if value}
 
@@ -278,10 +447,12 @@ def plan(a):
         cmd = [str(BIN / "check-rms"), "AGX0"]
     elif a.role == "rank":
         settings.update(GGML_AGX_XDMA_DEV=",".join(map(str, a.link)), GGML_AGX_COMM_STATS="1")
+        tuned_names = {item.partition("=")[0] for item in a.tune}
         if a.gpu_direct == "on" or (a.gpu_direct == "auto" and a.chip.policy("GPU_DIRECT") == "AUTO"):
             settings["GGML_AGX_COMM_DIRECT"] = "1"
             defer = a.chip.policy("DEFER")
-            if defer == "AUTO" or (a.gpu_direct == "on" and defer == "EXPERIMENTAL"):
+            if ("COMM_DEFER" not in tuned_names and
+                    (defer == "AUTO" or (a.gpu_direct == "on" and defer == "EXPERIMENTAL"))):
                 settings["GGML_AGX_COMM_DEFER"] = "1"
         if a.trace_dir:
             settings.update(GGML_AGX_COMM_STATS="2",
@@ -363,7 +534,8 @@ def explain_gpu(args, settings):
                      if chip.policy("KERNEL_TUNING") == "EXPERIMENTAL" else "Kernel overrides are disabled.")
         print(f"[agx-mesh] WARNING {chip.name} is untested. Automatic tuning is off. {overrides}", file=sys.stderr)
     for policy, notice in (("PENDING", "pending validation on this build"), ("EXPERIMENTAL", "experimental")):
-        active = [flag for flag in (*chip_caps.ALGORITHMS, *chip_caps.MANUAL_KERNELS) if chip.policy(flag) == policy
+        active = [flag for flag in (*chip_caps.ALGORITHMS, *chip_caps.MANUAL_KERNELS, *EXPERIMENTS)
+                  if chip.policy("FAST_DENSE" if flag in EXPERIMENTS else flag) == policy
                   and settings.get("GGML_AGX_" + flag, "0") != "0"]
         if active:
             print(f"[agx-mesh] {chip.name} settings are {notice} ({', '.join(active)}).", file=sys.stderr)

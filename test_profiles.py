@@ -124,6 +124,20 @@ class Profiles(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.plan("solo", "--tune", "FAST_DENSE=1", "--tune", "Q8_PAIR=1")
 
+    def test_fast_dense_profile_auto_detection(self):
+        self.model.write_bytes(gguf([("general.architecture", "muse-glimmer")]))
+        env_auto, cmd_auto = self.plan("solo", "--fast-dense")
+        env_gen, cmd_gen = self.plan("solo", "--profile", "generic", "--fast-dense")
+        self.assertEqual((env_auto, cmd_auto), (env_gen, cmd_gen))
+        self.assertEqual(env_auto["GGML_AGX_QUEUE_DEPTH"], "4")
+        self.assertEqual(env_auto["GGML_AGX_FAST_PREFILL"], "1,gu")
+        self.assertFalse(any(k.startswith("GGML_AGX_COMM_") for k in env_auto))
+        self.model.write_bytes(gguf(self.qwen.items()))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.plan("solo", "--fast-dense")
+        env_forced, _ = self.plan("solo", "--profile", "generic", "--fast-dense")
+        self.assertEqual(env_forced["GGML_AGX_FAST_DENSE"], "1")
+
     def test_generic_override_keeps_transport(self):
         self.model.write_bytes(gguf(self.qwen.items()))
         self.assert_generic("--profile", "generic")

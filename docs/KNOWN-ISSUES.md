@@ -31,6 +31,8 @@ The cable's network interface can come back as `thunderbolt1` where it was `thun
 
 `agx-runtime` waits 2 seconds per submitted command in `DRM_IOCTL_SYNCOBJ_WAIT` (`src/agx.c`), and `ggml-agx` splits work using an 8 GiB estimated-read `command_budget` tuned on M1 Pro (`ggml/backend.cpp`). A single command that runs longer than 2 seconds fails with a timeout (`ETIME`). Slower GPUs with fewer cores (such as base M1 or M2), heavy thermal throttling, or large prefill batches can hit this limit.
 
+In GPU-direct mode, the GPU wait shader's single-wait poll budget was shortened from roughly 8 s to roughly 1.2–1.5 s (nominal) so a stalled peer trips the shader's own wait failure before hitting the 2 s fence timeout. This shorter direct-mode wait budget applies to all GPU-direct runs, including default launches without `--fast-dense`, so direct-mode GPU wait commands are not byte-identical to earlier releases (`c9d6a67`) and a peer delay around 1.2–1.5 s can fail a reduction earlier than before. The launcher keeps direct-mode ranks on deferred submission (`GGML_AGX_COMM_DEFER=1`, at most one GPU wait per submitted job) and does not expose multi-reduction chaining switches, because chaining multiple exchanges into one submission can accumulate past the 2 s fence limit even when each exchange succeeds.
+
 ## Fixed `/dev/dri/renderD128` device node
 
 `agx-runtime` opens `/dev/dri/renderD128` directly (`src/runtime.c`), `ggml-agx` reads `/sys/dev/char/226:128/device/gpu_mem_limit_pct` (`ggml/backend.cpp`), and `mesh.py` checks `/dev/dri/renderD128` (`mesh.py`). There is no option to select a different render node if the Aurora DRM driver registers under another minor number.

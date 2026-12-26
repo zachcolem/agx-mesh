@@ -7,8 +7,9 @@ KERNELS = ("copy", "mark", "wait", "add")
 
 
 def build(root, add):
-    """root: the private shader directory; add(name, filename, defs, spec) as in pack.py."""
-    shutil.copyfile(Path(__file__).with_name("comm.comp"), root / "comm.comp")
+    """root: the private shader directory (or None when listing kernels); add(name, filename, defs, spec) as in pack.py."""
+    if root is not None:
+        shutil.copyfile(Path(__file__).with_name("comm.comp"), root / "comm.comp")
     for op in KERNELS:
         add("comm_" + op, "comm.comp", "COMM_" + op.upper() + "=1")
     # The wait with the host heartbeat (pause.w). A kernel of its own, so that a pack extended with
