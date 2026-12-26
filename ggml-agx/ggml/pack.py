@@ -855,6 +855,23 @@ layout(binding = 7) """ + gdn[last:]
             shutil.copyfile(Path(__file__).with_name("id_q4k_v3.comp"), root / "id_q4k_v3.comp")
             add("id_q4k_v3", "id_q4k_v3.comp")
             add("id_gu_q4k_v3", "id_q4k_v3.comp", "GATE_UP=1")
+        # Opt-in DFlash2 pipeline kernels (GGML_AGX_DFLASH_TURBO=1 in pack.py and plugin).
+        # Appended last so every existing pack stays an exact byte prefix.
+        if os.environ.get("GGML_AGX_DFLASH_TURBO") == "1":
+            for filename in ("mm_f32_batched.comp", "dflash2_conv.comp", "dflash_norm_rope.comp",
+                             "q40_fast.comp", "add_rms_mul.comp"):
+                shutil.copyfile(Path(__file__).with_name(filename), root / filename)
+            add("copy_ii", "tensor.comp", "COPY=1 COPY_RAW=1 A_TYPE=uint B_TYPE=uint D_TYPE=uint")
+            add("copy_if", "tensor.comp", "COPY=1 A_TYPE=int B_TYPE=uint D_TYPE=float")
+            add("pad_f32", "tensor.comp", "PAD4D=1 A_TYPE=float B_TYPE=float D_TYPE=float")
+            add("mm_f32_batched", "mm_f32_batched.comp")
+            add("dflash2_conv", "dflash2_conv.comp", "CONV_FULL=1")
+            add("dflash2_conv_prep", "dflash2_conv.comp", "CONV_PREP=1")
+            add("dflash2_conv_apply", "dflash2_conv.comp", "CONV_APPLY=1")
+            add("dflash_norm_rope_norm", "dflash_norm_rope.comp", "MODE_NORM=1")
+            add("dflash_norm_rope_neox", "dflash_norm_rope.comp", "MODE_NEOX=1")
+            add("post_add_rms_mul_b", "add_rms_mul.comp", "POST=1 KEEP26=1 BATCHED=1")
+            add("mv_q40_fast_r4", "q40_fast.comp")
         # Batched GQA head_dim=128 FlashAttention using register-fed 8x8x8 FP32 matrix-unit ops
         # (GGML_AGX_ATTN_BATCH=1 at runtime). Appended last so earlier packs stay an exact prefix.
         if os.environ.get("GGML_AGX_ATTN_BATCH") == "1":

@@ -1,0 +1,117 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Fused DFlash2 dynamic grouped causal depthwise convolution (kernel_size = 2).
+// Exact FP32 arithmetic matching build_dflash2_conv() in llama.cpp/src/models/dflash2.cpp:
+//   weight[c, tap, t] = dynamic[c / group_size + (tap + side * 2) * n_groups + t * 4 * n_groups]
+//                     + base[c + (tap + side * 2) * hidden_size]
+//   out[c, t] = weight[c, 0, t] * hidden[c, t]
+//             + (pos > 0 ? weight[c, 1, t] * hidden[c, t - 1] : 0.0)
+//             [+ skip[c, t]]
+//
+// Variants:
+//   CONV_FULL  : direct dynamic + base + hidden -> out (for conv_in, 8 dispatches -> 1)
+//   CONV_PREP  : dynamic + base -> weight_all [H, 2, T] AND tap0 [H, T] (for conv_out Part A, 4 -> 1)
+//   CONV_APPLY : tap0 + weight_all + hidden [+ skip] -> out (for conv_out Part B, 4..5 -> 1)
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Args {
+    uint hidden_size;
+    uint n_tokens;
+    uint block_size;
+    uint group_size;
+    uint n_groups;
+    uint side;
+    uint has_skip;
+    uint zero;
+} p;
+
+float cut(float x) { return uintBitsToFloat(floatBitsToUint(x) ^ p.zero); }
+
+#if defined(CONV_FULL)
+layout(std430, binding = 0) readonly buffer Hidden { float hidden[]; };
+layout(std430, binding = 1) readonly buffer Dynamic { float dyn[]; };
+layout(std430, binding = 2) readonly buffer Base { float base[]; };
+layout(std430, binding = 3) writeonly buffer Out { float dst[]; };
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint total = p.hidden_size * p.n_tokens;
+    if (idx >= total) return;
+
+    const uint c = idx % p.hidden_size;
+    const uint t = idx / p.hidden_size;
+    const uint pos = t % p.block_size;
+    const uint g = c / p.group_size;
+
+    const uint dyn_base = t * (4u * p.n_groups) + (p.side * 2u) * p.n_groups + g;
+    const uint base_off = (p.side * 2u) * p.hidden_size + c;
+
+    const float w0 = cut(dyn[dyn_base] + base[base_off]);
+    const float h0 = hidden[idx];
+    const float term0 = cut(w0 * h0);
+
+    const float w1 = cut(dyn[dyn_base + p.n_groups] + base[base_off + p.hidden_size]);
+    const float h1 = pos > 0u ? hidden[idx - p.hidden_size] : 0.0;
+    const float term1 = cut(w1 * h1);
+
+    dst[idx] = term0 + term1;
+}
+
+#elif defined(CONV_PREP)
+layout(std430, binding = 0) readonly buffer Dynamic { float dyn[]; };
+layout(std430, binding = 1) readonly buffer Base { float base[]; };
+layout(std430, binding = 2) writeonly buffer WeightAll { float wall[]; };
+layout(std430, binding = 3) writeonly buffer Tap0 { float tap0[]; };
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint total = p.hidden_size * p.n_tokens;
+    if (idx >= total) return;
+
+    const uint c = idx % p.hidden_size;
+    const uint t = idx / p.hidden_size;
+    const uint g = c / p.group_size;
+
+    const uint dyn_base = t * (4u * p.n_groups) + (p.side * 2u) * p.n_groups + g;
+    const uint base_off = (p.side * 2u) * p.hidden_size + c;
+
+    const float w0 = dyn[dyn_base] + base[base_off];
+    const float w1 = dyn[dyn_base + p.n_groups] + base[base_off + p.hidden_size];
+
+    const uint w_off = t * (2u * p.hidden_size) + c;
+    wall[w_off] = w0;
+    wall[w_off + p.hidden_size] = w1;
+    tap0[idx] = w0;
+}
+
+#elif defined(CONV_APPLY)
+layout(std430, binding = 0) readonly buffer Hidden { float hidden[]; };
+layout(std430, binding = 1) readonly buffer Tap0 { float tap0[]; };
+layout(std430, binding = 2) readonly buffer WeightAll { float wall[]; };
+layout(std430, binding = 3) readonly buffer Skip { float skip[]; };
+layout(std430, binding = 4) writeonly buffer Out { float dst[]; };
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint total = p.hidden_size * p.n_tokens;
+    if (idx >= total) return;
+
+    const uint c = idx % p.hidden_size;
+    const uint t = idx / p.hidden_size;
+    const uint pos = t % p.block_size;
+
+    const float w0 = tap0[idx];
+    const float h0 = hidden[idx];
+    const float term0 = cut(w0 * h0);
+
+    const float w1 = wall[t * (2u * p.hidden_size) + p.hidden_size + c];
+    const float h1 = pos > 0u ? hidden[idx - p.hidden_size] : 0.0;
+    const float term1 = cut(w1 * h1);
+
+    float res = cut(term0 + term1);
+    if (p.has_skip != 0u) {
+        res = res + skip[idx];
+    }
+    dst[idx] = res;
+}
+#endif

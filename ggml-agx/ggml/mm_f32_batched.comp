@@ -1,0 +1,39 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Batched 3D/4D F32 matrix multiply (GGML_OP_MUL_MAT with a->ne[2] > 1 or a->ne[3] > 1).
+// One 32-lane subgroup per output element (m, n, i2, i3). K % 4 == 0, contiguous F32.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Args {
+    uint k, m, n, ne12, r2, r3;
+    uint as1, as2, as3;
+    uint bs1, bs2, bs3;
+    uint ds1, ds2, ds3;
+} p;
+layout(std430, binding = 0) readonly buffer MatA { float a[]; };
+layout(std430, binding = 1) readonly buffer MatB { float b[]; };
+layout(std430, binding = 2) writeonly buffer MatD { float d[]; };
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint col = gl_WorkGroupID.y;
+    const uint batch = gl_WorkGroupID.z;
+    const uint i2 = batch % p.ne12;
+    const uint i3 = batch / p.ne12;
+    const uint a2 = i2 / p.r2;
+    const uint a3 = i3 / p.r3;
+
+    const uint a_base = row * p.as1 + a2 * p.as2 + a3 * p.as3;
+    const uint b_base = col * p.bs1 + i2 * p.bs2 + i3 * p.bs3;
+
+    float acc = 0.0;
+    for (uint i = lane; i < p.k; i += 32u) {
+        acc = fma(a[a_base + i], b[b_base + i], acc);
+    }
+    const float sum = subgroupAdd(acc);
+    if (lane == 0u) {
+        d[row + col * p.ds1 + i2 * p.ds2 + i3 * p.ds3] = sum;
+    }
+}

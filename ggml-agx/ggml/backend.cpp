@@ -1115,6 +1115,17 @@ static bool q36_fast_enabled()
     }();
     return on;
 }
+// GGML_AGX_DFLASH_TURBO=1 (off by default; needs a pack built with the same switch): the kernels of
+// dflash-turbo.h for the DFlash drafter and Muse, and operations the backend otherwise leaves to the CPU.
+// On a chip that refuses the opt-in kernels the switch reads as unset, for supports_op as for compute().
+static bool dflash_turbo_enabled()
+{
+    static const bool on = [] {
+        const char *e = getenv("GGML_AGX_DFLASH_TURBO");
+        return e && !strcmp(e, "1");
+    }();
+    return on && !chip_refuses_experiments.load(std::memory_order_relaxed);
+}
 // GGML_AGX_Q36_TURBO=<option>[,<option>...] (off by default): G13S Qwen3.6-35B-A3B experimental path — fuses
 // GDN conv+state+L2, GDN alpha/beta, vectorized direct-state GDN, Z silu*mul, V+K pair, attention output
 // gating, shared-gate+residual+norm, routes 1-token dense Q8_0 to mv_q8_fast_r4/r2, enables BN=8
@@ -1206,6 +1217,7 @@ static const AttnBatchCfg &attn_batch_cfg()
     return chip_refuses_experiments.load(std::memory_order_relaxed) ? off : cfg;
 }
 #else
+static bool dflash_turbo_enabled() { return false; }
 static constexpr bool q36_turbo_enabled() { return false; }
 #endif
 
@@ -1442,6 +1454,30 @@ bool Plan::node(Tensor t)
     u32 k = a->ne[0], n = a->ne[1], rows = ggml_nrows(a);
     if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) {
         bool id = t->op == GGML_OP_MUL_MAT_ID;
+        // Batched 3D/4D F32 MUL_MAT (e.g., DFlash2 selector transition scoring [256,16,n_pos]).
+        if (dflash_turbo_enabled() && !id && !ggml_is_matrix(a) && !has_matmul_scales(t) &&
+            a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 &&
+            a->ne[0] == b->ne[0] && t->ne[0] == a->ne[1] && t->ne[1] == b->ne[1] &&
+            t->ne[2] == b->ne[2] && t->ne[3] == b->ne[3] &&
+            a->ne[2] > 0 && a->ne[3] > 0 && b->ne[2] % a->ne[2] == 0 && b->ne[3] % a->ne[3] == 0 &&
+            a->nb[0] == 4 && b->nb[0] == 4 && t->nb[0] == 4 &&
+            !(a->nb[1] % 4) && !(a->nb[2] % 4) && !(a->nb[3] % 4) &&
+            !(b->nb[1] % 4) && !(b->nb[2] % 4) && !(b->nb[3] % 4) &&
+            !(t->nb[1] % 4) && !(t->nb[2] % 4) && !(t->nb[3] % 4) &&
+            ggml_nelements(a) <= UINT32_MAX && ggml_nelements(b) <= UINT32_MAX &&
+            a->ne[1] <= 65535 && b->ne[1] <= 65535 && b->ne[2] * b->ne[3] <= 65535) {
+            if (!dev)
+                return true;
+            ba_args bm = {{addr(a), addr(b), addr(t)},
+                          {u32(a->ne[0]), u32(a->ne[1]), u32(b->ne[1]), u32(b->ne[2]),
+                           u32(b->ne[2] / a->ne[2]), u32(b->ne[3] / a->ne[3]),
+                           u32(a->nb[1] / 4), u32(a->nb[2] / 4), u32(a->nb[3] / 4),
+                           u32(b->nb[1] / 4), u32(b->nb[2] / 4), u32(b->nb[3] / 4),
+                           u32(t->nb[1] / 4), u32(t->nb[2] / 4), u32(t->nb[3] / 4)},
+                          {u32(a->ne[1]), u32(b->ne[1]), u32(b->ne[2] * b->ne[3])},
+                          0};
+            return emit("mm_f32_batched", bm, size_t(a->ne[0]) * a->ne[1] * b->ne[1] * b->ne[2] * b->ne[3] * 4);
+        }
         // No implicit scales or unaligned descriptor bases for packed matvec.
         if (has_matmul_scales(t) || a->view_offs % 16 || b->view_offs % 16 ||
             t->view_offs % 16 || (id && (c->view_offs % 16)))
@@ -2083,6 +2119,16 @@ bool Plan::node(Tensor t)
         const bool matrix_quant = can_round && (a->type == GGML_TYPE_Q5_K ||
                                                  (a->type == GGML_TYPE_Q8_0 && n % 64 != 0));
 #ifdef BA_G13
+        if (dflash_turbo_enabled() && !id && tokens == 1 && a->type == GGML_TYPE_Q4_0 &&
+            k >= 64 && k % 64 == 0 && n % 8 == 0 && ggml_nbytes(a) <= UINT32_MAX &&
+            !((args.buffers[0] | args.buffers[1] | args.buffers[2]) % 16) &&
+            dev->shaders.count("mv_q40_fast_r4")) {
+            ba_args q40 = {{args.buffers[0], args.buffers[1], args.buffers[2]},
+                           {k, n},
+                           {n / 8, 1, 1},
+                           0};
+            return emit("mv_q40_fast_r4", q40, ggml_row_size(a->type, k) * n);
+        }
         // Decode-once kernels (GGML_AGX_DEQUANT_GEMM): the whole passes of 16 or 32 columns of a wide
         // batch. What is left of the batch goes on below, as the columns mm_* leaves do.
         if (!id && tokens >= 16 && per_token >= (1u << 20) && ggml_nbytes(a) <= UINT32_MAX &&
@@ -2103,7 +2149,8 @@ bool Plan::node(Tensor t)
         // which they replace.
         const FastPrefillCfg &fp = fast_prefill_cfg();
         mmr_plan::Request mmr; // fmt 0: not for these kernels
-        if (fp.on && !id && tokens >= fp.min_cols && per_token >= (1u << 20) && ggml_nbytes(a) <= UINT32_MAX &&
+        const size_t mmr_min_bytes = (dflash_turbo_enabled() && a->type == GGML_TYPE_Q4_0) ? (1u << 19) : (1u << 20);
+        if (fp.on && !id && tokens >= fp.min_cols && per_token >= mmr_min_bytes && ggml_nbytes(a) <= UINT32_MAX &&
             size_t(n) * tokens <= UINT32_MAX && !((args.buffers[0] | args.buffers[1] | args.buffers[2]) % 16))
             mmr = mmr_request(a->type, k, n, allow_half);
         // The plan for `cols` columns. Empty where the kernels cannot take them, and where those they
@@ -2649,23 +2696,51 @@ bool Plan::node(Tensor t)
     switch (t->op) {
     case GGML_OP_PAD: {
         // llama.cpp gives inactive sampler chains a row of zero logits.
-        // Accept contiguous matrices padded with whole zero rows only.
-        if (!fp || !ggml_is_matrix(a) || !ggml_is_matrix(t) || !ggml_is_contiguous(a) ||
-            !ggml_is_contiguous(t) || t->op_params[2] < 0 || t->op_params[3] < 0)
+        // Accept contiguous matrices padded with whole zero rows only (fast linear path).
+        const bool rows_only = fp && ggml_is_matrix(a) && ggml_is_matrix(t) && ggml_is_contiguous(a) &&
+                               ggml_is_contiguous(t) && t->op_params[2] >= 0 && t->op_params[3] >= 0 &&
+                               !t->op_params[0] && !t->op_params[1] && !t->op_params[4] && !t->op_params[5] &&
+                               !t->op_params[6] && !t->op_params[7] && !t->op_params[8] &&
+                               a->ne[0] == t->ne[0] && a->ne[1] + t->op_params[2] + t->op_params[3] == t->ne[1];
+        if (rows_only) {
+            const u32 count = ggml_nelements(t);
+            // No input allocation is needed when all rows are padding.
+            const u64 dst = addr(t);
+            ba_args pad = {{ggml_is_empty(a) ? dst : addr(a), 0, dst}, {}, {ceildiv(count, 32), 1, 1}, 0};
+            pad.push[24] = count;
+            pad.push[25] = ggml_nelements(a);
+            pad.push[26] = k * t->op_params[2];
+            return emit("pad_rows", pad);
+        }
+        // General 1D..4D non-circular F32 zero-padding (GGML_AGX_DFLASH_TURBO=1): covers DFlash2
+        // selector row packing (rp0=6384) and multi-block conv padding.
+        if (!dflash_turbo_enabled() || !fp || t->op_params[8] != 0 || ggml_nelements(a) > UINT32_MAX)
             return false;
-        for (int i : {0, 1, 4, 5, 6, 7, 8})
-            if (t->op_params[i])
+        for (int i = 0; i < 4; ++i) {
+            const int lp = t->op_params[2 * i], rp = t->op_params[2 * i + 1];
+            if (lp < 0 || rp < 0 || a->ne[i] + lp + rp != t->ne[i] || a->nb[i] % 4 || t->nb[i] % 4)
                 return false;
-        if (a->ne[0] != t->ne[0] || a->ne[1] + t->op_params[2] + t->op_params[3] != t->ne[1])
-            return false;
+        }
+        if (!dev)
+            return true;
         const u32 count = ggml_nelements(t);
-        // No input allocation is needed when all rows are padding.
         const u64 dst = addr(t);
-        ba_args pad = {{ggml_is_empty(a) ? dst : addr(a), 0, dst}, {}, {ceildiv(count, 32), 1, 1}, 0};
+        const u64 src = ggml_is_empty(a) ? dst : addr(a);
+        ba_args pad = {{src, src, dst}, {}, {ceildiv(count, 32), 1, 1}, 0};
+        u32 *pp = pad.push;
+        for (Tensor x : {a, a, t}) {
+            for (auto e : x->ne)
+                *pp++ = e;
+            for (auto s : x->nb)
+                *pp++ = s / sizeof(float);
+        }
         pad.push[24] = count;
-        pad.push[25] = ggml_nelements(a);
-        pad.push[26] = k * t->op_params[2];
-        return emit("pad_rows", pad);
+        pad.push[25] = 0;
+        pad.push[26] = u32(t->op_params[0]);
+        pad.push[27] = u32(t->op_params[2]);
+        pad.push[28] = u32(t->op_params[4]);
+        pad.push[29] = u32(t->op_params[6]);
+        return emit("pad_f32", pad);
     }
     case GGML_OP_RMS_NORM: {
         if (fp && k == 2048 && ggml_is_contiguous(a) && ggml_is_contiguous(t)) {
@@ -2756,6 +2831,12 @@ bool Plan::node(Tensor t)
     case GGML_OP_CONT:
         if (fp && ggml_is_contiguous(a) && ggml_is_contiguous(t))
             return launch("linear_copy", 0, ggml_nelements(t));
+        if (dflash_turbo_enabled()) {
+            if (a->type == GGML_TYPE_I32 && t->type == GGML_TYPE_I32)
+                return launch("copy_ii", 0, ggml_nelements(t));
+            if (a->type == GGML_TYPE_I32 && t->type == GGML_TYPE_F32)
+                return launch("copy_if", 0, ggml_nelements(t));
+        }
         return floating(a) && floating(t) &&
                launch(std::string("copy_") + tag(a) + tag(t), 0, ggml_nelements(t));
     case GGML_OP_GET_ROWS:
@@ -3179,10 +3260,27 @@ static bool mmr_gate_up_glu(Plan &p, const ggml_cgraph *graph, int &j)
     const mmr_plan::Choice plan = mmr_plan::choose(r);
     const u64 awg = p.addr(wg), awu = p.addr(wu), ax = p.addr(x), ay = p.addr(glu);
     if (plan.parts.empty() || !p.valid || (awg | awu | ax | ay) % 16 || !safe_output(p, glu, wg) ||
-        !safe_output(p, glu, wu) || !safe_output(p, glu, x))
+        !safe_output(p, glu, wu))
         return false;
+    u64 x_va = ax;
+    const bool stage_x = !safe_output(p, glu, x);
+    if (stage_x) {
+        // ggml_gallocr may alias `glu` onto `x` when `x` is freed after `ffn_up` (happens on every
+        // DFlash2 layer!). Under GGML_AGX_DFLASH_TURBO=1, stage the small `x` (208..416 KiB) into
+        // BA_SCRATCH_VA before running the fused gate+up+SwiGLU kernel.
+        if (!dflash_turbo_enabled() || ggml_nbytes(x) > BA_SCRATCH_BYTES || ba_prepare_scratch(p.dev->dev) != 0)
+            return false;
+        x_va = BA_SCRATCH_VA;
+    }
     const size_t first = p.steps.size();
-    if (!p.mmr_emit(plan, r.prec, awg, ax, ay, awu, k, n, bytes)) {
+    if (stage_x) {
+        const u32 count = ggml_nelements(x);
+        ba_args cpy = {{ax, ax, BA_SCRATCH_VA}, {}, {ceildiv(count, 32u), 1u, 1u}, 0};
+        cpy.push[24] = count;
+        if (!p.emit("linear_copy", cpy))
+            return false;
+    }
+    if (!p.mmr_emit(plan, r.prec, awg, x_va, ay, awu, k, n, bytes)) {
         p.steps.erase(p.steps.begin() + first, p.steps.end());
         return false;
     }
@@ -3437,6 +3535,7 @@ static bool prefill_gate(Plan &p, const ggml_cgraph *graph, int &j, unsigned ver
 
 #include "verify-fuse.h"
 #include "dense-fuse.h"
+#include "dflash-turbo.h"
 #include "q36-turbo.h"
 #include "barrier-elide.h"
 #include "solo3-block.h"
@@ -3463,7 +3562,7 @@ static ggml_status plan_node(Plan &p, const ggml_cgraph *graph, int &j, bool *de
             *dense = fused;
         if (block)
             *block = attention;
-        if (turbo || fused || verify_fuse(p, graph, j)) {
+        if (turbo || fused || dflash_turbo_fuse(p, graph, j) || verify_fuse(p, graph, j)) {
             done = true;
 #ifdef BA_G13
         } else if (t->op == GGML_OP_MUL_MAT_ID && expert_gu_q4k_v3(p, graph, j)) {

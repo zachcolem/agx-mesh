@@ -913,7 +913,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--plans"))
             trace_plans = 2;
         else if (!strcmp(argv[i], "--other-chip"))
-            other_chip = true;
+            other_chip = chip_refuses_experiments = true; // what Device::init() records on such a chip
         else
             pack = argv[i];
     auto d = std::make_shared<Device>();

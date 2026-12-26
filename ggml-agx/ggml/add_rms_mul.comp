@@ -24,22 +24,27 @@ float cut(float a) { return uintBitsToFloat(floatBitsToUint(a)^p.zero); }
 
 void main() {
     uint l=gl_LocalInvocationID.x, t=gl_SubgroupInvocationID;
+#ifdef BATCHED
+    uint base=gl_WorkGroupID.x*p.k;
+#else
+    const uint base=0u;
+#endif
 #ifdef REDUCE8K
     // Follow tensor.comp when rms8192 is disabled.
     precise float acc=0.;
     [[dont_unroll]] for(uint i=l;i<8192;i+=32) {
-        precise float v=x[i]+residual[i];
-        updated[i]=v;
+        precise float v=x[base+i]+residual[base+i];
+        updated[base+i]=v;
         acc+=cut(v*v);
     }
     float sc=inversesqrt(subgroupAdd(acc)/8192.+p.eps);
     [[dont_unroll]] for(uint i=l;i<8192;i+=32)
-        y[i]=cut(updated[i]*sc)*w[i];
+        y[base+i]=cut(updated[base+i]*sc)*w[i];
 #else
     float ss=0.;
 #ifdef POST
     [[dont_unroll]] for(uint i=l;i<p.k;i+=256) {
-        float a=x[i];
+        float a=x[base+i];
         ss=fma(a,a,ss);
     }
     ss=subgroupAdd(ss);
@@ -54,8 +59,8 @@ void main() {
     [[dont_unroll]] for(uint j=0;j<8;j++) {
         [[unroll]] for(uint k=0;k<4;k++) {
             uint i=4*l+1024*j+3-k;
-            precise float v=x[i]+residual[i];
-            updated[i]=v;
+            precise float v=x[base+i]+residual[base+i];
+            updated[base+i]=v;
             ss=fma(v,v,ss);
         }
     }
@@ -67,12 +72,12 @@ void main() {
 #else
     [[dont_unroll]] for(uint i=l;i<p.k;i+=256) {
 #endif
-        float a=x[i];
+        float a=x[base+i];
 #ifdef POST
         a=cut(cut(a*ps)*pw[i]);
 #endif
-        precise float v=a+residual[i];
-        updated[i]=v;
+        precise float v=a+residual[base+i];
+        updated[base+i]=v;
 #ifdef KEEP26
         saved[j]=v;
 #endif
@@ -96,9 +101,9 @@ void main() {
 #else
     [[dont_unroll]] for(uint i=l;i<p.k;i+=256) {
 #endif
-        float v=updated[i];
+        float v=updated[base+i];
 #endif
-        y[i]=cut(v*scale)*w[i];
+        y[base+i]=cut(v*scale)*w[i];
     }
 #endif
 }

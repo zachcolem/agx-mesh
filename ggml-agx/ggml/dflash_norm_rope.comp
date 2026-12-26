@@ -1,0 +1,122 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Fused RMS_NORM + MUL(gain) + ROPE (NORMAL or NEOX) for head_dim == 128, n_offs == 0,
+// contiguous [128, n_head, n_tokens] F32. One 32-lane subgroup per (head, token) row.
+// Every rotated pair lives in the same lane, so no cross-lane shuffles are needed for RoPE.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rope_yarn.glsl"
+
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Args {
+    uint n_head;
+    uint eps_bits;
+    uint nd;
+    uint freq_scale_bits;
+    uint ext_factor_bits;
+    uint attn_factor_bits;
+    uint corr0_bits;
+    uint corr1_bits;
+    uint theta_scale_bits;
+    uint has_ff;
+    uint zero;
+} p;
+
+layout(std430, binding = 0) readonly buffer In { float a[]; };
+layout(std430, binding = 1) readonly buffer Gain { float gain[]; };
+layout(std430, binding = 2) readonly buffer Pos { int pos[]; };
+layout(std430, binding = 3) readonly buffer Ff { float ff[]; };
+layout(std430, binding = 4) writeonly buffer Out { float d[]; };
+
+float cut(float x) { return uintBitsToFloat(floatBitsToUint(x) ^ p.zero); }
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = row / p.n_head;
+    const uint base = row * 128u;
+    const float eps = uintBitsToFloat(p.eps_bits);
+    const float freq_scale = uintBitsToFloat(p.freq_scale_bits);
+    const float ext_factor = uintBitsToFloat(p.ext_factor_bits);
+    const float attn_factor = uintBitsToFloat(p.attn_factor_bits);
+    const float corr0 = uintBitsToFloat(p.corr0_bits);
+    const float corr1 = uintBitsToFloat(p.corr1_bits);
+    const float theta_scale = uintBitsToFloat(p.theta_scale_bits);
+    const float pos_f = float(pos[tok]);
+
+#if defined(MODE_NEOX)
+    // Pairs (c, c + nd/2). For nd == 128: (l, l+64) and (l+32, l+96) stay in lane l.
+    const uint i0 = lane;
+    const uint i1 = lane + 32u;
+    const uint i2 = lane + 64u;
+    const uint i3 = lane + 96u;
+    const float a0 = a[base + i0], a1 = a[base + i1], a2 = a[base + i2], a3 = a[base + i3];
+    const float sum = subgroupAdd(cut(a0 * a0) + cut(a1 * a1) + cut(a2 * a2) + cut(a3 * a3));
+    const float s = inversesqrt(sum / 128.0 + eps);
+    const float x0 = cut(cut(a0 * s) * gain[i0]);
+    const float x1 = cut(cut(a1 * s) * gain[i1]);
+    const float x2 = cut(cut(a2 * s) * gain[i2]);
+    const float x3 = cut(cut(a3 * s) * gain[i3]);
+
+    const uint half_nd = p.nd >> 1u;
+    float o0 = x0, o1 = x1, o2 = x2, o3 = x3;
+    if (half_nd == 64u) {
+        float c0, s0, c1, s1;
+        const float ff0 = p.has_ff != 0u ? ff[lane] : 1.0;
+        const float ff1 = p.has_ff != 0u ? ff[lane + 32u] : 1.0;
+        rope_yarn_rotation(pos_f * pow(theta_scale, float(lane)) / ff0, 2u * lane,
+                           freq_scale, ext_factor, attn_factor, corr0, corr1, false, c0, s0);
+        rope_yarn_rotation(pos_f * pow(theta_scale, float(lane + 32u)) / ff1, 2u * (lane + 32u),
+                           freq_scale, ext_factor, attn_factor, corr0, corr1, false, c1, s1);
+        o0 = x0 * c0 - x2 * s0;
+        o2 = x0 * s0 + x2 * c0;
+        o1 = x1 * c1 - x3 * s1;
+        o3 = x1 * s1 + x3 * c1;
+    } else if (half_nd == 32u) {
+        float c0, s0;
+        const float ff0 = p.has_ff != 0u ? ff[lane] : 1.0;
+        rope_yarn_rotation(pos_f * pow(theta_scale, float(lane)) / ff0, 2u * lane,
+                           freq_scale, ext_factor, attn_factor, corr0, corr1, false, c0, s0);
+        o0 = x0 * c0 - x1 * s0;
+        o1 = x0 * s0 + x1 * c0;
+    }
+    d[base + i0] = o0;
+    d[base + i1] = o1;
+    d[base + i2] = o2;
+    d[base + i3] = o3;
+#else
+    // MODE_NORM: adjacent pairs (2*k, 2*k+1). Lane l owns (2*l, 2*l+1) and (64+2*l, 64+2*l+1).
+    const uint j0 = 2u * lane;
+    const uint j1 = 64u + 2u * lane;
+    const float a0 = a[base + j0], a1 = a[base + j0 + 1u];
+    const float a2 = a[base + j1], a3 = a[base + j1 + 1u];
+    const float sum = subgroupAdd(cut(a0 * a0) + cut(a1 * a1) + cut(a2 * a2) + cut(a3 * a3));
+    const float s = inversesqrt(sum / 128.0 + eps);
+    const float x0 = cut(cut(a0 * s) * gain[j0]);
+    const float x1 = cut(cut(a1 * s) * gain[j0 + 1u]);
+    const float x2 = cut(cut(a2 * s) * gain[j1]);
+    const float x3 = cut(cut(a3 * s) * gain[j1 + 1u]);
+
+    float o0 = x0, o1 = x1, o2 = x2, o3 = x3;
+    if (j0 < p.nd) {
+        float c0, s0;
+        const float ff0 = p.has_ff != 0u ? ff[lane] : 1.0;
+        rope_yarn_rotation(pos_f * pow(theta_scale, float(lane)) / ff0, j0,
+                           freq_scale, ext_factor, attn_factor, corr0, corr1, false, c0, s0);
+        o0 = x0 * c0 - x1 * s0;
+        o1 = x0 * s0 + x1 * c0;
+    }
+    if (j1 < p.nd) {
+        float c1, s1;
+        const float ff1 = p.has_ff != 0u ? ff[lane + 32u] : 1.0;
+        rope_yarn_rotation(pos_f * pow(theta_scale, float(lane + 32u)) / ff1, j1,
+                           freq_scale, ext_factor, attn_factor, corr0, corr1, false, c1, s1);
+        o2 = x2 * c1 - x3 * s1;
+        o3 = x2 * s1 + x3 * c1;
+    }
+    d[base + j0] = o0;
+    d[base + j0 + 1u] = o1;
+    d[base + j1] = o2;
+    d[base + j1 + 1u] = o3;
+#endif
+}

@@ -50,16 +50,32 @@ test:
 	done; \
 	echo "== test_mmr_dispatch GGML_AGX_FAST_PREFILL=1,gu --other-chip"; \
 	GGML_AGX_FAST_PREFILL=1,gu LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" "$$tmp/test-mmr-dispatch" --other-chip; \
+	for setting in 1 1,gu fixed,gu q4k=8x16,q8=16x16,q40=32x8 mm,q4k=32x8,gu=8x16,swap; do \
+		echo "== test_mmr_dispatch GGML_AGX_DFLASH_TURBO=1 GGML_AGX_FAST_PREFILL=$$setting"; \
+		GGML_AGX_DFLASH_TURBO=1 GGML_AGX_FAST_PREFILL=$$setting LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" \
+			"$$tmp/test-mmr-dispatch"; \
+	done; \
 	for dqg in 1 all; do \
-		for setting in 1 1,gu; do \
-			echo "== test_mmr_dispatch GGML_AGX_DEQUANT_GEMM=$$dqg GGML_AGX_FAST_PREFILL=$$setting"; \
-			GGML_AGX_DEQUANT_GEMM=$$dqg GGML_AGX_FAST_PREFILL=$$setting \
-				LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" "$$tmp/test-mmr-dispatch"; \
+		for turbo in 0 1; do \
+			for setting in 1 1,gu; do \
+				echo "== test_mmr_dispatch GGML_AGX_DEQUANT_GEMM=$$dqg GGML_AGX_DFLASH_TURBO=$$turbo" \
+					"GGML_AGX_FAST_PREFILL=$$setting"; \
+				GGML_AGX_DEQUANT_GEMM=$$dqg GGML_AGX_DFLASH_TURBO=$$turbo GGML_AGX_FAST_PREFILL=$$setting \
+					LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" "$$tmp/test-mmr-dispatch"; \
+			done; \
 		done; \
 	done; \
-	echo "== test_mmr_dispatch GGML_AGX_DEQUANT_GEMM=all GGML_AGX_FAST_PREFILL=1,gu --other-chip"; \
-	GGML_AGX_DEQUANT_GEMM=all GGML_AGX_FAST_PREFILL=1,gu LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" \
+	echo "== test_mmr_dispatch GGML_AGX_DEQUANT_GEMM=all GGML_AGX_DFLASH_TURBO=1 GGML_AGX_FAST_PREFILL=1,gu --other-chip"; \
+	GGML_AGX_DEQUANT_GEMM=all GGML_AGX_DFLASH_TURBO=1 GGML_AGX_FAST_PREFILL=1,gu LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" \
 		"$$tmp/test-mmr-dispatch" --other-chip; \
+	c++ $$flags -DBA_G13 -ffunction-sections -Wl,--gc-sections -isystem "$(LLAMA)/ggml/include" \
+		-isystem "$(LLAMA)/ggml/src" -I"$(AGX_RUNTIME)/include" ggml/test_dflash_turbo.cpp \
+		-L"$(LLAMA_BUILD)/bin" -lggml-base -lggml-cpu -lm -lpthread -o "$$tmp/test-dflash-turbo"; \
+	for setting in 0 1 "1 --other-chip"; do \
+		set -- $$setting; \
+		echo "== test_dflash_turbo GGML_AGX_DFLASH_TURBO=$$setting"; \
+		GGML_AGX_DFLASH_TURBO=$$1 LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" "$$tmp/test-dflash-turbo" $$2; \
+	done; \
 	c++ $$flags -DBA_G13 -ffunction-sections -Wl,--gc-sections -isystem "$(LLAMA)/ggml/include" \
 		-isystem "$(LLAMA)/ggml/src" -I"$(AGX_RUNTIME)/include" ggml/test_q36_turbo.cpp \
 		-L"$(LLAMA_BUILD)/bin" -lggml-base -lm -lpthread -o "$$tmp/test-q36-turbo"; \

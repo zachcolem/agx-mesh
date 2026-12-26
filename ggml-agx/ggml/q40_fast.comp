@@ -1,0 +1,103 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Fast single-token Q4_0 matrix-vector product for G13S (DFlash inject when n_inject == 1).
+// 2 subgroups x 32 lanes = 64 threads per workgroup; each subgroup computes 4 output rows
+// (8 rows per workgroup). Each lane processes 2 Q4_0 blocks (64 weights) per K-step,
+// streaming 18-byte Q4_0 blocks at peak memory bandwidth with zero scratch and zero barriers.
+// Requires K % 64 == 0, N % 8 == 0, contiguous F32 activations and results.
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64) in;
+
+struct Block40 {
+    float16_t d;
+    u16vec4 q[2];
+};
+
+layout(scalar, binding = 0) readonly buffer Weights { Block40 w[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+
+layout(push_constant) uniform Args {
+    uint k;
+    uint n;
+} p;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+    const uint row0 = (gl_WorkGroupID.x * 2u + sg) * 4u;
+    const uint nb = p.k >> 5u; // Q4_0 blocks per row (K / 32)
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+    // Each lane handles 2 blocks per 64-block (2048-weight) stride across the subgroup,
+    // or 1 block per 32-block (1024-weight) stride. 1 block per lane (32 blocks = 1024 weights)
+    // keeps register pressure tiny and fits any K % 64 == 0 cleanly.
+    for (uint b = lane; b < nb; b += 32u) {
+        const uint xb = b * 8u; // 32 floats = 8 vec4
+        const vec4 x0 = x[xb + 0u];
+        const vec4 x1 = x[xb + 1u];
+        const vec4 x2 = x[xb + 2u];
+        const vec4 x3 = x[xb + 3u];
+        const vec4 x4 = x[xb + 4u];
+        const vec4 x5 = x[xb + 5u];
+        const vec4 x6 = x[xb + 6u];
+        const vec4 x7 = x[xb + 7u];
+        const float xsum = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w) +
+                           (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w) +
+                           (x4.x + x4.y + x4.z + x4.w) + (x5.x + x5.y + x5.z + x5.w) +
+                           (x6.x + x6.y + x6.z + x6.w) + (x7.x + x7.y + x7.z + x7.w);
+
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const Block40 blk = w[(row0 + r) * nb + b];
+            const float d = float(blk.d);
+            const uvec4 lo0 = uvec4(blk.q[0]);
+            const uvec4 lo1 = uvec4(blk.q[1]);
+
+            // Byte layout of Q4_0: byte i (0..15) holds low nibble at element i, high nibble at element 16+i.
+            // u16vec4[0] = bytes 0..7, u16vec4[1] = bytes 8..15.
+            const vec4 ql0 = vec4(float(lo0.x & 0xFu), float((lo0.x >> 8u) & 0xFu),
+                                  float(lo0.y & 0xFu), float((lo0.y >> 8u) & 0xFu));
+            const vec4 ql1 = vec4(float(lo0.z & 0xFu), float((lo0.z >> 8u) & 0xFu),
+                                  float(lo0.w & 0xFu), float((lo0.w >> 8u) & 0xFu));
+            const vec4 ql2 = vec4(float(lo1.x & 0xFu), float((lo1.x >> 8u) & 0xFu),
+                                  float(lo1.y & 0xFu), float((lo1.y >> 8u) & 0xFu));
+            const vec4 ql3 = vec4(float(lo1.z & 0xFu), float((lo1.z >> 8u) & 0xFu),
+                                  float(lo1.w & 0xFu), float((lo1.w >> 8u) & 0xFu));
+
+            const vec4 qh0 = vec4(float((lo0.x >> 4u) & 0xFu), float((lo0.x >> 12u) & 0xFu),
+                                  float((lo0.y >> 4u) & 0xFu), float((lo0.y >> 12u) & 0xFu));
+            const vec4 qh1 = vec4(float((lo0.z >> 4u) & 0xFu), float((lo0.z >> 12u) & 0xFu),
+                                  float((lo0.w >> 4u) & 0xFu), float((lo0.w >> 12u) & 0xFu));
+            const vec4 qh2 = vec4(float((lo1.x >> 4u) & 0xFu), float((lo1.x >> 12u) & 0xFu),
+                                  float((lo1.y >> 4u) & 0xFu), float((lo1.y >> 12u) & 0xFu));
+            const vec4 qh3 = vec4(float((lo1.z >> 4u) & 0xFu), float((lo1.z >> 12u) & 0xFu),
+                                  float((lo1.w >> 4u) & 0xFu), float((lo1.w >> 12u) & 0xFu));
+
+            float dotp = dot(ql0, x0) + dot(ql1, x1) + dot(ql2, x2) + dot(ql3, x3) +
+                         dot(qh0, x4) + dot(qh1, x5) + dot(qh2, x6) + dot(qh3, x7);
+            const float contrib = d * fma(-8.0, xsum, dotp);
+            if (r == 0u) acc0 += contrib;
+            else if (r == 1u) acc1 += contrib;
+            else if (r == 2u) acc2 += contrib;
+            else acc3 += contrib;
+        }
+    }
+
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+    acc2 = subgroupAdd(acc2);
+    acc3 = subgroupAdd(acc3);
+    if (lane == 0u) {
+        y[row0 + 0u] = acc0;
+        y[row0 + 1u] = acc1;
+        y[row0 + 2u] = acc2;
+        y[row0 + 3u] = acc3;
+    }
+}

@@ -80,6 +80,10 @@ void main(){
 #elif defined(PAD_ROWS)
     uint pos=tid-p0;
     d[di]=pos<op?a[pos]:0.;
+#elif defined(PAD4D)
+    bool inb=(r.x>=p0&&r.x-p0<an.x)&&(r.y>=p1&&r.y-p1<an.y)&&
+             (r.z>=p2&&r.z-p2<an.z)&&(r.w>=p3&&r.w-p3<an.w);
+    d[di]=inb?a[off(r-uvec4(p0,p1,p2,p3),as_)]:0.;
 #elif defined(FILL)
     d[di]=D_TYPE(uintBitsToFloat(p0));
 #elif defined(DW)
@@ -96,6 +100,8 @@ void main(){
 #elif defined(COPY)
 #ifdef LINEAR
     d[di]=a[tid];
+#elif defined(COPY_RAW)
+    d[di]=a[off(index4(tid,an),as_)];
 #else
     d[di]=D_TYPE(float(a[off(index4(tid,an),as_)]));
 #endif
