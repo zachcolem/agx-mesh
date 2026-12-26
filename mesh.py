@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -19,6 +20,7 @@ BUILD = Path(__file__).resolve().parent / "build"
 BIN = BUILD / "llama" / "bin"
 PLUGIN = BUILD / "g13s" / "libggml-agx.so"
 RENDER = Path("/dev/dri/renderD128")
+CPU_ROOT = Path("/sys/devices/system/cpu")
 DT_COMPAT = Path("/proc/device-tree/compatible")
 # The measured 35B graph has 40 main blocks and one MTP block. Smaller
 # models can share the same architecture and prediction-layer count.
@@ -128,6 +130,48 @@ def check_link(a):
                              "so --hosts must be the Thunderbolt addresses.")
 
 
+def performance_cpus():
+    """Identify both CPU classes before applying a possibly restricted affinity mask."""
+    try:
+        allowed = os.sched_getaffinity(0)
+        online = {}
+        for path in CPU_ROOT.glob("cpu[0-9]*"):
+            status = path / "online"
+            if not status.exists() or status.read_text().strip() == "1":
+                online[int(path.name[3:])] = path
+    except (AttributeError, OSError, ValueError):
+        return []
+
+    for metric in ("cpu_capacity", "cpufreq/cpuinfo_max_freq"):
+        try:
+            scores = {cpu: int((path / metric).read_text()) for cpu, path in online.items()}
+        except (OSError, ValueError):
+            continue
+        if len(set(scores.values())) == 2 and min(scores.values()) > 0:
+            best = max(scores.values())
+            return sorted(cpu for cpu in allowed if scores.get(cpu) == best)
+    return []
+
+
+def default_cpus(args):
+    if not shutil.which("taskset"):
+        return None
+    cpus = performance_cpus()
+    # The client and rank 0 each use four threads. Assume the documented
+    # layout (same Mac) and share the whole pool if a split would starve one.
+    if len(cpus) < 4:
+        return None
+    if len(cpus) >= 8:
+        half = len(cpus) // 2
+        if args.role == "client":
+            cpus = cpus[:half]
+        elif args.role == "rank" and args.index == 0:
+            cpus = cpus[half:]
+    if cpus[-1] - cpus[0] + 1 == len(cpus):
+        return f"{cpus[0]}-{cpus[-1]}"
+    return ",".join(map(str, cpus))
+
+
 def parse(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="role", required=True)
@@ -136,7 +180,8 @@ def parse(argv):
     for role in ("rank", "client", "solo", "probe"):
         mode = modes.add_parser(role)
         mode.add_argument("--dry-run", action="store_true", help="print this process's settings and command")
-        mode.add_argument("--cpus", help="optional CPU list for taskset, e.g. 2-5")
+        mode.add_argument("--cpus", help="override automatic pinning with a taskset CPU list, e.g. 2-5")
+        mode.add_argument("--no-pin", action="store_true", help="keep inherited CPU affinity unless --cpus is set")
         if role in ("solo", "client"):
             mode.add_argument("--profile", choices=("auto", "generic", *MODEL_PROFILES), default="auto",
                               help="model settings (default: detect from the first GGUF shard)")
@@ -179,6 +224,8 @@ def parse(argv):
     args = parser.parse_args(argv)
     if args.role == "capabilities":
         return args
+    if args.cpus is None and not args.no_pin:
+        args.cpus = default_cpus(args)
     if args.role in ("rank", "client"):
         count = len(args.hosts)
         if count < 2:
@@ -557,6 +604,7 @@ def main():
         chip_caps.describe(args.chip)
         return
     settings, cmd = plan(args)
+    print(f"[agx-mesh] CPUs: {args.cpus or 'inherited affinity'}", file=sys.stderr)
     if args.role != "client":
         explain_gpu(args, settings)
     if args.role == "client" and args.profile != "qwen4":

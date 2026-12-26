@@ -253,15 +253,11 @@ MODEL=/path/to/first-shard.gguf
 ./mesh.py client --hosts $HOSTS --model "$MODEL"
 ```
 
-**On a 10-core M1 Pro, keep each process on the fast CPU cores.** Two of them ran our six Qwen4 prompts at 39 tokens/s with these options and 32 without. CPUs 0 and 1 are the slow cores. Add the option after `rank` or `client`:
+**CPU pinning is automatic.** `mesh.py` looks for performance cores in Linux sysfs and prints its choice. It uses only online CPUs allowed by the current affinity mask. Check the final `taskset` command with `--dry-run`.
 
-| Process | Option |
-| --- | --- |
-| Worker 0 (shares Mac A with the coordinator) | `--cpus 6-9` |
-| Worker 1 | `--cpus 2-9` |
-| Coordinator | `--cpus 2-5` |
+The launcher assumes the coordinator runs on the same Mac as worker 0. With at least eight available performance cores, the coordinator gets the lower half and worker 0 the rest. With four to seven, they share all of them. Other workers, `solo` and `probe` use all available performance cores. On a 10-core M1 Pro this gives worker 0 CPUs `6-9`, worker 1 `2-9` and the coordinator `2-5`. We have only measured the effect of pinning on that layout.
 
-Check that `nproc` prints 10 first. An 8-core M1 Pro has only CPUs 0 to 7, and we have not measured which ranges suit it or other chips. Leave the option out there, or adjust it to that Mac's fast cores.
+If the launcher cannot identify at least four performance cores or find `taskset`, it keeps the existing affinity. Use `--no-pin` to disable automatic pinning. An explicit list such as `--cpus 2-5` always takes precedence. If you run the coordinator elsewhere, choose the ranges yourself on the affected Macs.
 
 The model is divided equally by default. To give a Mac with more memory a bigger share, add `--split` with one number per host, such as `--split 2 3`.
 

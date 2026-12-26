@@ -32,6 +32,66 @@ class Commands(unittest.TestCase):
         render = patch.object(mesh, "RENDER", self.compat.parent / "render")
         render.start()
         self.addCleanup(render.stop)
+        cpu_root = patch.object(mesh, "CPU_ROOT", self.compat.parent / "cpu")
+        cpu_root.start()
+        self.addCleanup(cpu_root.stop)
+
+    @contextlib.contextmanager
+    def fake_cpus(self, slow, fast, metric="cpu_capacity"):
+        for cpu in range(slow + fast):
+            path = mesh.CPU_ROOT / f"cpu{cpu}" / metric
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("512" if cpu < slow else "1024")
+        with patch.object(os, "sched_getaffinity", create=True, return_value=set(range(slow + fast))) as affinity, \
+                patch.object(shutil, "which", return_value="taskset"):
+            yield affinity
+
+    def test_cpu_layouts(self):
+        rank = ["rank", *self.hosts, "--link", "link", "--index"]
+        modes = [rank + ["0"], rank + ["1"], ["client", *self.hosts, "--model", "m.gguf"],
+                 ["solo", "--model", "m.gguf"], ["probe"]]
+        for name, slow, fast, first, other, client in (
+                ("10-core M1 Pro", 2, 8, "6-9", "2-9", "2-5"),
+                ("8-core M1 Pro", 2, 6, "2-7", "2-7", "2-7"),
+                ("M1", 4, 4, "4-7", "4-7", "4-7"),
+                ("12-core M4 Pro", 4, 8, "8-11", "4-11", "4-7"),
+                ("14-core M4 Pro", 4, 10, "9-13", "4-13", "4-8"),
+                ("uniform x86", 0, 8, None, None, None)):
+            with self.subTest(name=name), patch.object(mesh, "CPU_ROOT", mesh.CPU_ROOT / name), \
+                    self.fake_cpus(slow, fast):
+                for mode, cpus in zip(modes, (first, other, client, other, other)):
+                    _, cmd = mesh.plan(mesh.parse(mode))
+                    if cpus:
+                        self.assertEqual(cmd[:3], ["taskset", "-c", cpus])
+                    else:
+                        self.assertNotIn("taskset", cmd)
+
+    def test_cpu_limits_and_fallbacks(self):
+        with self.fake_cpus(2, 8, "cpufreq/cpuinfo_max_freq") as affinity:
+            self.assertEqual(mesh.parse(["probe"]).cpus, "2-9")
+            (mesh.CPU_ROOT / "cpu6/online").write_text("0")
+            affinity.return_value = {2, 3, 5, 6, 7}
+            self.assertEqual(mesh.parse(["probe"]).cpus, "2,3,5,7")
+            affinity.return_value = {0, 1, 2, 3}
+            self.assertIsNone(mesh.parse(["probe"]).cpus)
+            affinity.return_value = set(range(10))
+            with patch.object(shutil, "which", return_value=None):
+                self.assertIsNone(mesh.parse(["probe"]).cpus)
+            (mesh.CPU_ROOT / "cpu3/cpufreq/cpuinfo_max_freq").unlink()
+            self.assertIsNone(mesh.parse(["probe"]).cpus)
+
+    def test_cpu_dry_run(self):
+        for extra, expected in (([], "2-9"), (["--no-pin"], None), (["--cpus", "0,3"], "0,3"),
+                                (["--cpus", "1-2", "--no-pin"], "1-2")):
+            out, err = io.StringIO(), io.StringIO()
+            with self.fake_cpus(2, 8), patch.object(sys, "argv", ["mesh.py", "probe", "--dry-run", *extra]), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                mesh.main()
+            self.assertIn(f"CPUs: {expected or 'inherited affinity'}", err.getvalue())
+            if expected:
+                self.assertIn(f"taskset -c {expected} {mesh.BIN}/check-rms AGX0", out.getvalue())
+            else:
+                self.assertNotIn("taskset", out.getvalue())
 
     def test_pair(self):
         for rank in (0, 1):

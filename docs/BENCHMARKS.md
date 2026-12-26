@@ -114,16 +114,21 @@ The pass rule was fixed before measuring: the release must be within the combine
 
 Follow the [hardware guide](HARDWARE.md) for obtaining the model shards,
 setting up the Thunderbolt link and addresses, and starting the processes in
-order. The published speeds need the `--cpus` options: without them two M1 Pros
-ran the six prompts at 32 tokens/s instead of 39. Check `nproc` first because
-the ranges below require a 10-core CPU (8-core M1 Pros only have CPUs `0-7`).
+order. Add `--ctx-size 4096` to `solo` and `client`. On two 10-core M1 Pros,
+the six Qwen4 prompts ran at 39 tokens/s with the CPU ranges below and 32
+without pinning. The launcher now selects these ranges automatically on
+that layout. Check them with `--dry-run`. We have not measured the effect
+on other chips.
 
-| Process | Additional launcher arguments |
+| Process | CPUs on a 10-core M1 Pro |
 | --- | --- |
-| Solo | `--ctx-size 4096 --cpus 2-9` |
-| Rank 0 | `--cpus 6-9` |
-| Rank 1 | `--cpus 2-9` |
-| Client | `--ctx-size 4096 --cpus 2-5` |
+| Solo | `2-9` |
+| Rank 0 | `6-9` |
+| Rank 1 | `2-9` |
+| Client on rank 0's Mac | `2-5` |
+
+Use `--no-pin` on every process for the unpinned comparison or `--cpus`
+to override the range for one process.
 
 For each configuration, wait for a healthy server. From the `agx-mesh`
 directory in another terminal on the coordinator, run the short warmup and
