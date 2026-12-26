@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// Dense K x N, one FP32 vector. One 256-weight block per subgroup iteration.
+layout(local_size_x = 64) in;
+// Scalar layout permits i16x2 at either halfword alignment. Words 0..31
+// hold low nibbles and 32..47 hold the two high bits. Stride is 210 bytes.
+struct Block { u16vec2 payload[48]; uint16_t sc[8]; uint16_t d; };
+layout(scalar, binding = 0) readonly buffer Weights { Block w[]; };
+layout(std430, binding = 0) readonly buffer Scales { uint8_t sc[]; };
+layout(std430, binding = 0) readonly buffer Factors { uint16_t hw[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Shape { uint k, sa, sb, n; } p;
+
+vec4 bytes4(uint v) {
+    return vec4(i8vec2(unpack16(v)), i8vec2(unpack16(v >> 8))).xzyw;
+}
+
+// Load scale bytes without sign extension. s8_to_f below reads each low byte.
+uvec2 metadata(uint block, uint lane) {
+    uint j = block * 210 + 192 + 8 * (lane / 16) + (lane & 12) / 4;
+    return uvec2(uint(hw[block * 105 + 104]), pack32(u16vec2(sc[j], sc[j + 4])));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x % 32;
+    uint first = (gl_WorkGroupID.x * 2 + gl_LocalInvocationID.x / 32) * ROWS;
+    uint blocks = p.k / 256;
+    uint base = first * blocks;
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) acc[r] = 0.0;
+    [[dont_unroll]] for (uint b = 0; b < blocks; ++b) {
+        // Each quad covers the same pair of 16-value scale groups. Stripe
+        // their metadata by row for r4. Two direct triples fit for r2.
+#if ROWS == 4
+        uvec2 ds = metadata((first + lane % 4) * blocks + b, lane);
+#else
+        uvec2 ds[ROWS];
+#endif
+        u16vec2 q[ROWS], h[ROWS];
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            uint bi = base + b + r * blocks;
+#if ROWS == 2
+            ds[r] = metadata(bi, lane);
+#endif
+            q[r] = w[bi].payload[lane];
+            h[r] = w[bi].payload[32 + (lane / 16) * 8 + lane % 8];
+        }
+        uint i = b * 64 + 32 * (lane / 16) + (lane % 16);
+        vec4 x0 = x[i], x1 = x[i + 16];
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            uint v = pack32(q[r]);
+            // Toggle bit 5 of both unsigned codes, then left-align in each
+            // byte. The signed value is exactly 4*(q-32). Undo once at store.
+            uint f = (pack32(h[r]) >> ((lane & 8) / 4)) ^ 0x22222222u;
+            uint lo = (v & 0x0f0f0f0fu) | ((f & 0x03030303u) << 4);
+            uint hi = ((v >> 4) & 0x0f0f0f0fu) | (f & 0x30303030u);
+            vec2 dots = vec2(dot(x0, bytes4(lo << 2)), dot(x1, bytes4(hi << 2)));
+#if ROWS == 4
+            uvec2 pair = subgroupQuadBroadcast(ds, r);
+#else
+            uvec2 pair = ds[r];
+#endif
+            vec2 scale = vec2(i8vec2(unpack16(pair.y)));
+            acc[r] = fma(unpackHalf2x16(pair.x).x, dot(scale, dots), acc[r]);
+        }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        float v = subgroupAdd(acc[r]);
+        if (subgroupElect()) y[first + r] = v * 0.25;
+    }
+}

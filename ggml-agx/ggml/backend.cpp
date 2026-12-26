@@ -141,6 +141,9 @@ struct Device {
     ba_device *dev = nullptr;
     unsigned verify_mask = 0;
     bool permits(ba_feature feature) const { return ba_feature_policy(dev, feature) != BA_OFF; }
+    // The opt-in G13S kernels with a switch of their own have run on M1 Pro only. They follow that chip's
+    // FAST_DENSE entry in chips.def, so no other chip that loads the g13s pack can select them.
+    bool experiments() const { return permits(BA_FAST_DENSE); }
     std::map<std::string, ba_kernel> shaders;
     std::map<u64, size_t> ranges;
     bool failed = false;
@@ -546,7 +549,7 @@ struct Device {
                 return false;
             const char *name = reinterpret_cast<const char *>(cur);
             auto &k = shaders[name];
-            if (log_q5 && !strncmp(name, "mv_q5_k", 7))
+            if (log_q5 && (!strncmp(name, "mv_q5_k", 7) || !strncmp(name, "mv_q5k_fast_", 12)))
                 q5_names.emplace(&k, name);
             memcpy(&k, cur + 32, sizeof(k));
             cur += 32 + sizeof(k);
@@ -835,6 +838,42 @@ static bool fast_dense_enabled()
     static const bool on = [] {
         const char *e = getenv("GGML_AGX_FAST_DENSE");
         return e && !strcmp(e, "1");
+    }();
+    return on;
+}
+// GGML_AGX_SOLO3: opt-in single-token decode kernels and fusions for G13S, on
+// top of GGML_AGX_DENSE_FUSE. "1" enables all of them, a comma-separated list
+// some of them, anything else none:
+//   post   post_add_rms_mul_w3 for post_add_rms_mul (same bits, fewer waits)
+//   norm   norm_rope_w3 and norm_rope_set_rows_w3 (same bits, fewer waits)
+//   attn   attn128_w3 and split128_w3: four keys per step, vector loads
+//   block  one launch for the query, gate, key and value projections of an
+//          attention block, with the gate applied by the attention kernel
+enum : unsigned { S3_POST = 1, S3_NORM = 2, S3_ATTN = 4, S3_BLOCK = 8 };
+static unsigned solo3()
+{
+    static const unsigned on = [] {
+        const char *e = getenv("GGML_AGX_SOLO3");
+        if (!e || !*e)
+            return 0u;
+        if (!strcmp(e, "1"))
+            return unsigned(S3_POST | S3_NORM | S3_ATTN | S3_BLOCK);
+        static const struct { const char *name; unsigned bit; } known[] = {
+            {"post", S3_POST}, {"norm", S3_NORM}, {"attn", S3_ATTN}, {"block", S3_BLOCK}};
+        unsigned bits = 0;
+        for (const char *at = e;;) {
+            const size_t len = strcspn(at, ",");
+            unsigned bit = 0;
+            for (const auto &k : known)
+                if (strlen(k.name) == len && !strncmp(at, k.name, len))
+                    bit = k.bit;
+            if (!bit)
+                return 0u;
+            bits |= bit;
+            if (!at[len])
+                return bits;
+            at += len + 1;
+        }
     }();
     return on;
 }
@@ -1129,6 +1168,25 @@ bool Plan::node(Tensor t)
         // Hidden-state projections can fold multiple vectors per token
         // into the batch. Y selects disjoint groups of four columns.
         static const bool dense_q5 = getenv("GGML_AGX_DISABLE_DENSE_Q5") == nullptr;
+#ifdef BA_G13
+        static const bool fast_q56k = [] {
+            const char *e = getenv("GGML_AGX_FAST_Q56K");
+            return e && !strcmp(e, "1");
+        }();
+        if (fast_q56k && dev->experiments() && small && !id && tokens == 1 &&
+            (a->type == GGML_TYPE_Q6_K || (dense_q5 && a->type == GGML_TYPE_Q5_K)) &&
+            k >= 256 && k % 256 == 0 && n % 4 == 0 && ggml_nbytes(a) <= UINT32_MAX &&
+            !((args.buffers[0] | args.buffers[1] | args.buffers[2]) % 16) && draftv_suffix().empty()) {
+            const u32 rows = n >= 1024 && n % 8 == 0 ? 4 : 2;
+            const std::string name = std::string(a->type == GGML_TYPE_Q6_K ? "mv_q6k_fast_r" : "mv_q5k_fast_r") +
+                                     std::to_string(rows);
+            if (dev->shaders.count(name)) {
+                args.groups[0] = n / (2 * rows);
+                args.groups[1] = 1;
+                return emit(name, args, ggml_row_size(a->type, k) * n);
+            }
+        }
+#endif
         if (dense_q5 && small && !id && a->type == GGML_TYPE_Q5_K &&
             (tokens == 1 || (tokens <= 16 && tokens % 4 == 0)) &&
             (k == 256 || k == 512 || k == 2048 || k == 4096 || k == 8192) &&
@@ -1340,6 +1398,24 @@ bool Plan::node(Tensor t)
         }
         // G13S streaming tests favor four rows for short dot products.
         // For wide ones, keep enough workgroups to occupy the machine.
+#ifdef BA_G13
+        static const bool q4k_v3_any = [] {
+            const char *e = getenv("GGML_AGX_Q4K_V3");
+            return e && (!strcmp(e, "1") || !strcmp(e, "2") || !strcmp(e, "r8"));
+        }();
+        static const bool q4k_v3_r8 = [] {
+            const char *e = getenv("GGML_AGX_Q4K_V3");
+            return e && !strcmp(e, "r8");
+        }();
+        // Pair Muse attn_output is K=2048, N=6656 Q8_0 (Qwen4 K=2048 has N<=6144 or lm_head 248320).
+        if (fast_dense_enabled() && dev->permits(BA_FAST_DENSE) && q4k_v3_any && !id && tokens == 1 &&
+            a->type == GGML_TYPE_Q8_0 && k == 2048 && n > 6144 && n < 131072 && n % 8 == 0 && ggml_nbytes(a) <= UINT32_MAX &&
+            !((args.buffers[0] | args.buffers[1] | args.buffers[2]) % 16) && dev->shaders.count("mv_q8_fast_r4")) {
+            args.groups[0] = n / 8;
+            args.groups[1] = 1;
+            return emit("mv_q8_fast_r4", args, ggml_row_size(a->type, k) * n);
+        }
+#endif
         if (!id && tokens == 1 && a->type == GGML_TYPE_Q8_0 && n % 4 == 0 &&
             (((k == 256 || k == 512) && n >= 2048) || (k == 2048 && n >= 512))) {
             const u32 block = k < 2048 ? 4 : (n >= 4096 ? 2 : 1);
@@ -1356,6 +1432,24 @@ bool Plan::node(Tensor t)
 #ifdef BA_G13
             if (fast_dense_enabled() && dev->permits(BA_FAST_DENSE) && (a->type == GGML_TYPE_Q4_K || dense_q8) &&
                 n % 4 == 0 && ggml_nbytes(a) <= UINT32_MAX && !(args.buffers[2] % 16)) {
+                if (q4k_v3_any && a->type == GGML_TYPE_Q4_K && n % 8 == 0) {
+                    const bool pick_r8 = (q4k_v3_r8 || k % 512 != 0) && dev->shaders.count("mv_q4k_v3_r8");
+                    const char *kname = pick_r8 ? "mv_q4k_v3_r8" : (k % 512 == 0 && dev->shaders.count("mv_q4k_v3") ? "mv_q4k_v3" : nullptr);
+                    if (kname) {
+                        args.push[0] = k;
+                        args.push[1] = k;
+                        args.push[2] = k;
+                        args.push[3] = n;
+                        args.push[4] = 0x000f000fu;
+                        args.push[5] = 0x00f000f0u;
+                        args.push[6] = 0x003f003fu;
+                        args.push[7] = 0x33800000u;
+                        args.push[8] = 0x35800000u;
+                        args.groups[0] = n / 8;
+                        args.groups[1] = 1;
+                        return emit(kname, args, ggml_row_size(a->type, k) * n);
+                    }
+                }
                 const u32 rows = n >= 1024 && n % 8 == 0 ? 4 : 2;
                 const std::string name = std::string(dense_q8 ? "mv_q8_fast_r" : "mv_q4k_fast_r") +
                                          std::to_string(rows);
@@ -1623,6 +1717,18 @@ bool Plan::node(Tensor t)
         *p++ = m != nullptr;
         const size_t work = size_t(ggml_nelements(a)) * b->ne[1] * 4;
         const std::string width = std::to_string(k);
+#ifdef BA_G13
+        // solo3_attn.comp reads the query, keys, values and masks as vectors of
+        // four and folds four keys per step: every stride and the key count
+        // must be a multiple of four elements. One decode token only.
+        bool quads = dev && dev->experiments() && (solo3() & S3_ATTN) && k == 128 && n == 1 && b->ne[1] % 4 == 0 &&
+                     (!m || m->ne[0] % 4 == 0);
+        for (Tensor x : {a, b, c})
+            for (int i = 1; i < GGML_MAX_DIMS; ++i)
+                quads = quads && x->nb[i] % (4 * ggml_type_size(x->type)) == 0;
+#else
+        constexpr bool quads = false;
+#endif
         // A short verification batch still exposes very few query groups.
         // Split the context per row and cap all partials to the same scratch.
         static const bool batch_split = getenv("GGML_AGX_DISABLE_BATCH_ATTN") == nullptr;
@@ -1643,14 +1749,16 @@ bool Plan::node(Tensor t)
                 args.groups[2] *= parts;
                 if (paired)
                     args.groups[1] /= 2;
-                if (!emit(paired ? "paired256" : "split" + width, args, work))
+                // Every part must also start and end on a multiple of four keys.
+                const bool split4 = quads && !paired && b->ne[1] % (4 * parts) == 0 && dev->shaders.count("split128_w3");
+                if (!emit(paired ? "paired256" : split4 ? "split128_w3" : "split" + width, args, work))
                     return false;
                 args.groups[1] = n;
                 args.groups[2] /= parts;
                 return emit("merge" + width, args);
             }
         }
-        return emit("attn" + width, args, work);
+        return emit(quads && dev->shaders.count("attn128_w3") ? "attn128_w3" : "attn" + width, args, work);
     }
 
     if (t->op == GGML_OP_DSV4_HC_PRE || t->op == GGML_OP_DSV4_HC_POST) {
@@ -2434,16 +2542,32 @@ static bool prefill_gate(Plan &p, const ggml_cgraph *graph, int &j, unsigned ver
 }
 
 #include "verify-fuse.h"
+#include "dense-fuse.h"
 #include "barrier-elide.h"
+#include "solo3-block.h"
 
 // Plan one compute node, advancing j only past operations covered by a
 // successful match. The unfused path also serves as the comparison baseline.
-static ggml_status plan_node(Plan &p, const ggml_cgraph *graph, int &j)
+// *dense reports a match of the opt-in dense graph fusion (dense-fuse.h). A fused attention block
+// (solo3-block.h) reports itself in *block, and records the footprint of each of its launches in *fps.
+static ggml_status plan_node(Plan &p, const ggml_cgraph *graph, int &j, bool *dense = nullptr,
+                             std::vector<BeFootprint> *fps = nullptr, bool *block = nullptr)
 {
     Tensor t = graph->nodes[j];
     if (p.allow_fusion) {
         bool done = false;
-        if (verify_fuse(p, graph, j)) {
+#ifdef BA_G13
+        const bool attention = s3_block(p, graph, j, fps);
+        const bool fused = attention || dense_fuse(p, graph, j);
+#else
+        constexpr bool attention = false, fused = false;
+        (void)fps;
+#endif
+        if (dense)
+            *dense = fused;
+        if (block)
+            *block = attention;
+        if (fused || verify_fuse(p, graph, j)) {
             done = true;
         } else if (t->op == GGML_OP_MUL_MAT_ID && expert_gu_swiglu(p, graph, j)) {
             done = true;
@@ -2535,10 +2659,21 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
             dump("run", t);
         const int j_start = j;
         const size_t s_start = p.steps.size();
-        if (plan_node(p, graph, j) != GGML_STATUS_SUCCESS)
+        bool dense = false, block = false;
+        if (plan_node(p, graph, j, &dense, elide ? &fps : nullptr, &block) != GGML_STATUS_SUCCESS)
             return GGML_STATUS_FAILED;
-        if (elide)
-            be_record_footprint(p, fps, graph, j_start, j, s_start, p.steps.size());
+        if (elide && !block) {
+            if (dense && p.steps.size() == s_start + 2) {
+                // df_cache has two ordinary SSBO launches, with no private
+                // scratch. Give the producer the entire conservative union,
+                // so independent Q work can overlap it. Keep the consumer
+                // opaque to force both KV visibility and the cache fence.
+                be_record_footprint(p, fps, graph, j_start, j, s_start, s_start + 1);
+                fps.emplace_back().opaque = true;
+            } else {
+                be_record_footprint(p, fps, graph, j_start, j, s_start, p.steps.size());
+            }
+        }
     }
     if (!saved && p.steps.empty())
         return GGML_STATUS_SUCCESS;

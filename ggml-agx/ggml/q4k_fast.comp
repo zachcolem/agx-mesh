@@ -14,6 +14,10 @@ layout(std430, binding = 0) readonly buffer Headers { uvec4 header[]; };
 layout(std430, binding = 0) readonly buffer Quants { uvec2 qs[]; };
 layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
 layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+#ifdef DENSE_GU
+layout(std430, binding = 3) readonly buffer UpHeaders { uvec4 uh[]; };
+layout(std430, binding = 3) readonly buffer UpQuants { uvec2 uq[]; };
+#endif
 layout(push_constant) uniform Shape { uint k, sa, sb, n; } p;
 
 // The mantissa spacing at 1024 is one. Removing this bias in half
@@ -41,6 +45,10 @@ void main() {
     uint lane = gl_LocalInvocationID.x % 32;
     uint first = (gl_WorkGroupID.x * 2 + gl_LocalInvocationID.x / 32) * ROWS;
     uint blocks = p.k / 256, t = lane % 16, g = t / 4;
+#ifdef DENSE_GU
+    // ROWS=4, HEADER_LANES=2. Gate rows 0,1 and up rows 0,1.
+    first /= 2;
+#endif
     float acc[ROWS];
     [[unroll]] for (uint r = 0; r < ROWS; ++r) acc[r] = 0.0;
 
@@ -48,12 +56,22 @@ void main() {
         uvec4 h[ROWS / HEADER_LANES];
         [[unroll]] for (uint j = 0; j < ROWS / HEADER_LANES; ++j) {
             uint owner = j * HEADER_LANES + lane % HEADER_LANES;
+#ifdef DENSE_GU
+            uint a = ((first + owner % 2) * blocks + b) * 9;
+            h[j] = j == 0 ? header[a] : uh[a];
+#else
             h[j] = header[((first + owner) * blocks + b) * 9];
+#endif
         }
         uvec2 q[ROWS];
         [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+#ifdef DENSE_GU
+            uint a = ((first + r % 2) * blocks + b) * 9;
+            q[r] = r < 2 ? qs[2 * a + 2 + t] : uq[2 * a + 2 + t];
+#else
             uint a = ((first + r) * blocks + b) * 9;
             q[r] = qs[2 * a + 2 + t];
+#endif
         }
         // Retain d/dmin and compact just this quad's two scale/min pairs.
         uvec2 info[ROWS / HEADER_LANES];
@@ -86,8 +104,15 @@ void main() {
             acc[r] = fma(dm.x, dot(scale, dots), fma(-dm.y, dot(mn, sx), acc[r]));
         }
     }
+#ifdef DENSE_GU
+    [[unroll]] for (uint r = 0; r < 2; ++r) {
+        float g = subgroupAdd(acc[r]), u = subgroupAdd(acc[r + 2]);
+        if (lane == r) y[first + r] = (g / (1.0 + exp(-g))) * u;
+    }
+#else
     [[unroll]] for (uint r = 0; r < ROWS; ++r) {
         float v = subgroupAdd(acc[r]);
         if (lane == r) y[first + r] = v;
     }
+#endif
 }

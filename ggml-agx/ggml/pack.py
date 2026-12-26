@@ -48,6 +48,8 @@ def build(root, out, compiler):
         subprocess.run(["glslc", "--target-env=vulkan1.2", "-O", *("-D"+d for d in defs.split()),
                         str(root / filename), "-o", str(spv)], check=True)
         flags = [] if name.startswith(("mv_", "tile_", "id_", "paired256")) else ["--views"]
+        if name in ("ffn_gate_up_glu_q4k", "ffn_gate_up_glu_q4k_r4"):
+            flags = []
         # Doorbells must be coherent words. Generic half-aligned views
         # would turn control loads and stores into pairs of halfwords.
         if name.startswith("comm_"):
@@ -785,6 +787,44 @@ layout(binding = 7) """ + gdn[last:]
             shutil.copyfile(Path(__file__).with_name(filename), root / filename)
             for rows in (2, 4):
                 add(f"mv_{fmt}_fast_r{rows}", filename, f"ROWS={rows} {defs}")
+        if os.environ.get("GGML_AGX_DENSE_FUSE") == "1":
+            for filename in ("add_rms_mul.comp", "norm_rope.comp"):
+                shutil.copyfile(Path(__file__).with_name(filename), root / filename)
+            add("add_rms_mul", "add_rms_mul.comp")
+            add("add_rms_mul8k", "add_rms_mul.comp", "VEC8K=1")
+            add("add_rms_reduce8k", "add_rms_mul.comp", "REDUCE8K=1")
+            add("post_add_rms_mul", "add_rms_mul.comp", "POST=1 KEEP26=1")
+            add("norm_rope", "norm_rope.comp")
+            add("norm_rope_set_rows", "norm_rope.comp", "CACHE=1")
+            add("mv_q8_kv", "q8_fast.comp", "ROWS=4 KV_PAIR=1")
+            add("mv_q8_sigmul", "q8_fast.comp", "ROWS=4 SIGMUL=1")
+            add("mv_q4k_swiglu", "q4k_fast.comp", "ROWS=4 HEADER_LANES=2 HALF_W4=1 DENSE_GU=1")
+        if os.environ.get("GGML_AGX_Q4K_V3") == "1":
+            for src in ("q4k_v3.comp", "q4k_v3_r8.comp", "ffn_gate_up_glu_q4k_r4.comp"):
+                shutil.copyfile(Path(__file__).with_name(src), root / src)
+            add("mv_q4k_v3", "q4k_v3.comp", "UNIFORM_MASKS=1")
+            add("mv_q4k_v3_r8", "q4k_v3_r8.comp")
+            add("ffn_gate_up_glu_q4k", "q4k_v3.comp", "UNIFORM_MASKS=1 FUSED=1")
+            add("ffn_gate_up_glu_q4k_r4", "ffn_gate_up_glu_q4k_r4.comp")
+        if os.environ.get("GGML_AGX_FAST_Q56K") == "1":
+            for fmt in ("q6k", "q5k"):
+                filename = fmt + "_fast.comp"
+                shutil.copyfile(Path(__file__).with_name(filename), root / filename)
+                for rows in (2, 4):
+                    add(f"mv_{fmt}_fast_r{rows}", filename, f"ROWS={rows}")
+        # Single-token decode kernels selected by GGML_AGX_SOLO3 at runtime. Append last.
+        if os.environ.get("GGML_AGX_SOLO3") == "1":
+            for src in ("solo3_post.comp", "solo3_norm.comp", "solo3_attn.comp", "solo3_q8_qgkv.comp"):
+                shutil.copyfile(Path(__file__).with_name(src), root / src)
+            add("post_add_rms_mul_w3", "solo3_post.comp")
+            add("norm_rope_w3", "solo3_norm.comp")
+            add("norm_rope_set_rows_w3", "solo3_norm.comp", "CACHE=1")
+            add("attn128_w3", "solo3_attn.comp", "HEAD=128")
+            add("split128_w3", "solo3_attn.comp", "HEAD=128 SPLIT=1")
+            add("attn128_w3g", "solo3_attn.comp", "HEAD=128 GATE=1")
+            add("attn128_g", "attention.comp", "HEAD=128 GATE=1")
+            add("merge128_g", "attention.comp", "HEAD=128 MERGE=1 GATE=1")
+            add("mv_q8_qgkv", "solo3_q8_qgkv.comp")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

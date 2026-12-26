@@ -1,0 +1,140 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// FP32 online softmax over FP16 KV for one decode token, one query head per
+// SIMD group like attention.comp, but arranged around the load scoreboard
+// instead of around one key:
+//   - a lane owns four adjacent dimensions of the head, so a key or value row
+//     is one halfword-vector load where attention.comp issues four scalar ones;
+//   - four keys are folded per step. Their mask, key and value loads are
+//     issued together and answered by two waits; attention.comp waits four
+//     times for every key;
+//   - the mask is scanned once across the lanes first, so the padded tail of
+//     the cache costs one load per lane instead of one wait per masked key.
+// Scores differ from attention.comp only in summation order, and the four
+// weights of a step share one maximum.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x=32) in;
+layout(push_constant) uniform Args {
+    uvec4 qn, qs, kn, ks, vs, mn;
+    float scale;
+    uint masked, parts;
+};
+// Vector views. The planner selects this kernel only when every offset below
+// is a multiple of four elements and each key range a multiple of four keys.
+layout(binding=0) readonly buffer Q { vec4 q[]; };
+layout(binding=1) readonly buffer K { f16vec4 k[]; };
+layout(binding=2) readonly buffer V { f16vec4 v[]; };
+layout(binding=3) readonly buffer M { f16vec4 mask[]; };
+#ifdef SPLIT
+layout(binding=5) writeonly buffer Partial { float temp[]; };
+#else
+layout(binding=4) writeonly buffer D { vec4 d[]; };
+#ifdef GATE
+// Raw gate projection: binding 6 as in attention.comp. It may be the very
+// words this invocation overwrites.
+layout(binding=6) readonly buffer Gate { vec4 gate[]; };
+#endif
+#endif
+#if HEAD != 128
+#error one vec4 of the head per lane
+#endif
+const float NINF = -1. / 0.;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, seq = gl_WorkGroupID.z;
+#ifdef SPLIT
+    uint part = seq % parts;
+    seq /= parts;
+    uint start = part * kn.y / parts;
+    uint end = (part + 1) * kn.y / parts;
+#else
+    uint start = 0, end = kn.y;
+#endif
+    uint row = h + qn.z * (t + qn.y * seq);
+    uint hk = h / (qn.z / kn.z);
+    // All in units of one vec4.
+    uint qi = (t * qs.y + h * qs.z + seq * qs.w) / 4 + lane;
+    uint ki = (hk * ks.z + seq * ks.w) / 4 + lane;
+    uint vi = (hk * vs.z + seq * vs.w) / 4 + lane;
+    uint mi = mn.x * (t + mn.y * (h % mn.z + mn.z * (seq % mn.w))) / 4;
+    uint kstep = ks.y / 4, vstep = vs.y / 4;
+    vec4 x = q[qi], acc = vec4(0.);
+    float peak = NINF, sum = 0.;
+
+    // Each lane inspects every 32nd group of four masks. Only umin is used:
+    // the largest index is the complement of the smallest complement.
+    uint lo = start, hi = end;
+    if (masked != 0) {
+        uint first = 0xffffffffu, last = 0xffffffffu;
+        [[dont_unroll]] for (uint b = start + 4 * lane; b < end; b += 128) {
+            vec4 bias = vec4(mask[mi + b / 4]);
+            [[unroll]] for (uint j = 0; j < 4; j++) {
+                if (bias[j] != NINF) {
+                    first = min(first, b + j);
+                    last = min(last, ~(b + j));
+                }
+            }
+        }
+        first = subgroupMin(first);
+        last = ~subgroupMin(last);
+        // No visible key leaves first > last and an empty range.
+        hi = first > last ? start : (last + 4u) & ~3u;
+        lo = first > last ? start : first & ~3u;
+    }
+
+    // Running row offsets replace a multiply per load.
+    uint kb = ki + lo * kstep, vb = vi + lo * vstep, mb = mi + lo / 4;
+    [[dont_unroll]] for (uint b = lo; b < hi; b += 4) {
+        vec4 bias = masked != 0 ? vec4(mask[mb]) : vec4(0.);
+        vec4 kk[4], vv[4];
+        [[unroll]] for (uint j = 0; j < 4; j++) {
+            kk[j] = vec4(k[kb]);
+            kb += kstep;
+        }
+        [[unroll]] for (uint j = 0; j < 4; j++) {
+            vv[j] = vec4(v[vb]);
+            vb += vstep;
+        }
+        mb++;
+        vec4 s;
+        float m = peak;
+        [[unroll]] for (uint j = 0; j < 4; j++) {
+            // A masked row may hold anything. Select, never add.
+            float score = subgroupAdd(dot(x, kk[j])) * scale + bias[j];
+            s[j] = bias[j] == NINF ? NINF : score;
+            m = max(m, s[j]);
+        }
+        if (m == NINF) continue;
+        float old = exp(peak - m);
+        vec4 w = exp(s - m);
+        sum = sum * old + ((w[0] + w[1]) + (w[2] + w[3]));
+        acc *= old;
+        [[unroll]] for (uint j = 0; j < 4; j++)
+            if (bias[j] != NINF) acc += w[j] * vv[j];
+        peak = m;
+    }
+#ifdef SPLIT
+    uint base = (row * parts + part) * (HEAD + 2);
+    if (lane == 0) {
+        temp[base + HEAD] = peak;
+        temp[base + HEAD + 1] = sum;
+    }
+    // merge reads the partial sums by dimension, whatever lane wrote them.
+    // HEAD + 2 is even, so base is only a multiple of two floats.
+    [[unroll]] for (int c = 0; c < 4; c++)
+        temp[base + 4 * lane + c] = acc[c];
+#else
+    uint o = row * (HEAD / 4) + lane;
+    vec4 y = sum > 0. ? acc / sum : vec4(0.);
+#ifdef GATE
+    // mv_q8_sigmul's expression on the same two operands.
+    precise vec4 g = 1.0 / (1.0 + exp(-gate[o]));
+    y = y * g;
+#endif
+    d[o] = y;
+#endif
+}

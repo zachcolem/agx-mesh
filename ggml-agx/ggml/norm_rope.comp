@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "rope_yarn.glsl"
+// One 128-wide head per subgroup. Read all four stripes before writing.
+// Matches reduce / vf_norm's lane order. Adjacent-pair NORMAL RoPE only.
+layout(local_size_x=32) in;
+layout(push_constant) uniform Args {
+    float eps; uint nd; float freq_scale, ext_factor, attn_factor, lo, hi, theta_scale;
+    uint zero, width, rows;
+} p;
+layout(std430,binding=0) buffer Src { float a[]; };
+layout(std430,binding=1) readonly buffer Gain { float w[]; };
+layout(std430,binding=2) readonly buffer Position { int pos[]; };
+#ifdef CACHE
+layout(std430,binding=3) writeonly buffer KC { float16_t kc[]; };
+layout(std430,binding=4) readonly buffer V { float v[]; };
+layout(std430,binding=5) writeonly buffer VC { float16_t vc[]; };
+layout(std430,binding=6) readonly buffer KI { uint ki[]; };
+layout(std430,binding=7) readonly buffer VI { uint vi[]; };
+#else
+layout(std430,binding=3) buffer Dst { float y[]; };
+#endif
+float cut(float a) { return uintBitsToFloat(floatBitsToUint(a)^p.zero); }
+void main(){
+    uint lane=gl_LocalInvocationID.x, row=gl_WorkGroupID.x;
+    float x[4];
+    precise float ss=0.;
+    [[unroll]] for(uint j=0;j<4;j++){
+        x[j]=a[row*128+32*j+lane];
+        ss+=cut(x[j]*x[j]);
+    }
+    float s=inversesqrt(subgroupAdd(ss)/128.+p.eps);
+    [[unroll]] for(uint j=0;j<4;j++){
+        uint c=32*j+lane, i=row*128+c;
+        float z=cut(cut(x[j]*s)*w[c]);
+        // All lanes participate even at a partial rotation boundary.
+        float other=subgroupShuffleXor(z,1);
+        uint even=c&~1u;
+        if(even<p.nd) {
+            float ct,st;
+            float theta=float(pos[0])*pow(p.theta_scale,float(even)/2.);
+            rope_yarn_rotation(theta,even,p.freq_scale,p.ext_factor,p.attn_factor,p.lo,p.hi,false,ct,st);
+            z=(c&1u)==0 ? z*ct-other*st : other*st+z*ct;
+        }
+#ifdef CACHE
+        // Like vf2_set_rows2, read the low word of each independent row ID.
+        if(ki[0]<p.rows) kc[ki[0]*p.width+i]=float16_t(z);
+        if(vi[0]<p.rows) vc[vi[0]*p.width+i]=float16_t(v[i]);
+#else
+        y[i]=z;
+#endif
+    }
+}

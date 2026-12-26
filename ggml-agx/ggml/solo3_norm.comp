@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "rope_yarn.glsl"
+// norm_rope.comp with every load issued before the first wait and every store
+// after the last rotation. Same lanes, same operations in the same order, so
+// the same bits; 2 waits where norm_rope has 12 and 6 where
+// norm_rope_set_rows has 23.
+//
+// The rotated values are kept in an array of their own. Writing them back
+// into x would make the whole rotation part of the precise sum of squares,
+// which is computed from x: glslang then forbids contracting the scale's
+// multiply-add, and the scale differs from norm_rope's in its last bit.
+layout(local_size_x=32) in;
+layout(push_constant) uniform Args {
+    float eps; uint nd; float freq_scale, ext_factor, attn_factor, lo, hi, theta_scale;
+    uint zero, width, rows;
+} p;
+layout(std430,binding=0) buffer Src { float a[]; };
+layout(std430,binding=1) readonly buffer Gain { float w[]; };
+layout(std430,binding=2) readonly buffer Position { int pos[]; };
+#ifdef CACHE
+layout(std430,binding=3) writeonly buffer KC { float16_t kc[]; };
+layout(std430,binding=4) readonly buffer V { float v[]; };
+layout(std430,binding=5) writeonly buffer VC { float16_t vc[]; };
+layout(std430,binding=6) readonly buffer KI { uint ki[]; };
+layout(std430,binding=7) readonly buffer VI { uint vi[]; };
+#else
+layout(std430,binding=3) buffer Dst { float y[]; };
+#endif
+float cut(float a) { return uintBitsToFloat(floatBitsToUint(a)^p.zero); }
+void main(){
+    uint lane=gl_LocalInvocationID.x, row=gl_WorkGroupID.x;
+    float x[4], g[4], r[4];
+    [[unroll]] for(uint j=0;j<4;j++) x[j]=a[row*128+32*j+lane];
+    [[unroll]] for(uint j=0;j<4;j++) g[j]=w[32*j+lane];
+    float position=float(pos[0]);
+#ifdef CACHE
+    float u[4];
+    [[unroll]] for(uint j=0;j<4;j++) u[j]=v[row*128+32*j+lane];
+    // Like vf2_set_rows2, read the low word of each independent row ID.
+    uint kr=ki[0], vr=vi[0];
+#endif
+    precise float ss=0.;
+    [[unroll]] for(uint j=0;j<4;j++) ss+=cut(x[j]*x[j]);
+    float s=inversesqrt(subgroupAdd(ss)/128.+p.eps);
+    [[unroll]] for(uint j=0;j<4;j++){
+        uint c=32*j+lane;
+        float z=cut(cut(x[j]*s)*g[j]);
+        // All lanes participate even at a partial rotation boundary.
+        float other=subgroupShuffleXor(z,1);
+        uint even=c&~1u;
+        if(even<p.nd) {
+            float ct,st;
+            float theta=position*pow(p.theta_scale,float(even)/2.);
+            rope_yarn_rotation(theta,even,p.freq_scale,p.ext_factor,p.attn_factor,p.lo,p.hi,false,ct,st);
+            z=(c&1u)==0 ? z*ct-other*st : other*st+z*ct;
+        }
+        r[j]=z;
+    }
+#ifdef CACHE
+    if(kr<p.rows) {
+        [[unroll]] for(uint j=0;j<4;j++) kc[kr*p.width+row*128+32*j+lane]=float16_t(r[j]);
+    }
+    if(vr<p.rows) {
+        [[unroll]] for(uint j=0;j<4;j++) vc[vr*p.width+row*128+32*j+lane]=float16_t(u[j]);
+    }
+#else
+    [[unroll]] for(uint j=0;j<4;j++) y[row*128+32*j+lane]=r[j];
+#endif
+}

@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+// One complete token per workgroup. A fused post-norm has its own epsilon.
+// Every exact alias is same-lane. Distinct live outputs cannot alias.
+#ifdef REDUCE8K
+layout(local_size_x=32) in;
+#else
+layout(local_size_x=256) in;
+#endif
+layout(push_constant) uniform Args { uint k; float eps, post_eps; uint zero; } p;
+layout(std430,binding=0) buffer Delta { float x[]; };
+layout(std430,binding=1) buffer Skip { float residual[]; };
+layout(std430,binding=2) readonly buffer Gain { float w[]; };
+layout(std430,binding=3) buffer Sum { float updated[]; };
+layout(std430,binding=4) buffer Out { float y[]; };
+#ifdef POST
+layout(std430,binding=5) readonly buffer PostGain { float pw[]; };
+shared float first[8];
+#endif
+shared float second[8];
+float cut(float a) { return uintBitsToFloat(floatBitsToUint(a)^p.zero); }
+
+void main() {
+    uint l=gl_LocalInvocationID.x, t=gl_SubgroupInvocationID;
+#ifdef REDUCE8K
+    // Follow tensor.comp when rms8192 is disabled.
+    precise float acc=0.;
+    [[dont_unroll]] for(uint i=l;i<8192;i+=32) {
+        precise float v=x[i]+residual[i];
+        updated[i]=v;
+        acc+=cut(v*v);
+    }
+    float sc=inversesqrt(subgroupAdd(acc)/8192.+p.eps);
+    [[dont_unroll]] for(uint i=l;i<8192;i+=32)
+        y[i]=cut(updated[i]*sc)*w[i];
+#else
+    float ss=0.;
+#ifdef POST
+    [[dont_unroll]] for(uint i=l;i<p.k;i+=256) {
+        float a=x[i];
+        ss=fma(a,a,ss);
+    }
+    ss=subgroupAdd(ss);
+    if(t==0) first[gl_SubgroupID]=ss;
+    barrier();
+    float r=first[t&7u];
+    precise float ps=inversesqrt(subgroupAdd(t<8?r:0.)/float(p.k)+p.post_eps);
+    ss=0.;
+#endif
+#ifdef VEC8K
+    // rms8192.comp adds each group of four in w,z,y,x order.
+    [[dont_unroll]] for(uint j=0;j<8;j++) {
+        [[unroll]] for(uint k=0;k<4;k++) {
+            uint i=4*l+1024*j+3-k;
+            precise float v=x[i]+residual[i];
+            updated[i]=v;
+            ss=fma(v,v,ss);
+        }
+    }
+#else
+#ifdef KEEP26
+    float saved[26];
+    [[unroll]] for(uint j=0;j<26;j++) {
+        uint i=l+256*j;
+#else
+    [[dont_unroll]] for(uint i=l;i<p.k;i+=256) {
+#endif
+        float a=x[i];
+#ifdef POST
+        a=cut(cut(a*ps)*pw[i]);
+#endif
+        precise float v=a+residual[i];
+        updated[i]=v;
+#ifdef KEEP26
+        saved[j]=v;
+#endif
+        ss=fma(v,v,ss);
+    }
+#endif
+    ss=subgroupAdd(ss);
+    if(t==0) second[gl_SubgroupID]=ss;
+    barrier();
+    float s=second[t&7u];
+    precise float scale=inversesqrt(subgroupAdd(t<8?s:0.)/float(p.k)+p.eps);
+#ifdef KEEP26
+    [[unroll]] for(uint j=0;j<26;j++) {
+        uint i=l+256*j;
+        float v=saved[j];
+#else
+    // The same invocation both stores and loads its own indices.
+#ifdef VEC8K
+    [[dont_unroll]] for(uint j=0;j<32;j++) {
+        uint i=4*l+(j/4)*1024+j%4;
+#else
+    [[dont_unroll]] for(uint i=l;i<p.k;i+=256) {
+#endif
+        float v=updated[i];
+#endif
+        y[i]=cut(v*scale)*w[i];
+    }
+#endif
+}

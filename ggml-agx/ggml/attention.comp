@@ -18,6 +18,16 @@ layout(binding=2) readonly buffer V { float16_t v[]; };
 layout(binding=3) readonly buffer M { float16_t mask[]; };
 layout(binding=4) writeonly buffer D { float d[]; };
 layout(binding=5) buffer Partial { float temp[]; };
+#ifdef GATE
+// Raw gate projection of a fused attention block (dense-fuse.h). The output
+// is multiplied by its sigmoid exactly as mv_q8_sigmul does. It may be the
+// very words this invocation overwrites.
+layout(binding=6) readonly buffer Gate { float gate[]; };
+float gated(float y, float v) {
+    precise float g = 1.0 / (1.0 + exp(-v));
+    return y * g;
+}
+#endif
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
@@ -82,6 +92,10 @@ void main() {
         temp[base + lane + 32*j] = acc[j];
 #else
     [[unroll]] for (int j = 0; j < HEAD/32; j++)
+#ifdef GATE
+        d[row * HEAD + lane + 32*j] = gated(sum > 0. ? acc[j] / sum : 0., gate[row * HEAD + lane + 32*j]);
+#else
         d[row * HEAD + lane + 32*j] = sum > 0. ? acc[j] / sum : 0.;
+#endif
 #endif
 }

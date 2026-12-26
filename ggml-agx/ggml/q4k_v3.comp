@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// G13S, one token. Aligned bindings, K positive and divisible by 512.
+// Standard Q4_K blocks: a 16-byte header followed by 16 uvec2 payloads.
+// No prepass. Requires preservation of binary16 subnormal operands.
+#ifdef FUSED
+// One subgroup per workgroup. Lanes cover K once across both projections.
+layout(local_size_x = 32) in;
+layout(std430, binding = 3) readonly buffer UpHeaders { uvec4 uh[]; };
+layout(std430, binding = 3) readonly buffer UpQuants { uvec2 uq[]; };
+#else
+layout(local_size_x = 64) in;
+#endif
+layout(std430, binding = 0) readonly buffer Headers { uvec4 header[]; };
+layout(std430, binding = 0) readonly buffer Quants { uvec2 qs[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Shape {
+    uint k, sa, sb, n;
+#ifdef UNIFORM_MASKS
+    // Move loop constants into uniform registers. See bench_q4k_v3.cpp.
+    uint lo, hi, sm;
+    float xl, xh;
+#endif
+#ifdef FUSED
+    uint op;
+#endif
+} p;
+#ifdef UNIFORM_MASKS
+#define LO p.lo
+#define HI p.hi
+#define SM p.sm
+#define X_SCALE vec2(p.xl, p.xh)
+#else
+#define LO 0x000f000fu
+#define HI 0x00f000f0u
+#define SM 0x003f003fu
+#define X_SCALE vec2(1.0 / 16777216.0, 1.0 / 1048576.0)
+#endif
+
+// Mask TWO halfwords at a time. Binary16 bits 0..1023 are exactly
+// bits * 2^-24. Leave high nibbles in place, absorbing 16 into the scales.
+vec4 nibbles(uint v, uint mask) {
+    return vec4(unpackHalf2x16(v & mask), unpackHalf2x16((v >> 8) & mask)).xzyw;
+}
+
+#ifdef HFMA
+// Center the high nibbles before rounding. Two independent four-term
+// half chains, reunited in FP32. The 256x input boost limits underflow.
+// This experiment is for bounded inputs only (abs(x) <= 255).
+float half_dot(uvec2 q, vec4 x2, vec4 x3, float sx) {
+    f16vec4 a = f16vec4(x2 * 256.0), b = f16vec4(x3 * 256.0);
+    const float16_t bias = float16_t(8.0 / 1048576.0);
+    f16vec4 u = f16vec4(nibbles(q.x, HI)) - bias;
+    f16vec4 v = f16vec4(nibbles(q.y, HI)) - bias;
+    f16vec2 f = f16vec2(u.w, v.w) * f16vec2(a.w, b.w);
+    f = fma(f16vec2(u.z, v.z), f16vec2(a.z, b.z), f);
+    f = fma(f16vec2(u.y, v.y), f16vec2(a.y, b.y), f);
+    f = fma(f16vec2(u.x, v.x), f16vec2(a.x, b.x), f);
+    return fma(float(f.x) + float(f.y), 1.0 / 256.0, 8.0 * sx);
+}
+#endif
+
+#ifdef FUSED
+float activate(float g, float up) {
+    // op 0 = Muse SwiGLU. op 1 = GGML tanh-approximate GeGLU.
+    // (1+tanh(z))/2 = sigmoid(2*z), so there is only one exponential.
+    float z = (p.op == 1) ? 1.5957691216057308 * g * (1.0 + 0.044715 * g * g) : g;
+    return (g / (1.0 + exp(-z))) * up;
+}
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationID.x % 32;
+#ifdef FUSED
+    uint first = gl_WorkGroupID.x * 2;
+#else
+    uint first = (gl_WorkGroupID.x * 2 + gl_LocalInvocationID.x / 32) * 4;
+#endif
+    float acc[4];
+    [[unroll]] for (uint r = 0; r < 4; ++r) acc[r] = 0.0;
+
+    // A quad handles two adjacent groups of 32. Each half-subgroup
+    // handles a different block. Increment indices in their load units.
+    uint blocks = p.k / 256, t = lane % 16, halfsg = lane / 16;
+    uint i = 4 * lane - 2 * (t & 3);
+    uint stride = blocks * 18;
+    uint qa = first * stride + 18 * halfsg + 2 + t;
+#ifdef FUSED
+    uint ha = ((first + (lane & 1)) * blocks + halfsg) * 9;
+#else
+    uint ha = ((first + (lane & 3)) * blocks + halfsg) * 9;
+#endif
+    // Sources of the six-bit scales/minima are fixed per quad. For
+    // groups 4..7 take two high bits and merge four from the extra word.
+    uint shift = (t & 4) * 4;
+    bool upper = t >= 8;
+    uint sh = shift + (upper ? 2 : 0);
+    uint keep = upper ? 0x30303030u : 0x3f3f3f3fu;
+    uint lmask = upper ? 0x0f0fu : 0u;
+    uint hmask = upper ? 0xf0f0u : 0u;
+    [[dont_unroll]] do {
+        uvec2 q[4];
+#ifdef FUSED
+        // Quad owners 0,1 fetch gate metadata and 2,3 select up.
+        // Load both before selection to avoid divergent waits.
+        uvec4 hg = header[ha], hu = uh[ha];
+        uvec4 h = mix(hg, hu, bvec4((lane & 2) != 0));
+        [[unroll]] for (uint r = 0; r < 2; ++r) {
+            q[r] = qs[qa + stride * r];
+            q[r + 2] = uq[qa + stride * r];
+        }
+#else
+        uvec4 h = header[ha];
+        [[unroll]] for (uint r = 0; r < 4; ++r) q[r] = qs[qa + stride * r];
+#endif
+        uint s = h.y >> sh, m = h.z >> sh, e = h.w >> shift;
+        uint sm = (((s & 0xffffu) | (m << 16)) & keep) | (e & lmask) | ((e & hmask) << 12);
+        vec4 x0 = x[i], x1 = x[i + 1], x2 = x[i + 8], x3 = x[i + 9];
+        vec2 sx = vec2(dot(x0 + x1, vec4(1)), dot(x2 + x3, vec4(1))) * X_SCALE;
+        [[unroll]] for (uint r = 0; r < 4; ++r) {
+            float low = dot(x0, nibbles(q[r].x, LO)) + dot(x1, nibbles(q[r].y, LO));
+#ifdef HFMA
+            float high = half_dot(q[r], x2, x3, sx.y);
+#else
+            float high = dot(x2, nibbles(q[r].x, HI)) + dot(x3, nibbles(q[r].y, HI));
+#endif
+            // q and sx use 2^-24 and 2^-20. Matching scale/min factors
+            // use 2^-20 and 2^-24, so BOTH products have exponent -44.
+            vec2 dm = unpackHalf2x16(subgroupQuadBroadcast(h.x, r));
+            vec2 a = unpackHalf2x16(subgroupQuadBroadcast((sm & SM) << 4, r));
+            vec2 c = unpackHalf2x16(subgroupQuadBroadcast((sm >> 8) & SM, r));
+            float sc = fma(a.x, low, c.x * high);
+            float mn = fma(a.y, sx.x, c.y * sx.y);
+            acc[r] = fma(dm.x, sc, fma(-dm.y, mn, acc[r]));
+        }
+        qa += 36;
+        ha += 18;
+        i += 128;
+    } while (i < p.k / 4);
+    [[unroll]] for (uint r = 0; r < 4; ++r)
+        acc[r] = subgroupAdd(acc[r]) * 17592186044416.0; // 2^44
+    if (subgroupElect()) {
+#ifdef FUSED
+        [[unroll]] for (uint r = 0; r < 2; ++r) {
+            float g = acc[r];
+            y[first + r] = activate(g, acc[r + 2]);
+        }
+#else
+        [[unroll]] for (uint r = 0; r < 4; ++r) y[first + r] = acc[r];
+#endif
+    }
+}

@@ -5,10 +5,10 @@
 // GGML_AGX_ELIDE_BARRIERS=1 enables eliding the trailing CDM barrier on a
 // launch inside a single compute stream when the next launch has no RAW, WAR,
 // or WAW overlap (rounded outward to 256-byte lines) with any launch since the
-// previous barrier. Every stream's final launch, every control/transport stream,
-// every multi-step node, and every opaque op (GATED_DELTA_NET, FLASH_ATTN_EXT,
-// scratch-using ops, or any launch with an uncovered binding) keeps full
-// barriers before and after. Off by default.
+// previous barrier. Stream ends and control/transport streams retain full
+// barriers. Opaque launches keep both adjacent barriers. Multi-step emissions
+// are opaque unless compute() submits separate footprints (the opt-in dense
+// KV producer and opaque cache writer). Off by default.
 
 struct BeInterval {
     u64 lo, hi;

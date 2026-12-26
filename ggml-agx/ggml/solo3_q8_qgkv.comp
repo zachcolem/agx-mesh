@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// Every Q8_0 projection of one attention block in a single launch: the query
+// and gate matrices, then the key and value matrices. They share the input
+// vector and nothing else, so one launch replaces three and the two barriers
+// between them. Each workgroup runs q8_fast.comp's loop unchanged on one
+// matrix: workgroups [0, q) take eight query rows, [q, q + g) eight gate rows
+// and the rest two key and two value rows per subgroup, as mv_q8_kv does.
+// Eight bindings are not enough for nine buffers, so the query, key and value
+// outputs are addressed from the lowest of the three. The gate has a binding
+// of its own: the planner parks it outside the graph's tensors.
+layout(local_size_x = 64) in;
+struct Block { uint16_t d; i16vec4 q[4]; };
+layout(scalar, binding = 0) readonly buffer WQ { Block wq[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(scalar, binding = 3) readonly buffer WG { Block wg[]; };
+layout(scalar, binding = 4) readonly buffer WK { Block wk[]; };
+layout(scalar, binding = 5) readonly buffer WV { Block wv[]; };
+layout(std430, binding = 6) writeonly buffer Gate { float yg[]; };
+// q, g: workgroups of the first two matrices. o*: output offsets in floats.
+layout(push_constant) uniform Shape { uint k, q, g, oq, ok, ov; } p;
+
+#define DOT(d, quants) fma(unpackHalf2x16(d).x, \
+    dot(vec4(a.xz, b.xz), vec4(i8vec4(quants))) + dot(vec4(a.yw, b.yw), vec4(i8vec4(quants >> 8))), acc[r])
+// The compiler continues the second dot product from the first: one chain of
+// eight multiply-adds. That is the code of mv_q8_fast_r4 and mv_q8_kv, and of
+// rows 1 to 3 of every four in mv_q8_sigmul. Row 0 of mv_q8_sigmul is compiled
+// otherwise, as two separate dot products and an add: its precise sigmoid
+// keeps the sum from being contracted, and only the first copy of the
+// unrolled row loop keeps that mark. The gate must have mv_q8_sigmul's bits,
+// so its row 0 asks for the same sum.
+#define CHAINED { [[unroll]] for (uint r = 0; r < 4; ++r) acc[r] = DOT(h[r], q[r]); }
+#define AS_SIGMUL { \
+    precise float s = dot(vec4(a.xz, b.xz), vec4(i8vec4(q[0]))) + dot(vec4(a.yw, b.yw), vec4(i8vec4(q[0] >> 8))); \
+    acc[0] = fma(unpackHalf2x16(h[0]).x, s, acc[0]); \
+    [[unroll]] for (uint r = 1; r < 4; ++r) acc[r] = DOT(h[r], q[r]); }
+
+// Four rows of one matrix per subgroup.
+#define ROWS4(w, y, out, SUMS) { \
+    uint first = (group * 2 + gl_LocalInvocationID.x / 32) * 4; \
+    [[unroll]] for (uint r = 0; r < 4; ++r) acc[r] = 0.0; \
+    [[dont_unroll]] for (uint t = 0; t < p.k; t += 256) { \
+        uint h[4]; \
+        i16vec4 q[4]; \
+        [[unroll]] for (uint r = 0; r < 4; ++r) { \
+            uint block = (first + r) * (p.k / 32) + t / 32 + lane / 4; \
+            h[r] = uint(w[block].d); \
+            q[r] = w[block].q[lane % 4]; \
+        } \
+        uint j = t / 4 + 2 * lane; \
+        vec4 a = x[j], b = x[j + 1]; \
+        SUMS \
+    } \
+    [[unroll]] for (uint r = 0; r < 4; ++r) { \
+        float v = subgroupAdd(acc[r]); \
+        if (lane == r) y[out + first + r] = v; \
+    } }
+
+void main() {
+    uint lane = gl_LocalInvocationID.x % 32;
+    uint group = gl_WorkGroupID.x;
+    float acc[4];
+    if (group < p.q) {
+        ROWS4(wq, y, p.oq, CHAINED)
+    } else if (group < p.q + p.g) {
+        group -= p.q;
+        ROWS4(wg, yg, 0, AS_SIGMUL)
+    } else {
+        group -= p.q + p.g;
+        uint first = (group * 2 + gl_LocalInvocationID.x / 32) * 2;
+        [[unroll]] for (uint r = 0; r < 4; ++r) acc[r] = 0.0;
+        [[dont_unroll]] for (uint t = 0; t < p.k; t += 256) {
+            uint h[4];
+            i16vec4 q[4];
+            [[unroll]] for (uint r = 0; r < 4; ++r) {
+                uint block = (first + r % 2) * (p.k / 32) + t / 32 + lane / 4;
+                h[r] = r < 2 ? uint(wk[block].d) : uint(wv[block].d);
+                q[r] = r < 2 ? wk[block].q[lane % 4] : wv[block].q[lane % 4];
+            }
+            uint j = t / 4 + 2 * lane;
+            vec4 a = x[j], b = x[j + 1];
+            [[unroll]] for (uint r = 0; r < 4; ++r) acc[r] = DOT(h[r], q[r]);
+        }
+        [[unroll]] for (uint r = 0; r < 4; ++r) {
+            float v = subgroupAdd(acc[r]);
+            if (lane == r) y[(r < 2 ? p.ok : p.ov) + first + r % 2] = v;
+        }
+    }
+}

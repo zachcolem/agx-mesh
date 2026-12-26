@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// One 176-byte Q5_K block per subgroup iteration. Words 0..3 hold
+// d, dmin and packed scales, 4..11 high bits, and 12..43 nibbles.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Headers { uvec4 header[]; };
+layout(std430, binding = 0) readonly buffer Payload { uint data[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Shape { uint k, sa, sb, n; } p;
+
+vec4 bytes4(uint v) {
+    return vec4(i8vec2(unpack16(v)), i8vec2(unpack16(v >> 8))).xzyw;
+}
+
+// Pack s0,s1,m0,m1 as bytes before exchanging across a quad.
+// For groups 4..7 the high two bits come from the earlier groups,
+// and shifting the extra bytes left 12 puts their high nibbles at 16,24.
+uint scales(uvec4 h, uint shift, bool upper) {
+    uint s = h.y >> shift, m = h.z >> shift, e = h.w >> shift;
+    uint v = (s & 0xffffu) | (m << 16);
+    if (upper) {
+        uint low = ((e & 0x0f0fu) | (e << 12)) & 0x0f0f0f0fu;
+        v = ((v & 0xc0c0c0c0u) >> 2) | low;
+    }
+    return v & 0x3f3f3f3fu;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x % 32;
+    uint first = (gl_WorkGroupID.x * 2 + gl_LocalInvocationID.x / 32) * ROWS;
+    uint blocks = p.k / 256;
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) acc[r] = 0.0;
+    [[dont_unroll]] for (uint b = 0; b < blocks; ++b) {
+        // Every eight lanes cover a pair of 32-weight groups. One lane
+        // per row decodes both scales and minima for the whole quad.
+        uvec4 h = header[((first + lane % ROWS) * blocks + b) * 11];
+        uint q[ROWS], hi[ROWS];
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            uint a = ((first + r) * blocks + b) * 44;
+            q[r] = data[a + 12 + lane];
+            hi[r] = data[a + 4 + (lane % 8)];
+        }
+        uint i = b * 64 + lane + (lane & 24);
+        vec4 x0 = x[i], x1 = x[i + 8];
+        vec2 sx = vec2(dot(x0, vec4(1)), dot(x1, vec4(1)));
+        uint sm = scales(h, (lane & 8) * 2, lane >= 16);
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            // Bits 2g and 2g+1 of each high byte extend the nibble pair.
+            uint high = hi[r] >> ((lane / 8) * 2);
+            uint lo = (q[r] & 0x0f0f0f0fu) | ((high & 0x01010101u) << 4);
+            uint up = ((q[r] >> 4) & 0x0f0f0f0fu) | ((high & 0x02020202u) << 3);
+            vec2 dots = vec2(dot(x0, bytes4(lo)), dot(x1, bytes4(up)));
+            uvec2 pair = subgroupQuadBroadcast(uvec2(h.x, sm), r);
+            vec2 dm = unpackHalf2x16(pair.x);
+            vec4 v = bytes4(pair.y);
+            acc[r] = fma(dm.x, dot(v.xy, dots), fma(-dm.y, dot(v.zw, sx), acc[r]));
+        }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        float v = subgroupAdd(acc[r]);
+        if (subgroupElect()) y[first + r] = v;
+    }
+}

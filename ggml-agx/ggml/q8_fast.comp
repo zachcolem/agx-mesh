@@ -14,20 +14,36 @@ struct Block { uint16_t d; i16vec4 q[4]; };
 layout(scalar, binding = 0) readonly buffer Weights { Block w[]; };
 layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
 layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+#ifdef KV_PAIR
+layout(scalar, binding = 3) readonly buffer VWeights { Block vw[]; };
+layout(std430, binding = 4) writeonly buffer VOut { float vy[]; };
+#elif defined(SIGMUL)
+layout(std430, binding = 3) readonly buffer Attention { float att[]; };
+#endif
 layout(push_constant) uniform Shape { uint k, sa, sb, n; } p;
 
 void main() {
     uint lane = gl_LocalInvocationID.x % 32;
     uint first = (gl_WorkGroupID.x * 2 + gl_LocalInvocationID.x / 32) * ROWS;
+#ifdef KV_PAIR
+    // Two K and two V rows per subgroup, sharing one input load.
+    first /= 2;
+#endif
     float acc[ROWS];
     [[unroll]] for (uint r = 0; r < ROWS; ++r) acc[r] = 0.0;
     [[dont_unroll]] for (uint t = 0; t < p.k; t += 256) {
         uint h[ROWS];
         i16vec4 q[ROWS];
         [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+#ifdef KV_PAIR
+            uint block = (first + r % 2) * (p.k / 32) + t / 32 + lane / 4;
+            h[r] = r < 2 ? uint(w[block].d) : uint(vw[block].d);
+            q[r] = r < 2 ? w[block].q[lane % 4] : vw[block].q[lane % 4];
+#else
             uint block = (first + r) * (p.k / 32) + t / 32 + lane / 4;
             h[r] = uint(w[block].d);
             q[r] = w[block].q[lane % 4];
+#endif
         }
         uint j = t / 4 + 2 * lane;
         vec4 a = x[j], b = x[j + 1];
@@ -41,6 +57,18 @@ void main() {
     }
     [[unroll]] for (uint r = 0; r < ROWS; ++r) {
         float v = subgroupAdd(acc[r]);
+#ifdef KV_PAIR
+        if (lane == r) {
+            if (r < 2) y[first + r] = v;
+            else vy[first + r - 2] = v;
+        }
+#elif defined(SIGMUL)
+        if (lane == r) {
+            precise float g = 1.0 / (1.0 + exp(-v));
+            y[first + r] = att[first + r] * g;
+        }
+#else
         if (lane == r) y[first + r] = v;
+#endif
     }
 }

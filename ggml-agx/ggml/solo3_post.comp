@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+// post_add_rms_mul (add_rms_mul.comp, POST KEEP26) with its loads arranged
+// around the load scoreboard. Every operation, its operands and their order
+// are those of add_rms_mul.comp, so the two kernels write the same bits. Only
+// the memory traffic differs: that kernel reads x twice and waits once per
+// element in each of its three passes (130 loads and 81 waits per lane); this
+// one reads x once, issues the loads of a pass together and waits once per
+// group of loads (104 loads and 21 waits).
+//
+// One workgroup holds the whole token, so the register count cannot limit
+// occupancy. Aliasing rules are unchanged: an output may be the exact words
+// of x or of the residual, never a shifted view. Each lane reads all of its
+// own x up front and its own gain and residual words before it stores them.
+layout(local_size_x=256) in;
+layout(push_constant) uniform Args { uint k; float eps, post_eps; uint zero; } p;
+layout(std430,binding=0) buffer Delta { float x[]; };
+layout(std430,binding=1) buffer Skip { float residual[]; };
+layout(std430,binding=2) readonly buffer Gain { float w[]; };
+layout(std430,binding=3) buffer Sum { float updated[]; };
+layout(std430,binding=4) buffer Out { float y[]; };
+layout(std430,binding=5) readonly buffer PostGain { float pw[]; };
+shared float first[8];
+shared float second[8];
+float cut(float a) { return uintBitsToFloat(floatBitsToUint(a)^p.zero); }
+// Eight elements: sixteen loads, the most the two scoreboard slots hold.
+#define MID(lo,hi) { float g[hi-lo], s[hi-lo]; \
+    [[unroll]] for(uint j=lo;j<hi;j++) { g[j-lo]=pw[l+256*j]; s[j-lo]=residual[l+256*j]; } \
+    [[unroll]] for(uint j=lo;j<hi;j++) { \
+        float b=cut(cut(a[j]*ps)*g[j-lo]); \
+        precise float v=b+s[j-lo]; \
+        updated[l+256*j]=v; a[j]=v; ss=fma(v,v,ss); } }
+#define END(lo,hi) { float g[hi-lo]; \
+    [[unroll]] for(uint j=lo;j<hi;j++) g[j-lo]=w[l+256*j]; \
+    [[unroll]] for(uint j=lo;j<hi;j++) y[l+256*j]=cut(a[j]*scale)*g[j-lo]; }
+void main() {
+    uint l=gl_LocalInvocationID.x, t=gl_SubgroupInvocationID;
+    float a[26];
+    [[unroll]] for(uint j=0;j<26;j++) a[j]=x[l+256*j];
+    float ss=0.;
+    [[unroll]] for(uint j=0;j<26;j++) ss=fma(a[j],a[j],ss);
+    ss=subgroupAdd(ss);
+    if(t==0) first[gl_SubgroupID]=ss;
+    barrier();
+    float r=first[t&7u];
+    precise float ps=inversesqrt(subgroupAdd(t<8?r:0.)/float(p.k)+p.post_eps);
+    ss=0.;
+    MID(0,8) MID(8,16) MID(16,24) MID(24,26)
+    ss=subgroupAdd(ss);
+    if(t==0) second[gl_SubgroupID]=ss;
+    barrier();
+    float s2=second[t&7u];
+    precise float scale=inversesqrt(subgroupAdd(t<8?s2:0.)/float(p.k)+p.eps);
+    END(0,16) END(16,26)
+}
