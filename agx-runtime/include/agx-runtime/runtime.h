@@ -71,7 +71,12 @@ struct ba_span {
 unsigned ba_batch_limit(const struct ba_device *dev);
 int ba_queue_many(struct ba_device *dev, const struct ba_span *streams, unsigned n);
 int ba_queue(struct ba_device *dev, unsigned first, unsigned count);
+// Waits for every submission in flight, oldest first: each fence wait covers
+// one command at the head of the queue, however many are queued behind it.
 int ba_drain(struct ba_device *dev);
+// For a long run of commands: waits, oldest first, until fewer than max_live
+// submissions are in flight. The caller then queues the next one.
+int ba_throttle(struct ba_device *dev, unsigned max_live);
 // A failed fence status and an unretired command are distinct conditions.
 int ba_busy(const struct ba_device *dev);
 void ba_reset(struct ba_device *dev);

@@ -13,12 +13,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <time.h>
 #include <unistd.h>
@@ -32,10 +35,39 @@ using u32 = uint32_t;
 using u64 = uint64_t;
 #include "self-check.h"
 // Keep bulk prefill below the fence deadline. Normal single-token graphs
-// stay in one command. This is a conservative estimate of bytes read by
-// matrix and attention kernels, not a measurement of memory traffic.
-constexpr size_t command_budget = 8ull << 30;
+// stay in one command, and those of a model larger than the budget in a few.
+// This is a conservative estimate of bytes read by matrix and attention
+// kernels, not a measurement of memory traffic. GGML_AGX_COMMAND_BUDGET_MB
+// moves it (default 8192): each command must still end within the fence wait.
+static size_t setting(const char *name, size_t least, size_t fallback);
+static const size_t command_budget = setting("GGML_AGX_COMMAND_BUDGET_MB", 1, 8192) << 20;
+// GGML_AGX_QUEUE_DEPTH: how many commands may be in flight at once (default
+// 4; 0 leaves it to the fence ring, 1 waits for each command before the next
+// is submitted). From 2 up the GPU always has the next command when one ends,
+// so a deeper queue buys no speed: the depth only bounds how much GPU work
+// stands behind a stop, a failed command or a process that is killed. A
+// backend whose transport defers submissions or checks completions is never
+// held back: its commands can wait for the peer.
+static const unsigned queue_depth = unsigned(setting("GGML_AGX_QUEUE_DEPTH", 0, 4));
+// A whole number of at least `least`, or the default for anything else.
+static size_t setting(const char *name, size_t least, size_t fallback)
+{
+    const char *e = getenv(name);
+    char *end = nullptr;
+    const unsigned long long v = e && *e >= '0' && *e <= '9' ? strtoull(e, &end, 10) : 0;
+    return end && !*end && v >= least && v <= UINT32_MAX ? size_t(v) : fallback;
+}
 constexpr size_t max_steps = 8192;
+// GGML_AGX_PLAN_CACHE=1: a graph that is, tensor for tensor, one planned
+// before is not planned again. The graph of a decode token is that of the
+// token before it, and planning it is most of what the host does while the
+// GPU waits for the next token. "verify" plans every graph anyway and stops
+// if a saved plan differs from the new one.
+static const int plan_cache = [] {
+    const char *e = getenv("GGML_AGX_PLAN_CACHE");
+    return !e ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "verify") ? 2 : 0;
+}();
+static const bool stats = getenv("GGML_AGX_STATS") != nullptr;
 static bool trace = getenv("GGML_AGX_TRACE");
 // GGML_AGX_TIMELINE=<file>: measurement only. Host-side events of this rank with CLOCK_MONOTONIC stamps, kept in
 // memory and written by ba_timeline_flush() (the transport calls it when a client leaves), so that logging does
@@ -111,8 +143,9 @@ struct Device {
     bool permits(ba_feature feature) const { return ba_feature_policy(dev, feature) != BA_OFF; }
     std::map<std::string, ba_kernel> shaders;
     std::map<u64, size_t> ranges;
-    std::vector<Step> recording;
     bool failed = false;
+    // Commands queued by reusing a saved stream, and by recording a new one.
+    size_t replayed = 0, recorded = 0;
     // Disjoint regions of the persistent command, uniform and launch BOs.
     // Cache by contents, never by ggml pointers borrowed from RPC requests.
     struct Slice {
@@ -138,6 +171,104 @@ struct Device {
     bool (*check)(void *) = nullptr;
     void *check_arg = nullptr;
 
+    // GGML_AGX_PLAN_CACHE: what the planner made of a graph, with a copy of
+    // every tensor it could have read. A plan is a function of those tensors,
+    // of how many nodes use each of them, and of where their buffers are
+    // mapped: a buffer that goes away drops every plan (invalidate).
+    struct Planned {
+        u64 key = 0;
+        size_t nodes = 0;
+        std::vector<const ggml_tensor *> where; // the nodes, then every tensor they lead to
+        std::vector<ggml_tensor> was;           // what each of them held
+        std::vector<int32_t> uses;              // and its use count in the graph
+        std::vector<Step> steps;                // with the barriers of each command settled
+        std::vector<size_t> ends;               // where each command ends
+    };
+    // A decode token is one graph, or a hundred small ones between the
+    // exchanges of two ranks; a prefill graph comes once. The plans unused
+    // the longest go when the copies reach max_planned_tensors (22 MiB).
+    static constexpr size_t max_plans = 4096, max_planned_tensors = 65536, max_planned_nodes = 16384;
+    std::list<Planned> plans; // the one used last at the back
+    std::unordered_multimap<u64, std::list<Planned>::iterator> plan_index;
+    size_t planned_tensors = 0;
+
+    static u64 plan_key(const ggml_cgraph *g)
+    {
+        const size_t n = size_t(g->n_nodes);
+        return u64(n) ^ (u64(uintptr_t(g->nodes[0])) >> 4) ^ (u64(uintptr_t(g->nodes[n - 1])) << 16);
+    }
+    static int32_t uses(const ggml_cgraph *g, const ggml_tensor *t)
+    {
+        if (!g->use_counts || !g->visited_hash_set.size)
+            return -1;
+        const size_t at = ggml_hash_find(&g->visited_hash_set, t);
+        return at == GGML_HASHSET_FULL || !ggml_bitset_get(g->visited_hash_set.used, at) ? 0 : g->use_counts[at];
+    }
+    const Planned *planned(const ggml_cgraph *g)
+    {
+        const size_t n = size_t(g->n_nodes);
+        const auto range = plan_index.equal_range(plan_key(g));
+        for (auto it = range.first; it != range.second; ++it) {
+            const Planned &e = *it->second;
+            if (e.nodes != n || memcmp(e.where.data(), g->nodes, n * sizeof(*g->nodes)))
+                continue;
+            // In the order they were found: a tensor that is not a node is
+            // named by one compared before it, so it is there to be read.
+            bool same = true;
+            for (size_t i = 0; same && i < e.where.size(); ++i)
+                same = !memcmp(e.where[i], &e.was[i], sizeof(ggml_tensor)) && uses(g, e.where[i]) == e.uses[i];
+            if (same) {
+                plans.splice(plans.end(), plans, it->second);
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+    void forget_plans()
+    {
+        plans.clear();
+        plan_index.clear();
+        planned_tensors = 0;
+    }
+    void remember(const ggml_cgraph *g, const std::vector<Step> &steps, const std::vector<size_t> &ends)
+    {
+        Planned e;
+        e.key = plan_key(g);
+        e.nodes = size_t(g->n_nodes);
+        e.where.assign(g->nodes, g->nodes + e.nodes);
+        std::unordered_set<const ggml_tensor *> known(e.where.begin(), e.where.end());
+        for (size_t i = 0; i < e.where.size(); ++i) {
+            const ggml_tensor *t = e.where[i];
+            for (const ggml_tensor *o : t->src)
+                if (o && known.insert(o).second)
+                    e.where.push_back(o);
+            if (t->view_src && known.insert(t->view_src).second)
+                e.where.push_back(t->view_src);
+        }
+        e.was.resize(e.where.size());
+        e.uses.resize(e.where.size());
+        for (size_t i = 0; i < e.where.size(); ++i) {
+            memcpy(&e.was[i], e.where[i], sizeof(ggml_tensor));
+            e.uses[i] = uses(g, e.where[i]);
+        }
+        e.steps = steps;
+        e.ends = ends;
+        while (!plans.empty() &&
+               (plans.size() >= max_plans || planned_tensors + e.where.size() > max_planned_tensors)) {
+            const auto range = plan_index.equal_range(plans.front().key);
+            for (auto it = range.first; it != range.second; ++it)
+                if (it->second == plans.begin()) {
+                    plan_index.erase(it);
+                    break;
+                }
+            planned_tensors -= plans.front().where.size();
+            plans.pop_front();
+        }
+        planned_tensors += e.where.size();
+        plans.push_back(std::move(e));
+        plan_index.emplace(plans.back().key, std::prev(plans.end()));
+    }
+
     // A server may plan a graph without ever encoding it. Observe the
     // successful recorder, shared by synchronous and queued execution.
     // Replays reuse those commands and must not produce new log lines.
@@ -160,6 +291,22 @@ struct Device {
             fprintf(stderr, "AGX_Q5 %s k=%u rows=%u cols=%u grid=%ux%u\n", name.c_str(), k, rows,
                     cols, args.groups[0], args.groups[1]);
         return ret;
+    }
+
+    void refused(const Step &step, size_t index) const
+    {
+        for (const auto &[name, kernel] : shaders)
+            if (&kernel == step.kernel) {
+                const auto *grid = step.args.groups;
+                unsigned bound = 0;
+                for (unsigned b = 0; b < BA_MAX_BINDINGS; ++b)
+                    if (step.args.buffers[b])
+                        bound |= 1u << b;
+                fprintf(stderr,
+                        "AGX failed to encode dispatch %zu (%s grid %u %u %u, "
+                        "mask 0x%x, bound 0x%x)\n",
+                        index, name.c_str(), grid[0], grid[1], grid[2], kernel.mask, bound);
+            }
     }
 
     ~Device()
@@ -221,11 +368,20 @@ struct Device {
     }
     bool invalidate()
     {
+        forget_plans();
         if (!drain())
             return false;
-        recording.clear();
         clear_slots();
         return true;
+    }
+    // Before a submission: waits, oldest first, until fewer than depth are
+    // in flight. Fences only: the saved streams of the commands still in
+    // flight stay where they are.
+    bool throttle(unsigned depth)
+    {
+        if (depth && (!cut() || ba_throttle(dev, depth)))
+            failed = true;
+        return !failed;
     }
 
     // Storage pressure can occur between the outgoing and incoming
@@ -267,7 +423,6 @@ struct Device {
     {
         if (failed || !count || count > max_steps || (!defer && !cut()))
             return false;
-        recording.clear();
         // For same-load comparisons, sample an optional local marker only
         // at idle boundaries. A change starts cold in the same allocation.
         if (!cache_marker.empty() && !pending && !nopen) {
@@ -304,7 +459,8 @@ struct Device {
                 return false;
             int rc = control ? ba_begin_control(dev, first) : ba_begin(dev, first);
             for (size_t i = 0; !rc && i < count; ++i)
-                rc = record(steps[i], control || i + 1 == count || !steps[i].no_barrier);
+                if ((rc = record(steps[i], control || i + 1 == count || !steps[i].no_barrier)))
+                    refused(steps[i], i);
             if (rc) {
                 if (cached && !control)
                     cache.release(first, count);
@@ -320,7 +476,9 @@ struct Device {
                 cache.remember(first, steps, count);
             }
         }
-        if (getenv("GGML_AGX_STATS"))
+        if (!control)
+            ++(replay ? replayed : recorded);
+        if (stats)
             fprintf(stderr, "AGX queued %s %zu dispatches at %zu\n", replay ? "replay" : "record", count,
                     first);
         if (timeline.file) {
@@ -2351,14 +2509,25 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
     };
     const u64 t_compute = timeline.file ? Timeline::now() : 0;
     const bool elide = be_enabled() && d->permits(BA_ELIDE_BARRIERS);
+    static const char *prefill_marker = getenv("GGML_AGX_PREFILL_MARKER");
+    static const bool id_stats = getenv("GGML_AGX_ID_STATS") != nullptr;
+    // A saved plan stands in for planning where nothing looks at the plan
+    // or at the planner itself.
+    const size_t nodes = size_t(ggml_graph_n_nodes(graph));
+    const bool keep = plan_cache && !isolate && !marker && !prefill_marker && !id_stats && !trace && nodes &&
+                      nodes <= Device::max_planned_nodes;
+    const Device::Planned *saved = keep ? d->planned(graph) : nullptr;
+    const bool plan = !saved || plan_cache == 2;
     Plan p;
     p.dev = d.get();
     p.allow_fusion = allow_fusions(d->dev);
-    p.steps.reserve(ggml_graph_n_nodes(graph));
     std::vector<BeFootprint> fps;
-    if (elide)
-        fps.reserve(ggml_graph_n_nodes(graph));
-    for (int j = 0; j < ggml_graph_n_nodes(graph); ++j) {
+    if (plan) {
+        p.steps.reserve(ggml_graph_n_nodes(graph));
+        if (elide)
+            fps.reserve(ggml_graph_n_nodes(graph));
+    }
+    for (int j = 0; plan && j < ggml_graph_n_nodes(graph); ++j) {
         auto t = ggml_graph_node(graph, j);
         if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_is_empty(t))
             continue;
@@ -2371,7 +2540,7 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
         if (elide)
             be_record_footprint(p, fps, graph, j_start, j, s_start, p.steps.size());
     }
-    if (p.steps.empty())
+    if (!saved && p.steps.empty())
         return GGML_STATUS_SUCCESS;
     // Optional separate diagnostic after intact requests on a resident
     // model. Keep the default cap unless explicitly profiling prefill.
@@ -2381,7 +2550,6 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
     // Separate diagnostic request only. For Qwen4 graph cuts within a
     // large prefill, the host reduction between successive subgraphs
     // already drains both ranks. Small verify and draft graphs stay intact.
-    static const char *prefill_marker = getenv("GGML_AGX_PREFILL_MARKER");
     if (stream->async && prefill_marker &&
         access(prefill_marker, F_OK) == 0) {
         std::vector<const char *> names;
@@ -2426,9 +2594,18 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
             return GGML_STATUS_SUCCESS;
         }
     }
-    if (stream->async && !profile) {
-        size_t first = 0;
-        while (first < p.steps.size()) {
+    if (!profile) {
+        // Synchronous and queued execution take the same road. Each command
+        // of the graph is looked up by content among the saved streams,
+        // recorded only if it is new, and submitted without waiting for the
+        // one before it. A synchronous backend waits once, at the end. So a
+        // graph that needs several commands is replayed like any other, and
+        // the GPU runs them back to back.
+        const size_t recorded = d->recorded, commands = d->recorded + d->replayed;
+        const unsigned depth = stream->defer || d->check ? 0 : queue_depth;
+        // Where each command ends, and which barriers within it can go.
+        std::vector<size_t> ends;
+        for (size_t first = 0; first < p.steps.size();) {
             size_t end = first, work = 0;
             while (end < p.steps.size() && end - first < max_steps) {
                 const auto &step = p.steps[end];
@@ -2439,16 +2616,42 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
             }
             if (elide)
                 be_apply_chunk(p.steps.data(), fps.data(), first, end);
-            if (!d->queue(p.steps.data() + first, end - first, false, stream->defer))
-                return GGML_STATUS_FAILED;
+            ends.push_back(end);
             first = end;
         }
+        if (saved && plan && (p.steps != saved->steps || ends != saved->ends))
+            GGML_ABORT("AGX saved plan differs from a new one (GGML_AGX_PLAN_CACHE=verify)");
+        if (keep && !saved)
+            d->remember(graph, p.steps, ends);
+        if (keep && stats)
+            fprintf(stderr, "AGX plan %s\n", saved ? "reused" : "made");
+        const std::vector<Step> &steps = saved ? saved->steps : p.steps;
+        const std::vector<size_t> &cuts = saved ? saved->ends : ends;
+        const auto queued = timing ? Clock::now() : Clock::time_point{};
+        const double prepare = timing ? elapsed(start) : 0;
+        bool ok = true;
+        size_t first = 0;
+        for (size_t i = 0; ok && i < cuts.size(); ++i) {
+            ok = d->throttle(depth) && d->queue(steps.data() + first, cuts[i] - first, false, stream->defer);
+            first = cuts[i];
+        }
+        // Whatever was submitted is waited for, also after a failure.
+        if (!stream->async && !d->drain())
+            ok = false;
+        if (!ok)
+            return GGML_STATUS_FAILED;
+        // As before for a synchronous graph: one line for the whole of it.
+        const char *how = d->recorded == recorded ? "replay" : "record";
+        if (stats && !stream->async)
+            fprintf(stderr, "AGX %s %zu dispatches\n", how, steps.size());
+        if (timing && !stream->async)
+            fprintf(stderr, "AGX_TIME %s %zu %zu %.3f %.3f %.3f\n", how, steps.size(),
+                    d->recorded + d->replayed - commands, prepare, elapsed(queued), elapsed(start));
         if (timeline.file)
-            timeline.add('C', t_compute, Timeline::now(), u32(ggml_graph_n_nodes(graph)), u32(p.steps.size()));
+            timeline.add('C', t_compute, Timeline::now(), u32(ggml_graph_n_nodes(graph)), u32(steps.size()));
         // GGML_AGX_ID_STATS=1: diagnostic, synchronizes after every graph. For each routed expert matmul of a
         // large batch, read the expert IDs back and report how full the 32-column tiles are (IDs per tile
         // slot actually multiplied). IDs whose memory a later node reused fail the range check and are skipped.
-        static const bool id_stats = getenv("GGML_AGX_ID_STATS") != nullptr;
         if (id_stats) {
             bool drained = false;
             for (int j = 0; j < ggml_graph_n_nodes(graph); ++j) {
@@ -2500,90 +2703,36 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
         }
         return GGML_STATUS_SUCCESS;
     }
+    // Profiling only from here: one kernel per command, each waited for, in
+    // slot 0. The saved streams go first, with everything that is in flight.
     if ((d->used || d->pending || d->nopen || !d->cache.empty()) && !d->invalidate())
         return GGML_STATUS_FAILED;
-    if (elide && !profile) {
-        size_t first_c = 0;
-        while (first_c < p.steps.size()) {
-            size_t end_c = first_c, work_c = 0;
-            while (end_c < p.steps.size() && end_c - first_c < max_steps) {
-                if (end_c > first_c && work_c + p.steps[end_c].work > command_budget)
-                    break;
-                work_c += p.steps[end_c].work;
-                end_c++;
-            }
-            be_apply_chunk(p.steps.data(), fps.data(), first_c, end_c);
-            first_c = end_c;
+    const double prepare = elapsed(start);
+    double submit = 0;
+    for (size_t i = 0; i < p.steps.size(); ++i) {
+        const Step &step = p.steps[i];
+        ba_reset(d->dev);
+        if (d->record(step)) {
+            d->refused(step, i);
+            return GGML_STATUS_FAILED;
         }
-    }
-    const bool replay = !profile && p.steps == d->recording;
-    double prepare = timing ? elapsed(start) : 0, submit = 0;
-    size_t launches = p.steps.size(), submissions = 0;
-    if (getenv("GGML_AGX_STATS"))
-        fprintf(stderr, "AGX %s %zu dispatches\n", replay ? "replay" : "record", p.steps.size());
-    size_t first = 0;
-    do {
-        size_t end = p.steps.size();
-        if (!replay) {
-            ba_reset(d->dev);
-            d->recording.clear();
-            size_t work = 0;
-            for (end = first; end < p.steps.size() && end - first < max_steps; end++) {
-                const Step &step = p.steps[end];
-                if (end > first && (profile || work + step.work > command_budget))
-                    break;
-                if (d->record(step, profile || !step.no_barrier)) {
-                    for (const auto &[name, kernel] : d->shaders)
-                        if (&kernel == step.kernel) {
-                            const auto *grid = step.args.groups;
-                            unsigned bound = 0;
-                            for (unsigned b = 0; b < BA_MAX_BINDINGS; ++b)
-                                if (step.args.buffers[b])
-                                    bound |= 1u << b;
-                            fprintf(stderr,
-                                    "AGX failed to encode dispatch %zu (%s grid %u %u %u, "
-                                    "mask 0x%x, bound 0x%x)\n",
-                                    end, name.c_str(), grid[0], grid[1], grid[2], kernel.mask, bound);
-                        }
-                    return GGML_STATUS_FAILED;
-                }
-                work += step.work;
-            }
-        }
-        auto before = timing ? Clock::now() : Clock::time_point{};
+        const auto before = Clock::now();
         if (ba_run(d->dev)) {
             d->pending = ba_busy(d->dev);
             d->failed = true;
             return GGML_STATUS_FAILED;
         }
-        if (timing) {
-            double us = elapsed(before);
-            submit += us;
-            ++submissions;
-            if (profile) {
-                const auto &step = p.steps[first];
-                for (const auto &entry : d->shaders)
-                    if (&entry.second == step.kernel) {
-                        fprintf(stderr, "AGX_SYNC %s %u %u %u %zu %.3f\n", entry.first.c_str(),
-                                step.args.groups[0], step.args.groups[1], step.args.groups[2], step.work,
-                                us);
-                        break;
-                    }
+        const double us = elapsed(before);
+        submit += us;
+        for (const auto &entry : d->shaders)
+            if (&entry.second == step.kernel) {
+                fprintf(stderr, "AGX_SYNC %s %u %u %u %zu %.3f\n", entry.first.c_str(), step.args.groups[0],
+                        step.args.groups[1], step.args.groups[2], step.work, us);
+                break;
             }
-        }
-        if (end == p.steps.size()) {
-            if (!profile && !replay && first == 0)
-                d->recording.swap(p.steps);
-            break;
-        }
-        first = end;
-    } while (true);
-    if (timing)
-        fprintf(stderr, "AGX_TIME %s %zu %zu %.3f %.3f %.3f\n",
-                profile  ? "isolated"
-                : replay ? "replay"
-                         : "record",
-                launches, submissions, prepare, submit, elapsed(start));
+    }
+    fprintf(stderr, "AGX_TIME isolated %zu %zu %.3f %.3f %.3f\n", p.steps.size(), p.steps.size(), prepare, submit,
+            elapsed(start));
     return GGML_STATUS_SUCCESS;
 }
 static void memory(ggml_backend_dev_t, size_t *available, size_t *total)

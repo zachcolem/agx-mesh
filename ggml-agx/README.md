@@ -139,6 +139,13 @@ fake transport and a mocked ggml backend to exercise both communicators
 without a render node. For sanitizers, run
 `./ggml/test_comm_direct.sh "$LLAMA" asan` or use `tsan` in place of `asan`.
 
+`./ggml/test_backend.sh "$LLAMA"`, also part of `make test`, runs `backend.cpp`
+and the real runtime for all four targets against a fake render node
+(`agx-runtime/tests/mock-drm.h`). It checks what the GPU is given when a graph
+of several commands repeats or changes, and that long prefill graphs are never
+waited for longer than the fence wait allows. It needs the DRM headers that
+`make -C agx-runtime fetch-uapi` downloads.
+
 ## License
 
 [MIT License](../LICENSE). The separately downloaded Mesa sources retain their own notices.

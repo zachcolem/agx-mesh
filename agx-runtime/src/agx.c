@@ -573,6 +573,11 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
     }
     struct drm_asahi_params_global p;
     ctx->data_bytes = data_bytes;
+    /* GGML_AGX_FENCE_WAIT_MS: how long a fence wait gives the command at the
+     * head of the queue. The default is the allowance the kernel's watchdog
+     * gives a compute command when the queue asks for none. */
+    const char *wait_ms = getenv("GGML_AGX_FENCE_WAIT_MS");
+    ctx->fence_wait_ms = wait_ms && atoi(wait_ms) > 0 ? (unsigned)atoi(wait_ms) : 2000;
     ctx->fd = identify(node, &p, purpose == COMPUTE_Q4);
     if (ctx->fd < 0)
         goto fail;
@@ -1388,6 +1393,7 @@ int agx_enqueue(struct agx *ctx, unsigned slot, size_t offset, size_t length)
         perror("ASAHI_SUBMIT");
         return -1;
     }
+    ctx->order[slot] = ++ctx->submitted;
     live_store(ctx, slot, LIVE_SUBMITTED);
     return 0;
 }
@@ -1445,6 +1451,7 @@ int agx_enqueue_many(struct agx *ctx, unsigned slot, const size_t *offsets,
         perror("ASAHI_SUBMIT");
         return -1;
     }
+    ctx->order[slot] = ++ctx->submitted;
     live_store(ctx, slot, LIVE_SUBMITTED);
     return 0;
 }
@@ -1517,12 +1524,12 @@ static int check_execution(struct agx *ctx, unsigned slot)
     return 0;
 }
 
-int agx_retire(struct agx *ctx, unsigned slot)
+/* Waits for the submission of one slot. The wait starts now and gives the
+ * command fence_wait_ms, which is right for the head of the queue only: a
+ * healthy command behind a queue of others has not even started when that
+ * time is up. Callers retire in submission order (retire_next). */
+static int retire_slot(struct agx *ctx, unsigned slot)
 {
-    if (slot >= AGX_FENCE_SLOTS)
-        return -1;
-    if (!ctx->live[slot])
-        return 0;
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now)) {
         perror("clock_gettime");
@@ -1530,7 +1537,7 @@ int agx_retire(struct agx *ctx, unsigned slot)
     }
     struct drm_syncobj_wait wait = {
         .handles = (uintptr_t)&ctx->fence[slot], .count_handles = 1,
-        .timeout_nsec = (now.tv_sec + 2) * 1000000000LL + now.tv_nsec,
+        .timeout_nsec = now.tv_sec * 1000000000LL + now.tv_nsec + ctx->fence_wait_ms * 1000000LL,
     };
     while (ioctl(ctx->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait)) {
         if (errno != EINTR) {
@@ -1545,12 +1552,56 @@ int agx_retire(struct agx *ctx, unsigned slot)
     return check_execution(ctx, slot);
 }
 
+/* The live slot submitted first among those submitted after `after`, or
+ * AGX_FENCE_SLOTS. */
+static unsigned retire_next(const struct agx *ctx, uint64_t after)
+{
+    unsigned next = AGX_FENCE_SLOTS;
+    for (unsigned slot = 0; slot < AGX_FENCE_SLOTS; ++slot)
+        if (ctx->live[slot] && ctx->order[slot] > after &&
+            (next == AGX_FENCE_SLOTS || ctx->order[slot] < ctx->order[next]))
+            next = slot;
+    return next;
+}
+
+int agx_retire(struct agx *ctx, unsigned slot)
+{
+    if (slot >= AGX_FENCE_SLOTS)
+        return -1;
+    while (ctx->live[slot]) {
+        /* A slot frozen in its first submission has no place in the order. */
+        const unsigned next = retire_next(ctx, 0);
+        if (retire_slot(ctx, next < AGX_FENCE_SLOTS ? next : slot))
+            return -1;
+    }
+    return 0;
+}
+
+int agx_retire_oldest(struct agx *ctx, unsigned max_live)
+{
+    for (;;) {
+        unsigned live = 0;
+        for (unsigned slot = 0; slot < AGX_FENCE_SLOTS; ++slot)
+            live += ctx->live[slot] != 0;
+        if (live < max_live || !live)
+            return 0;
+        const unsigned next = retire_next(ctx, 0);
+        if (next == AGX_FENCE_SLOTS || retire_slot(ctx, next))
+            return -1;
+    }
+}
+
+/* Every live slot gets one wait, also after a failed one: a slot whose wait
+ * failed stays live and is waited for again by the next drain. */
 int agx_drain(struct agx *ctx)
 {
     int rc = 0;
-    for (unsigned slot = 0; slot < AGX_FENCE_SLOTS; ++slot)
-        if (ctx->live[slot] && agx_retire(ctx, slot))
+    uint64_t after = 0;
+    for (unsigned slot; (slot = retire_next(ctx, after)) < AGX_FENCE_SLOTS;) {
+        after = ctx->order[slot];
+        if (retire_slot(ctx, slot))
             rc = -1;
+    }
     return rc;
 }
 

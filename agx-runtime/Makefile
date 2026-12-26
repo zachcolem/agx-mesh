@@ -75,10 +75,15 @@ $(builddir)/test-runtime-mock: tests/test-runtime.c $(builddir)/runtime.o
 $(builddir)/test-chips: tests/test-chips.c $(archive)
 	$(CC) $(compile_flags) -UNDEBUG -Isrc "$<" "$(archive)" -Wl,--wrap=ioctl $(LDFLAGS) -o "$@"
 
-check: check-headers $(builddir)/smoke $(builddir)/test-runtime-archive $(builddir)/test-chips
+# The real agx.c and runtime.c on a fake render node (tests/mock-drm.h), with a clock the test moves.
+$(builddir)/test-fence: tests/test-fence.c tests/mock-drm.h $(archive)
+	$(CC) $(compile_flags) -UNDEBUG -Isrc -Itests "$<" "$(archive)" -Wl,--wrap=ioctl -Wl,--wrap=open -Wl,--wrap=clock_gettime $(LDFLAGS) -o "$@"
+
+check: check-headers $(builddir)/smoke $(builddir)/test-runtime-archive $(builddir)/test-chips $(builddir)/test-fence
 	"$(builddir)/smoke"
 	"$(builddir)/test-runtime-archive"
 	"$(builddir)/test-chips"
+	"$(builddir)/test-fence"
 
 check-mock: $(builddir)/test-runtime-mock
 	"$(builddir)/test-runtime-mock"
@@ -92,6 +97,6 @@ check-native:
 	cmp "$(OUT)/native/native_m4.h" src/native_m4.h
 
 clean:
-	rm -f "$(archive)" $(objects) $(objects:.o=.d) "$(builddir)/config" "$(builddir)/config.tmp" "$(builddir)/smoke" "$(builddir)/test-runtime-archive" "$(builddir)/test-runtime-mock" "$(builddir)/test-chips"
+	rm -f "$(archive)" $(objects) $(objects:.o=.d) "$(builddir)/config" "$(builddir)/config.tmp" "$(builddir)/smoke" "$(builddir)/test-runtime-archive" "$(builddir)/test-runtime-mock" "$(builddir)/test-chips" "$(builddir)/test-fence"
 
 -include $(objects:.o=.d)

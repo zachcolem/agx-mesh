@@ -136,6 +136,19 @@ int agx_drain(struct agx *device)
         rc |= agx_retire(device, i);
     return rc;
 }
+int agx_retire_oldest(struct agx *device, unsigned max_live)
+{
+    for (unsigned i = 0; i < AGX_FENCE_SLOTS; ++i) {
+        unsigned live = 0;
+        for (unsigned j = 0; j < AGX_FENCE_SLOTS; ++j)
+            live += ctx.live[j] != 0;
+        if (live < max_live || !live)
+            return 0;
+        if (ctx.live[i] && agx_retire(device, i))
+            return -1;
+    }
+    return 0;
+}
 
 #ifndef BA_RETIRE_TEST
 void ba_mock_chip(uint32_t id)

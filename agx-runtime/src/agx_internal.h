@@ -40,6 +40,10 @@ struct agx {
     unsigned enabled_cores;
     uint32_t chip_id, gpu_generation, gpu_variant, num_clusters, num_cores_per_cluster;
     unsigned live[AGX_FENCE_SLOTS];
+    /* The queue runs its submissions in the order it got them, whatever
+     * their slots. order[slot] is the place of a live slot's submission. */
+    uint64_t order[AGX_FENCE_SLOTS], submitted;
+    unsigned fence_wait_ms;
     void *data;
     size_t data_bytes;
     unsigned max_commands; /* per submission, from the kernel */
@@ -61,8 +65,14 @@ void *agx_map_exportable(struct agx *ctx, uint64_t va, size_t bytes, uint32_t *h
 int agx_release_bo(struct agx *ctx, uint64_t va, size_t bytes, uint32_t handle);
 int agx_submit(struct agx *ctx, size_t offset, size_t length);
 /* Decoder streams alternate between two slots. Retire before overwriting
- * a stream, and drain both on token boundaries and failure. */
+ * a stream, and drain both on token boundaries and failure.
+ *
+ * Both wait oldest submission first, so that each wait only covers the
+ * command at the head of the queue: agx_retire retires every older live slot
+ * before the one it is asked for. agx_retire_oldest waits until fewer than
+ * max_live submissions are in flight. */
 int agx_retire(struct agx *ctx, unsigned slot);
+int agx_retire_oldest(struct agx *ctx, unsigned max_live);
 int agx_drain(struct agx *ctx);
 int agx_enqueue(struct agx *ctx, unsigned slot, size_t offset, size_t length);
 #define AGX_MAX_COMMANDS 32u

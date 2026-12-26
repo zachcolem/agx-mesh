@@ -372,6 +372,11 @@ int ba_drain(struct ba_device *dev)
     return agx_drain(dev->ctx);
 }
 
+int ba_throttle(struct ba_device *dev, unsigned max_live)
+{
+    return agx_retire_oldest(dev->ctx, max_live);
+}
+
 int ba_record_extra(struct ba_device *dev, const struct ba_kernel *k, const struct ba_args *a,
                     const struct ba_extra *extra, int keep_barrier)
 {
