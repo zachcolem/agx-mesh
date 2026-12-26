@@ -372,6 +372,7 @@ static void test_fake(void)
 
 int main(void)
 {
+    assert(!unsetenv("AGX_RENDER_NODE"));
     assert(!setenv("GGML_AGX_NO_STOP_GUARD", "1", 1) && !setenv("AGX_ALLOW_UNVALIDATED", "1", 1));
     assert(!unsetenv("GGML_AGX_FENCE_WAIT_MS") && !unsetenv("GGML_AGX_BARRIER") && !unsetenv("GGML_AGX_JOIN_CDM"));
     // The untested-chip warning of the G14X and G15S builds is not what this test is about.

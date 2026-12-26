@@ -6,6 +6,7 @@
 # runtime checkout, UAPI its DRM headers (default: AGX_RUNTIME/build/uapi).
 # TEST_TOKENS sets the length of a case. Builds in a fresh temporary directory.
 set -eu
+unset AGX_RENDER_NODE  # Always use the fake node.
 here=$(dirname "$(realpath "$0")")
 llama=$1 what=${2:-plain} filter=${3:-}
 : "${AGX_RUNTIME:?Set AGX_RUNTIME to the agx-runtime checkout}"

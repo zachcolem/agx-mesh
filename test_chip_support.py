@@ -86,7 +86,7 @@ class ChipSupport(unittest.TestCase):
              patch.object(report, "gpu_params", return_value=values), \
              patch.object(report, "build_check", return_value=("runner", "compiler")), \
              patch.object(subprocess, "run", side_effect=execute), \
-             patch.dict(os.environ, AGX_ALLOW_UNVALIDATED=allow), \
+             patch.dict(os.environ, AGX_ALLOW_UNVALIDATED=allow, AGX_RENDER_NODE="/dev/dri/renderD130"), \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             rc = report.self_check(path)
         self.assertNotIn("private", path.read_text())

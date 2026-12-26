@@ -30,6 +30,28 @@ int main(int argc, char **argv)
     return fclose(f) ? 1 : 0;
 }
 #else
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+
+// Deliberately differ from the number in the filename. sysfs follows st_rdev.
+int __real_stat(const char *, struct stat *);
+int __wrap_stat(const char *path, struct stat *st)
+{
+    if (strcmp(path, MOCK_NODE))
+        return __real_stat(path, st);
+    *st = (struct stat){ .st_mode = S_IFCHR, .st_rdev = makedev(226, 137) };
+    return 0;
+}
+
+FILE *__real_fopen(const char *, const char *);
+FILE *__wrap_fopen(const char *path, const char *mode)
+{
+    static char percent[] = "73\n";
+    if (!strcmp(path, "/sys/dev/char/226:137/device/gpu_mem_limit_pct"))
+        return fmemopen(percent, sizeof(percent), "r");
+    return __real_fopen(path, mode);
+}
+
 _Static_assert(sizeof(struct node_step) == sizeof(struct mock_step) &&
                    offsetof(struct node_step, args) == offsetof(struct mock_step, args),
                "node_step is mock_step");

@@ -6,6 +6,7 @@
 # TEST_TARGETS narrows the targets (default "BA_G13 BA_G14X BA_G15S BA_G16").
 # Builds in a fresh temporary directory.
 set -eu
+unset AGX_RENDER_NODE  # Always use the fake node.
 here=$(dirname "$(realpath "$0")")
 llama=$1
 : "${AGX_RUNTIME:?Set AGX_RUNTIME to the agx-runtime checkout}"
@@ -41,7 +42,7 @@ for target in ${TEST_TARGETS:-BA_G13 BA_G14X BA_G15S BA_G16}; do
     $cxx -DGGML_BACKEND_DL -DGGML_BACKEND_BUILD $chip -c "$here/backend.cpp" -o "$out/backend.o"
     $cxx -c "$here/test_backend.cpp" -o "$out/test.o"
     c++ "$out/test.o" "$out/backend.o" "$out/node.o" "$out/pack.o" "$out/runtime.o" "$out/agx.o" \
-        $wrap -Wl,--wrap=ba_record_ex \
+        $wrap -Wl,--wrap=ba_record_ex,--wrap=stat,--wrap=fopen \
         -L"$LLAMA_BUILD/bin" -lggml-base -Wl,-rpath,"$LLAMA_BUILD/bin" -pthread -o "$out/test-backend"
     echo "== $target: test_backend"
     TMPDIR="$out" "$out/test-backend"

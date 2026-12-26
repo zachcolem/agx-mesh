@@ -835,6 +835,21 @@ static int scenario(const std::string &name, const std::string &mode)
 #ifdef BA_G15S
     node_hal200(getenv("TEST_HAL200") != nullptr);
 #endif
+    if (name == "list") {
+        auto reg = ggml_backend_init();
+        const bool visible = mode == "visible";
+        assert(reg && reg->iface.get_device_count(reg) == size_t(visible));
+        assert(bool(reg->iface.get_device(reg, 0)) == visible);
+        assert(!reg->iface.get_device(reg, 1));
+        if (visible) {
+            auto dev = reg->iface.get_device(reg, 0);
+            size_t available, total;
+            dev->iface.get_memory(dev, &available, &total);
+            assert(total == size_t(sysconf(_SC_PHYS_PAGES)) * sysconf(_SC_PAGESIZE) * 73 / 100);
+        }
+        assert(!node_stats().submits);
+        return 0;
+    }
     const bool failing = name == "slow" || name == "hang" || name == "gpu_error";
     Rig r(failing || name == "prefill" ? max_layers : 16, name == "larger" ? atoi(getenv("TEST_CHAIN")) : 0);
     ggml_backend_t backend = mode == "async" ? r.async : r.sync;
@@ -939,6 +954,11 @@ static void run(const char *self, const char *name, const char *mode, std::vecto
 
 static void matrix(const char *self)
 {
+    run(self, "list", "hidden", {{"AGX_RENDER_NODE", "invalid"}}, "no render node");
+    run(self, "list", "visible", {}, "supported GPU without a submission");
+#if defined(BA_G14X) || defined(BA_G15S)
+    run(self, "list", "hidden", {{"AGX_ALLOW_UNVALIDATED", nullptr}}, "missing opt-in");
+#endif
 #ifdef BA_G13
     const std::vector<std::vector<Setting>> stores = {{}, {{"GGML_AGX_CACHE", "1"}}};
 #else

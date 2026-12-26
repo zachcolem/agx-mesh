@@ -3992,8 +3992,10 @@ static ggml_backend_reg_t registry()
     static ggml_backend_device dev{};
     reg.api_version = GGML_BACKEND_API_VERSION;
     reg.iface.get_name = [](ggml_backend_reg_t) { return "AGX"; };
-    reg.iface.get_device_count = [](ggml_backend_reg_t) { return size_t(1); };
-    reg.iface.get_device = [](ggml_backend_reg_t, size_t i) { return i ? nullptr : &dev; };
+    reg.iface.get_device_count = [](ggml_backend_reg_t) { return size_t(!render_node().empty()); };
+    reg.iface.get_device = [](ggml_backend_reg_t, size_t i) {
+        return i || render_node().empty() ? nullptr : &dev;
+    };
 #ifdef GGML_AGX_COMM
     reg.iface.get_proc_address = [](ggml_backend_reg_t, const char *name) {
         return ba_comm_get_proc_address(name);

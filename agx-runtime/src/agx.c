@@ -427,26 +427,14 @@ static int select_driver(const char *node, struct renderer *r)
     return fd;
 }
 
-int ba_probe(char *path, size_t size)
+static int identify(const char *node, struct drm_asahi_params_global *p, int q4, struct renderer *probe)
 {
-    struct renderer r;
-    int fd = select_driver(NULL, &r);
+    struct renderer local;
+    struct renderer *r = probe ? probe : &local;
+    int fd = select_driver(node, r);
     if (fd < 0)
         return -1;
-    close(fd);
-    if (!path || strlen(r.path) >= size)
-        return -1;
-    strcpy(path, r.path);
-    return 0;
-}
-
-static int identify(const char *node, struct drm_asahi_params_global *p, int q4)
-{
-    struct renderer r;
-    int fd = select_driver(node, &r);
-    if (fd < 0)
-        return -1;
-    const struct drm_version version = r.version;
+    const struct drm_version version = r->version;
     if (q4 && (version.version_major != 1 || version.version_minor != 0)) {
         fprintf(stderr, "Refusing Q4 submission: expected DRM 1.0, got %d.%d\n",
                 version.version_major, version.version_minor);
@@ -461,8 +449,10 @@ static int identify(const char *node, struct drm_asahi_params_global *p, int q4)
         perror("ASAHI_GET_PARAMS");
         goto fail;
     }
+    if (probe)
+        return fd;
     printf("driver=%s chip=0x%x gpu=G%u%c cores=%u usc=%u hal=%u page=%ld\n",
-           r.name, p->chip_id, p->gpu_generation, (char)p->gpu_variant, enabled_cores(p),
+           r->name, p->chip_id, p->gpu_generation, (char)p->gpu_variant, enabled_cores(p),
            p->usc_generation, p->gpu_hal_generation, sysconf(_SC_PAGESIZE));
     printf("drm_version=%d.%d.%d features=0x%016llx\n",
            version.version_major, version.version_minor, version.version_patchlevel,
@@ -482,7 +472,7 @@ fail:
 int agx_probe(const char *node)
 {
     struct drm_asahi_params_global p;
-    int fd = identify(node, &p, 0);
+    int fd = identify(node, &p, 0, NULL);
     if (fd < 0)
         return -1;
     char line[256];
@@ -645,6 +635,75 @@ struct arguments *agx_args(struct agx *ctx, enum kernel op)
 
 enum purpose { COMPUTE, MAP_TEST, COMPUTE_Q4 };
 
+static const struct chip *check_chip(const struct drm_asahi_params_global *p,
+                                     enum purpose purpose, size_t data_bytes)
+{
+    const struct chip *chip = find_chip(p);
+    if (!chip) {
+        const struct unsupported_chip_stub *stub = find_unsupported_stub(p);
+        if (stub) {
+            fprintf(stderr,
+                    "Refusing %s: unsupported GPU %s chip=0x%x G%u%c (%ux%u, usc=%u, hal=%u): %s\n",
+                    purpose == MAP_TEST ? "mapping" : "submission",
+                    stub->name, p->chip_id, p->gpu_generation, (char)p->gpu_variant,
+                    p->num_clusters_total, p->num_cores_per_cluster,
+                    p->usc_generation, p->gpu_hal_generation, stub->todo);
+        } else {
+            fprintf(stderr,
+                    "Refusing %s: unsupported GPU chip=0x%x G%u%c (%ux%u, usc=%u, hal=%u)\n",
+                    purpose == MAP_TEST ? "mapping" : "submission",
+                    p->chip_id, p->gpu_generation, (char)p->gpu_variant,
+                    p->num_clusters_total, p->num_cores_per_cluster,
+                    p->usc_generation, p->gpu_hal_generation);
+        }
+        return NULL;
+    }
+    const struct backend *b = chip->backend;
+    if (!compatible_abi(b, p))
+        return NULL;
+    if (chip->access == OPT_IN && !allow_unvalidated()) {
+        fprintf(stderr,
+                "Refusing %s on unvalidated GPU chip=0x%x G%u%c (%ux%u, usc=%u, hal=%u). "
+                "Set AGX_ALLOW_UNVALIDATED=1 to try it. Model kernels have never run on this chip, so compare output with a CPU run.\n",
+                purpose == MAP_TEST ? "mapping" : "submission",
+                p->chip_id, p->gpu_generation, (char)p->gpu_variant,
+                p->num_clusters_total, p->num_cores_per_cluster,
+                p->usc_generation, p->gpu_hal_generation);
+        return NULL;
+    }
+    if (!p->max_commands_per_submission || p->vm_start > b->usc_base ||
+        p->vm_kernel_min_size > KERNEL_WINDOW ||
+        p->vm_end < b->data_va + data_bytes + KERNEL_WINDOW) {
+        fprintf(stderr,
+                "Refusing %s: incompatible Aurora VM for GPU chip=0x%x G%u%c (%ux%u, usc=%u, hal=%u)\n",
+                purpose == MAP_TEST ? "mapping" : "submission",
+                p->chip_id, p->gpu_generation, (char)p->gpu_variant,
+                p->num_clusters_total, p->num_cores_per_cluster,
+                p->usc_generation, p->gpu_hal_generation);
+        return NULL;
+    }
+    return chip;
+}
+
+int ba_probe(char *path, size_t size)
+{
+    struct renderer r;
+    struct drm_asahi_params_global p;
+    int fd = identify(NULL, &p, 0, &r);
+    if (fd < 0)
+        return -1;
+    close(fd);
+    const struct chip *chip = check_chip(&p, COMPUTE, DATA_BYTES);
+    if (!chip || !path || strlen(r.path) >= size)
+        return -1;
+    if (chip->backend->magic != BA_MAGIC) {
+        fprintf(stderr, "AGX: %s needs a plugin built for %s.\n", chip->name, chip->target);
+        return -1;
+    }
+    strcpy(path, r.path);
+    return 0;
+}
+
 static struct agx *open_buffers(const char *node, enum purpose purpose,
                                 size_t data_bytes)
 {
@@ -662,58 +721,18 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
      * underneath this limit. */
     const char *wait_ms = getenv("GGML_AGX_FENCE_WAIT_MS");
     ctx->fence_wait_ms = wait_ms && atoi(wait_ms) > 0 ? (unsigned)atoi(wait_ms) : AGX_FENCE_WAIT_DEFAULT_MS;
-    ctx->fd = identify(node, &p, purpose == COMPUTE_Q4);
+    ctx->fd = identify(node, &p, purpose == COMPUTE_Q4, NULL);
     if (ctx->fd < 0)
         goto fail;
-    const struct chip *chip = find_chip(&p);
-    if (!chip) {
-        const struct unsupported_chip_stub *stub = find_unsupported_stub(&p);
-        if (stub) {
-            fprintf(stderr,
-                    "Refusing %s: unsupported GPU %s chip=0x%x G%u%c (%ux%u, usc=%u, hal=%u): %s\n",
-                    purpose == MAP_TEST ? "mapping" : "submission",
-                    stub->name, p.chip_id, p.gpu_generation, (char)p.gpu_variant,
-                    p.num_clusters_total, p.num_cores_per_cluster,
-                    p.usc_generation, p.gpu_hal_generation, stub->todo);
-        } else {
-            fprintf(stderr,
-                    "Refusing %s: unsupported GPU chip=0x%x G%u%c (%ux%u, usc=%u, hal=%u)\n",
-                    purpose == MAP_TEST ? "mapping" : "submission",
-                    p.chip_id, p.gpu_generation, (char)p.gpu_variant,
-                    p.num_clusters_total, p.num_cores_per_cluster,
-                    p.usc_generation, p.gpu_hal_generation);
-        }
+    const struct chip *chip = check_chip(&p, purpose, data_bytes);
+    if (!chip)
         goto fail;
-    }
     const struct backend *b = chip->backend;
-    if (!compatible_abi(b, &p))
-        goto fail;
     /* Both T6030 firmware families report HAL_LEGACY. Only the kernel
      * feature selects the launch, for startup checks and ggml alike. */
     if (b == &g15s && (p.features & DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH))
         b = &g15s_hal200;
     ctx->backend = b;
-    if (chip->access == OPT_IN && !allow_unvalidated()) {
-        fprintf(stderr,
-                "Refusing %s on unvalidated GPU chip=0x%x G%u%c (%ux%u, usc=%u, hal=%u). "
-                "Set AGX_ALLOW_UNVALIDATED=1 to try it. Model kernels have never run on this chip, so compare output with a CPU run.\n",
-                purpose == MAP_TEST ? "mapping" : "submission",
-                p.chip_id, p.gpu_generation, (char)p.gpu_variant,
-                p.num_clusters_total, p.num_cores_per_cluster,
-                p.usc_generation, p.gpu_hal_generation);
-        goto fail;
-    }
-    if (!p.max_commands_per_submission || p.vm_start > b->usc_base ||
-        p.vm_kernel_min_size > KERNEL_WINDOW ||
-        p.vm_end < b->data_va + data_bytes + KERNEL_WINDOW) {
-        fprintf(stderr,
-                "Refusing %s: incompatible Aurora VM for GPU chip=0x%x G%u%c (%ux%u, usc=%u, hal=%u)\n",
-                purpose == MAP_TEST ? "mapping" : "submission",
-                p.chip_id, p.gpu_generation, (char)p.gpu_variant,
-                p.num_clusters_total, p.num_cores_per_cluster,
-                p.usc_generation, p.gpu_hal_generation);
-        goto fail;
-    }
     ctx->chip_unvalidated = chip->access == OPT_IN;
     if (b->magic == g15s_magic)
         fprintf(stderr, "AGX G15S untested, %s compute launch (kernel feature bit 47 %s)\n",
