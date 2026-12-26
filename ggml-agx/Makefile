@@ -1,6 +1,6 @@
 AGX_RUNTIME ?= $(abspath ../agx-runtime)
 
-.PHONY: compiler test bench_mmr bench_dequant_gemm
+.PHONY: compiler test bench_mmr bench_attn_batch bench_dequant_gemm
 compiler:
 	./generate.sh compiler
 
@@ -10,6 +10,13 @@ bench_mmr:
 	mkdir -p build
 	c++ -std=c++17 -O3 -Wall -Wextra -Werror -ffp-contract=off -DBA_G13 -I"$(AGX_RUNTIME)/include" \
 		ggml/bench_mmr.cpp "$(AGX_RUNTIME)/build/g13s/libagx-runtime.a" -pthread -o build/bench_mmr
+
+# build/bench_attn_batch PACK checks and times attn128_batch* against baseline attn128 on G13S;
+# --dry-run and --emulate work offline without a GPU. Needs the g13s runtime archive.
+bench_attn_batch:
+	mkdir -p build
+	c++ -std=c++17 -O3 -Wall -Wextra -Werror -ffp-contract=off -DBA_G13 -I"$(AGX_RUNTIME)/include" \
+		ggml/bench_attn_batch.cpp "$(AGX_RUNTIME)/build/g13s/libagx-runtime.a" -pthread -o build/bench_attn_batch
 
 # build/bench_dequant_gemm PACK checks and times the dqg_* kernels (GGML_AGX_DEQUANT_GEMM) beside the
 # mmr_* kernels on an M1-family GPU, and says of every product whether GGML_AGX_DEQUANT_GEMM=1 takes
@@ -53,6 +60,17 @@ test:
 	echo "== test_mmr_dispatch GGML_AGX_DEQUANT_GEMM=all GGML_AGX_FAST_PREFILL=1,gu --other-chip"; \
 	GGML_AGX_DEQUANT_GEMM=all GGML_AGX_FAST_PREFILL=1,gu LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" \
 		"$$tmp/test-mmr-dispatch" --other-chip; \
+	c++ $$flags ggml/test_attn_batch.cpp -o "$$tmp/test-attn-batch"; \
+	"$$tmp/test-attn-batch"; \
+	c++ $$flags -DBA_G13 -ffunction-sections -Wl,--gc-sections -isystem "$(LLAMA)/ggml/include" \
+		-isystem "$(LLAMA)/ggml/src" -I"$(AGX_RUNTIME)/include" ggml/test_attn_batch_dispatch.cpp \
+		-L"$(LLAMA_BUILD)/bin" -lggml-base -o "$$tmp/test-attn-batch-dispatch"; \
+	for setting in "" 0 1 bn8 nosplit split 1,min=4; do \
+		echo "== test_attn_batch_dispatch GGML_AGX_ATTN_BATCH=$$setting"; \
+		GGML_AGX_ATTN_BATCH=$$setting LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" "$$tmp/test-attn-batch-dispatch"; \
+	done; \
+	echo "== test_attn_batch_dispatch GGML_AGX_ATTN_BATCH=1 --other-chip"; \
+	GGML_AGX_ATTN_BATCH=1 LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" "$$tmp/test-attn-batch-dispatch" --other-chip; \
 	c++ $$flags ggml/test_dqg.cpp -o "$$tmp/test-dqg"; \
 	"$$tmp/test-dqg"; \
 	c++ $$flags -DBA_G13 -ffunction-sections -Wl,--gc-sections -isystem "$(LLAMA)/ggml/include" \

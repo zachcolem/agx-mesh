@@ -1056,6 +1056,55 @@ static const dqg_plan::Options &dqg_cfg()
     }();
     return cfg;
 }
+// GGML_AGX_ATTN_BATCH=<option>[,<option>...] (off by default; needs a pack built with
+// GGML_AGX_ATTN_BATCH=1): G13S batched GQA head_dim=128 FlashAttention using register-fed
+// 8x8x8 FP32 matrix-unit ops (attn_batch.comp). Each 4-subgroup workgroup computes 8 queries
+// (flattened over GQA group x query tokens per KV head), sharing each KV read across all 8.
+//   1        enable (default BN=16: attn128_batch / split128_batch, min_n=2, split enabled)
+//   bn8      use the 104-half-register BN=8 kernels (attn128_batch8 / split128_batch8)
+//   bn16     use the BN=16 kernels (default)
+//   nosplit  disable split-KV merge
+//   split    always split when L >= 256 and scratch permits
+//   min=<n>  fewest query tokens taken (default 2, >= 1)
+struct AttnBatchCfg {
+    bool on = false, bn8 = false, allow_split = true, force_split = false;
+    u32 min_n = 2;
+};
+static const AttnBatchCfg &attn_batch_cfg()
+{
+    static const AttnBatchCfg cfg = [] {
+        AttnBatchCfg c;
+        const char *e = getenv("GGML_AGX_ATTN_BATCH");
+        if (!e || !*e || !strcmp(e, "0"))
+            return c;
+        c.on = true;
+        const std::string s(e);
+        for (size_t at = 0; at <= s.size();) {
+            const size_t end = std::min(s.find(',', at), s.size());
+            const std::string option = s.substr(at, end - at);
+            if (option == "bn8")
+                c.bn8 = true;
+            else if (option == "bn16")
+                c.bn8 = false;
+            else if (option == "nosplit") {
+                c.allow_split = false;
+                c.force_split = false;
+            } else if (option == "split") {
+                c.allow_split = true;
+                c.force_split = true;
+            } else if (option.rfind("min=", 0) == 0) {
+                c.min_n = u32(std::max(1, atoi(option.c_str() + 4)));
+            } else if (option != "1" && !option.empty()) {
+                fprintf(stderr, "[ggml-agx] GGML_AGX_ATTN_BATCH: unknown option '%s'\n", option.c_str());
+            }
+            at = end + 1;
+        }
+        return c;
+    }();
+    // On a chip that refuses the opt-in kernels the switch reads as unset.
+    static const AttnBatchCfg off;
+    return chip_refuses_experiments.load(std::memory_order_relaxed) ? off : cfg;
+}
 #endif
 
 struct Plan {
@@ -2105,6 +2154,55 @@ bool Plan::node(Tensor t)
         const size_t work = size_t(ggml_nelements(a)) * b->ne[1] * 4;
         const std::string width = std::to_string(k);
 #ifdef BA_G13
+        // Opt-in G13S batched GQA head_dim=128 FlashAttention (attn_batch.comp).
+        // Default OFF leaves every baseline plan byte-for-byte unchanged.
+        const AttnBatchCfg &ab = attn_batch_cfg();
+        if (dev && ab.on && k == 128 && n >= ab.min_n && b->ne[1] >= 1 && b->ne[2] > 0 &&
+            a->ne[2] >= b->ne[2] && a->ne[2] % b->ne[2] == 0 &&
+            ((args.buffers[0] | args.buffers[1] | args.buffers[2] | args.buffers[4]) % 16 == 0) &&
+            args.buffers[3] % 2 == 0) {
+            bool vec_ok = true;
+            for (Tensor x : {a, b, c})
+                for (int i = 1; i < GGML_MAX_DIMS; ++i)
+                    vec_ok = vec_ok && x->nb[i] % (4 * ggml_type_size(x->type)) == 0;
+            const char *main_k = ab.bn8 ? "attn128_batch8" : "attn128_batch";
+            const char *split_k = ab.bn8 ? "split128_batch8" : "split128_batch";
+            if (vec_ok && dev->shaders.count(main_k)) {
+                const u32 G = u32(a->ne[2] / b->ne[2]);
+                const u32 q_tiles = ceildiv(G * n, 8u);
+                const u32 base_wgs = u32(b->ne[2]) * q_tiles * u32(a->ne[3]);
+                const bool want_split = ab.allow_split && dev->shaders.count(split_k) &&
+                                        dev->shaders.count("merge128") && b->ne[1] >= 256 &&
+                                        (ab.force_split || base_wgs < 32 ||
+                                         (base_wgs < 64 && b->ne[1] >= 512) ||
+                                         (base_wgs < 128 && b->ne[1] >= 1024));
+                if (want_split) {
+                    const u32 target_wgs = b->ne[1] >= 1024 ? 128u : 64u;
+                    u32 parts = std::min({8u, ceildiv(target_wgs, base_wgs), u32(b->ne[1] / 128)});
+                    if (ab.force_split && parts < 2)
+                        parts = std::min(2u, u32(b->ne[1] / 128));
+                    const size_t per_part = ggml_nrows(a) * (k + 2) * sizeof(float);
+                    parts = std::min(parts, u32(BA_SCRATCH_BYTES / per_part));
+                    if (parts >= 2 && parts * per_part <= BA_SCRATCH_BYTES && ba_prepare_scratch(dev->dev) == 0) {
+                        const u32 orig_g0 = args.groups[0], orig_g1 = args.groups[1], orig_g2 = args.groups[2];
+                        *p = parts;
+                        args.buffers[5] = BA_SCRATCH_VA;
+                        args.groups[0] = u32(b->ne[2]);
+                        args.groups[1] = q_tiles;
+                        args.groups[2] = orig_g2 * parts;
+                        if (!emit(split_k, args, work))
+                            return false;
+                        args.groups[0] = orig_g0;
+                        args.groups[1] = orig_g1;
+                        args.groups[2] = orig_g2;
+                        return emit("merge128", args);
+                    }
+                }
+                args.groups[0] = u32(b->ne[2]);
+                args.groups[1] = q_tiles;
+                return emit(main_k, args, work);
+            }
+        }
         // solo3_attn.comp reads the query, keys, values and masks as vectors of
         // four and folds four keys per step: every stride and the key count
         // must be a multiple of four elements. One decode token only.

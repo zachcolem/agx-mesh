@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT
+// G13S batched GQA head_dim=128 FlashAttention using register-fed 8x8x8 FP32 matrix-unit ops
+// (simd_matrix_fmadd32).
+//
+// Each workgroup has 4 subgroups (128 threads) and computes 8 queries (flattened over GQA group x
+// query tokens for one KV head, so each KV read is shared across all 8 queries in the workgroup).
+// Head dimension 128 is split across the 4 subgroups (32 dims/subgroup), keeping both Q (8x32)
+// and O (8x32) permanently in registers with zero KV shared-memory staging and only one barrier
+// per BN keys (double-buffered partial-score reduction across the 4 subgroups).
+//
+//   BN     8  (NBLK=1, 104 half-regs, 2112 B shared, scratch 0)
+//         16  (NBLK=2, 120..128 half-regs, 4160 B shared, scratch 0)
+//   SPLIT  write (row * parts + part) * 130 partials compatible with merge128 / merge128_g
+//   GATE   multiply normalized output by sigmoid(gate) on binding 6
+//
+// Requires 16-byte aligned Q/K/V/D (and Partial/Gate when enabled), 2-byte aligned M,
+// head_dim == 128, Q strides % 4 floats, K/V strides % 4 halfs, qn.z % kn.z == 0, kn.y >= 1.
+//
+// The kernel body lives in attn_batch_body.glsl, compiled both by glslc and as C++ by the
+// 128-lane CPU emulator (attn_batch_emu.h).
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#ifndef BN
+#define BN 16
+#endif
+#define NBLK (BN / 8)
+#if BN == 16
+#define BN_SHIFT 4u
+#elif BN == 8
+#define BN_SHIFT 3u
+#else
+#error unsupported BN
+#endif
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform Args {
+    uvec4 qn, qs, kn, ks, vs, mn;
+    float scale;
+    uint masked, parts;
+};
+
+layout(binding = 0) readonly buffer Q { vec4 q[]; };
+layout(binding = 1) readonly buffer K { f16vec4 k[]; };
+layout(binding = 2) readonly buffer V { uvec2 v[]; };
+layout(binding = 3) readonly buffer M { float16_t mask[]; };
+layout(binding = 4) writeonly buffer D { vec4 d[]; };
+#ifdef SPLIT
+layout(binding = 5) writeonly buffer Partial { float temp[]; };
+#endif
+#ifdef GATE
+layout(binding = 6) readonly buffer Gate { vec4 gate[]; };
+#endif
+
+// Double-buffered S partial sums across 4 subgroups -> 1 barrier per BN keys.
+shared float sh_s[2][NBLK][256];
+shared uint sh_out[8];
+shared uint sh_rng[8];
+
+#define UNI uint
+#define UNIF float
+#define LID gl_LocalInvocationID.x
+#define WG_X gl_WorkGroupID.x
+#define WG_Y gl_WorkGroupID.y
+#define WG_Z gl_WorkGroupID.z
+#define CMA coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define CMB coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define CMC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define SEL(cond, a, b) ((cond) ? (a) : (b))
+#define F16(x) float16_t(x)
+#define TO_F32(x) float(x)
+#define TO_VEC4(x) vec4(x)
+#ifdef GATE
+vec4 gated_mul(vec4 y, vec4 v) {
+    precise vec4 g = 1.0 / (1.0 + exp(-v));
+    return y * g;
+}
+#define GATED_MUL(y, v) gated_mul(y, v)
+#endif
+#define STORE_SH_OUT(cond, idx, val) if (cond) sh_out[idx] = val
+#define STORE_SH_RNG(cond, idx, val) if (cond) sh_rng[idx] = val
+#define STORE_SH_S(buf, nb, idx, val) sh_s[buf][nb][idx] = val
+#define LOAD_SH_S(buf, nb, idx) sh_s[buf][nb][idx]
+#define STORE_D(cond, idx, val) if (cond) d[idx] = val
+#define STORE_TEMP(cond, idx, val) if (cond) temp[idx] = val
+#define BALLOT_X(cond) subgroupBallot(cond).x
+#define WG_BARRIER() barrier()
+
+#include "attn_batch_body.glsl"

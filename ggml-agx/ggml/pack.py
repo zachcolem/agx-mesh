@@ -47,7 +47,7 @@ def build(root, out, compiler):
         spv = root / "tmp.spv"
         subprocess.run(["glslc", "--target-env=vulkan1.2", "-O", *("-D"+d for d in defs.split()),
                         str(root / filename), "-o", str(spv)], check=True)
-        flags = [] if name.startswith(("mv_", "tile_", "id_", "paired256", "mmr_", "dqg_")) else ["--views"]
+        flags = [] if name.startswith(("mv_", "tile_", "id_", "paired256", "mmr_", "attn128_batch", "split128_batch", "dqg_")) else ["--views"]
         if name in ("ffn_gate_up_glu_q4k", "ffn_gate_up_glu_q4k_r4"):
             flags = []
         # Doorbells must be coherent words. Generic half-aligned views
@@ -849,6 +849,17 @@ layout(binding = 7) """ + gdn[last:]
                     (40, 1, 1, 1), (40, 2, 1, 1), (40, 1, 2, 1)):
                 add(f"mmr_{ {4: 'q4k', 8: 'q8', 40: 'q40'}[fmt]}_f32_{'gate_up_glu_' if gu else ''}{8 * mr}x{8 * mc}",
                     "mmr.comp", f"FMT={fmt} MR={mr} MC={mc} PREC=0" + (" GU=1" if gu else ""))
+        # Batched GQA head_dim=128 FlashAttention using register-fed 8x8x8 FP32 matrix-unit ops
+        # (GGML_AGX_ATTN_BATCH=1 at runtime). Appended last so earlier packs stay an exact prefix.
+        if os.environ.get("GGML_AGX_ATTN_BATCH") == "1":
+            for filename in ("attn_batch.comp", "attn_batch_body.glsl"):
+                shutil.copyfile(Path(__file__).with_name(filename), root / filename)
+            add("attn128_batch", "attn_batch.comp", "BN=16")
+            add("split128_batch", "attn_batch.comp", "BN=16 SPLIT=1")
+            add("attn128_batch_g", "attn_batch.comp", "BN=16 GATE=1")
+            add("attn128_batch8", "attn_batch.comp", "BN=8")
+            add("split128_batch8", "attn_batch.comp", "BN=8 SPLIT=1")
+            add("attn128_batch8_g", "attn_batch.comp", "BN=8 GATE=1")
 
     # Decode-once dense matmul for wide batches: the weights of a 256-wide block become FP16 once and
     # a dense FP16 loop multiplies them with every column (dqg.comp). GGML_AGX_DEQUANT_GEMM selects
