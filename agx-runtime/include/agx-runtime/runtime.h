@@ -10,6 +10,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+// Query the render node without creating a GPU VM or submitting work.
+int ba_probe(char *path, size_t size);
 struct ba_device;
 struct ba_device *ba_open(unsigned code_bytes, unsigned capacity);
 int ba_drm_fd(const struct ba_device *dev);

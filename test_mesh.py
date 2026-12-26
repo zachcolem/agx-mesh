@@ -29,7 +29,7 @@ class Commands(unittest.TestCase):
         dt = patch.object(mesh, "DT_COMPAT", self.compat)
         dt.start()
         self.addCleanup(dt.stop)
-        render = patch.object(mesh, "RENDER", self.compat.parent / "render")
+        render = patch.object(mesh, "DRI", self.compat.parent / "render")
         render.start()
         self.addCleanup(render.stop)
         cpu_root = patch.object(mesh, "CPU_ROOT", self.compat.parent / "cpu")
@@ -277,13 +277,13 @@ class Commands(unittest.TestCase):
             launcher = """
 import os, sys, mesh
 from pathlib import Path
-mesh.preflight = lambda args: None
+mesh.preflight = lambda args: Path("/dev/dri/renderD130")
 mesh.detect_chip = lambda: mesh.CHIPS["t6000"]
 mesh.PLUGIN = Path("/nonexistent/libggml-agx.so")
 original_plan = mesh.plan
 def stub(args):
     settings, _ = original_plan(args)
-    code = "import os,sys; print(os.environ['GGML_AGX_COMM_STATS'], os.environ['GGML_AGX_TIMELINE'], file=sys.stderr)"
+    code = "import os,sys; print(os.environ['AGX_RENDER_NODE'], os.environ['GGML_AGX_COMM_STATS'], os.environ['GGML_AGX_TIMELINE'], file=sys.stderr)"
     return settings, [sys.executable, '-c', code]
 mesh.plan = stub
 mesh.main()
@@ -300,10 +300,24 @@ mesh.main()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(trace.stat().st_mode & 0o077, 0)
             log = trace / "worker.log"
-            expected = f"2 {trace.resolve() / 'timeline.txt'}"
+            expected = f"/dev/dri/renderD130 2 {trace.resolve() / 'timeline.txt'}"
             self.assertEqual(log.read_text().strip(), expected)
             self.assertNotEqual(run().returncode, 0)
             self.assertEqual(log.read_text().strip(), expected)
+
+    def test_runtime_selects_render_node(self):
+        def probe(path, size):
+            self.assertGreaterEqual(size, 64)
+            path.value = b"/dev/dri/renderD130"
+            return 0
+
+        with patch.object(mesh.ctypes, "CDLL") as library:
+            library.return_value.ba_probe.side_effect = probe
+            self.assertEqual(mesh.render_node(mesh.PLUGIN), Path("/dev/dri/renderD130"))
+            library.return_value.ba_probe.side_effect = None
+            library.return_value.ba_probe.return_value = -1
+            with self.assertRaisesRegex(SystemExit, "AGX_RENDER_NODE"):
+                mesh.render_node(mesh.PLUGIN)
 
     def test_gpu_lock(self):
         with tempfile.TemporaryDirectory() as d:

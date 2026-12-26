@@ -49,7 +49,7 @@ class Profiles(unittest.TestCase):
         dt = patch.object(mesh, "DT_COMPAT", Path(tmp.name) / "missing")
         dt.start()
         self.addCleanup(dt.stop)
-        render = patch.object(mesh, "RENDER", Path(tmp.name) / "render")
+        render = patch.object(mesh, "DRI", Path(tmp.name) / "render")
         render.start()
         self.addCleanup(render.stop)
 

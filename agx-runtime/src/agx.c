@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include "agx.h"
+#include "agx-runtime/runtime.h"
 #include "native.h"
 #include "native_g14x.h"
 #include "native_g15s.h"
 #include "native_m4.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -348,23 +350,103 @@ static unsigned enabled_cores(const struct drm_asahi_params_global *p)
 }
 
 /* Check the DRM driver before sending any driver-specific ioctl. */
-static int identify(const char *node, struct drm_asahi_params_global *p, int q4)
+struct renderer {
+    char path[64], name[32];
+    struct drm_version version;
+};
+
+static int open_driver(const char *node, struct renderer *r, int verbose)
 {
     int fd = open(node, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
-        perror(node);
+        if (verbose)
+            perror(node);
         return -1;
     }
-    char name[32] = {0};
-    struct drm_version version = { .name = name, .name_len = sizeof(name) - 1 };
-    if (ioctl(fd, DRM_IOCTL_VERSION, &version)) {
-        perror("DRM_IOCTL_VERSION");
-        goto fail;
+    memset(r->name, 0, sizeof(r->name));
+    r->version = (struct drm_version){ .name = r->name, .name_len = sizeof(r->name) - 1 };
+    if (ioctl(fd, DRM_IOCTL_VERSION, &r->version)) {
+        if (verbose)
+            perror("DRM_IOCTL_VERSION");
+    } else if (!strcmp(r->name, "aurora") || !strcmp(r->name, "asahi")) {
+        return fd;
+    } else if (verbose) {
+        fprintf(stderr, "%s: unsupported DRM driver '%s'\n", node, r->name);
     }
-    if (strcmp(name, "aurora") && strcmp(name, "asahi")) {
-        fprintf(stderr, "%s: unsupported DRM driver '%s'\n", node, name);
-        goto fail;
+    close(fd);
+    return -1;
+}
+
+#define DRI "/dev/dri/"
+#define FIRST_NODE DRI "renderD128"
+
+static int render_name(const char *name)
+{
+    if (strncmp(name, "renderD", 7) || !name[7])
+        return 0;
+    const char *digits = name + 7;
+    return strspn(digits, "0123456789") == strlen(digits);
+}
+
+static int select_driver(const char *node, struct renderer *r)
+{
+    char *selected = r->path;
+    // Explicit low-level callers supply their own path. The public override
+    // names exactly one render node and never falls back to another device.
+    if (node)
+        return open_driver(node, r, 1);
+    const char *override = getenv("AGX_RENDER_NODE");
+    if (override) {
+        if (strncmp(override, DRI, sizeof(DRI) - 1) || !render_name(override + sizeof(DRI) - 1) ||
+            strlen(override) >= sizeof(r->path)) {
+            fprintf(stderr, "AGX_RENDER_NODE must name a /dev/dri/renderD* device\n");
+            return -1;
+        }
+        strcpy(selected, override);
+        return open_driver(selected, r, 1);
     }
+    strcpy(selected, FIRST_NODE);
+    int fd = open_driver(selected, r, 0);
+    if (fd >= 0)
+        return fd;
+    struct dirent **entries = NULL;
+    int count = scandir("/dev/dri", &entries, NULL, versionsort);
+    for (int i = 0; i < count; ++i) {
+        const char *name = entries[i]->d_name;
+        if (fd < 0 && render_name(name) && strlen(name) + sizeof(DRI) <= sizeof(r->path) &&
+            strcmp(name, "renderD128")) {
+            strcpy(selected, DRI);
+            strcat(selected, name);
+            fd = open_driver(selected, r, 0);
+        }
+        free(entries[i]);
+    }
+    free(entries);
+    if (fd < 0)
+        fprintf(stderr, "AGX: no accessible aurora or asahi render node in /dev/dri. Check the driver and render group.\n");
+    return fd;
+}
+
+int ba_probe(char *path, size_t size)
+{
+    struct renderer r;
+    int fd = select_driver(NULL, &r);
+    if (fd < 0)
+        return -1;
+    close(fd);
+    if (!path || strlen(r.path) >= size)
+        return -1;
+    strcpy(path, r.path);
+    return 0;
+}
+
+static int identify(const char *node, struct drm_asahi_params_global *p, int q4)
+{
+    struct renderer r;
+    int fd = select_driver(node, &r);
+    if (fd < 0)
+        return -1;
+    const struct drm_version version = r.version;
     if (q4 && (version.version_major != 1 || version.version_minor != 0)) {
         fprintf(stderr, "Refusing Q4 submission: expected DRM 1.0, got %d.%d\n",
                 version.version_major, version.version_minor);
@@ -380,7 +462,7 @@ static int identify(const char *node, struct drm_asahi_params_global *p, int q4)
         goto fail;
     }
     printf("driver=%s chip=0x%x gpu=G%u%c cores=%u usc=%u hal=%u page=%ld\n",
-           name, p->chip_id, p->gpu_generation, (char)p->gpu_variant, enabled_cores(p),
+           r.name, p->chip_id, p->gpu_generation, (char)p->gpu_variant, enabled_cores(p),
            p->usc_generation, p->gpu_hal_generation, sysconf(_SC_PAGESIZE));
     printf("drm_version=%d.%d.%d features=0x%016llx\n",
            version.version_major, version.version_minor, version.version_patchlevel,

@@ -73,6 +73,7 @@ class ChipSupport(unittest.TestCase):
 
         def execute(cmd, **kw):
             if cmd[0] == "runner":
+                self.assertEqual(kw["env"]["AGX_RENDER_NODE"], "/dev/dri/renderD130")
                 calls.append(cmd)
                 if fail:
                     raise OSError("private diagnostics")
@@ -80,6 +81,8 @@ class ChipSupport(unittest.TestCase):
 
         with patch.object(Path, "home", return_value=self.root), \
              patch.object(Path, "resolve", return_value=Path("aurora")), \
+             patch.object(report, "render_nodes", return_value=[Path("/dev/dri/renderD130")]), \
+             patch.object(os, "access", return_value=True), \
              patch.object(report, "gpu_params", return_value=values), \
              patch.object(report, "build_check", return_value=("runner", "compiler")), \
              patch.object(subprocess, "run", side_effect=execute), \

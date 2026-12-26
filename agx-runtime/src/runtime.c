@@ -144,7 +144,7 @@ struct ba_device *ba_open(unsigned code_bytes, unsigned capacity)
     struct ba_device *dev = calloc(1, sizeof(*dev));
     if (!dev)
         return NULL;
-    dev->ctx = agx_open("/dev/dri/renderD128");
+    dev->ctx = agx_open(NULL);
     if (!dev->ctx)
         goto fail;
     if (dev->ctx->backend->magic != BA_MAGIC) {

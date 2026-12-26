@@ -27,9 +27,16 @@ static unsigned wide_maps;
 static unsigned submits, scratches, releases;
 static size_t submitted_bytes;
 
+int ba_probe(char *path, size_t size)
+{
+    assert(size >= sizeof("/dev/dri/renderD128"));
+    strcpy(path, "/dev/dri/renderD128");
+    return 0;
+}
+
 struct agx *agx_open(const char *node)
 {
-    assert(!strcmp(node, "/dev/dri/renderD128"));
+    assert(!node);
     return &ctx;
 }
 void agx_close(struct agx *device)

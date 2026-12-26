@@ -276,7 +276,9 @@ static void verify_m4_helper_page(int expect_fill_returns)
 
 int main(void)
 {
-    char path[] = "/tmp/agx-chip-test-XXXXXX";
+    const char *tmp = getenv("TMPDIR");
+    char *path;
+    assert(asprintf(&path, "%s/agx-chip-test-XXXXXX", tmp && *tmp ? tmp : "/tmp") > 0);
     int fd = mkstemp(path);
     assert(fd >= 0);
     assert(ftruncate(fd, 1 << 20) == 0);
@@ -463,6 +465,7 @@ int main(void)
     }
 
     unlink(path);
+    free(path);
     puts("PASS chip gating, AGX_ALLOW_UNVALIDATED opt-in, M4 Max helper page and GPU-vs-CPU self-check");
     return 0;
 }

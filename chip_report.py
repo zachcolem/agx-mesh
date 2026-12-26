@@ -25,12 +25,25 @@ def read(path):
         return ""
 
 
+def render_nodes():
+    # The inventory also works as a standalone download, before any build.
+    nodes = [p for p in Path("/dev/dri").glob("renderD*") if p.name[7:].isdigit()]
+    return sorted(nodes, key=lambda p: (p.name != "renderD128", int(p.name[7:])))
+
+
 def gpu_params(node):
     reply = bytearray(b"\xff" * PARAMS.size)
     pinned = (ctypes.c_char * len(reply)).from_buffer(reply)
     request = struct.pack("=IIQQ", 0, 0, ctypes.addressof(pinned), len(reply))
     fd = os.open(node, os.O_RDWR | os.O_CLOEXEC)
     try:
+        # Check the opened file too, before issuing the private ioctl.
+        version = struct.Struct("@iiiNPNPNP")
+        name = ctypes.create_string_buffer(32)
+        arg = version.pack(0, 0, 0, len(name) - 1, ctypes.addressof(name), 0, 0, 0, 0)
+        fcntl.ioctl(fd, 3 << 30 | version.size << 16 | ord("d") << 8, arg)
+        if name.value not in (b"aurora", b"asahi"):
+            raise OSError("Unsupported DRM driver")
         fcntl.ioctl(fd, GET_PARAMS, request)
     finally:
         os.close(fd)
@@ -40,7 +53,7 @@ def gpu_params(node):
 
 def report_gpu():
     found = False
-    for node in sorted(Path("/dev/dri").glob("renderD*")):
+    for node in render_nodes():
         device = Path("/sys/class/drm") / node.name / "device"
         driver = (device / "driver").resolve().name
         if driver not in ("aurora", "asahi"):
@@ -126,7 +139,7 @@ def build_check(target, directory, compiler=None):
     return exe, compiler
 
 
-def run_checks(report, chip, directory, compiler=None):
+def run_checks(report, chip, directory, compiler=None, node=None):
     from chip_caps import REPORT_OPS
     exe, compiler = build_check(chip.target, directory, compiler)
     compiled = {}
@@ -144,7 +157,7 @@ def run_checks(report, chip, directory, compiler=None):
             report.setdefault("kernel_sha256", {})[f"{REPORT_OPS[op]}-{lanes}"] = hashlib.sha256(blob.read_bytes()).hexdigest()
             compiled[key] = blob
         subprocess.run([exe, chip.soc[1:], str(op), str(lanes), str(budget), str(step), compiled[key]],
-                       check=True, timeout=120)
+                       check=True, timeout=120, env=dict(os.environ, AGX_RENDER_NODE=str(node)) if node else None)
 
     for op, name in enumerate(REPORT_OPS):
         report["stage"] = name
@@ -166,12 +179,17 @@ def self_check(path, compiler=None):
     from chip_caps import CHIPS
     report = dict(schema=1, result="fail", stage="identify", passed=[], trials={})
     try:
-        # ba_open selects this same node. Check the driver before a private ioctl.
-        driver = Path("/sys/class/drm/renderD128/device/driver").resolve().name
-        if driver not in ("asahi", "aurora"):
-            raise ValueError("No supported GPU driver on renderD128")
+        override = os.getenv("AGX_RENDER_NODE")
+        for node in render_nodes():
+            if override is not None and str(node) != override:
+                continue
+            driver = (Path("/sys/class/drm") / node.name / "device/driver").resolve().name
+            if driver in ("asahi", "aurora") and os.access(node, os.R_OK | os.W_OK):
+                break
+        else:
+            raise ValueError("No accessible Apple GPU render node. Check AGX_RENDER_NODE and permissions.")
         report["driver"] = driver
-        report.update(gpu_facts(gpu_params("/dev/dri/renderD128")))
+        report.update(gpu_facts(gpu_params(node)))
         chip = CHIPS.get(report["soc"])
         if (not chip or chip.generation != report["generation"] or ord(chip.variant) != report["variant"]
                 or report["dies"] != 1 or (chip.clusters and chip.clusters != report["clusters"])):
@@ -186,7 +204,7 @@ def self_check(path, compiler=None):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             report["stage"] = "build"
             with tempfile.TemporaryDirectory() as tmp:
-                run_checks(report, chip, Path(tmp), compiler)
+                run_checks(report, chip, Path(tmp), compiler, node)
         finally:
             os.close(fd)
         report.update(result="pass", stage="complete")

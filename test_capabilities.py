@@ -21,7 +21,7 @@ class Capabilities(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.compat = Path(tmp.name) / "compatible"
         for change in (patch.object(mesh, "DT_COMPAT", self.compat),
-                       patch.object(mesh, "RENDER", self.compat.parent / "render"),
+                       patch.object(mesh, "DRI", self.compat.parent / "render"),
                        patch.dict(os.environ)):
             change.start()
             self.addCleanup(change.stop)
@@ -47,7 +47,8 @@ class Capabilities(unittest.TestCase):
             cmd, err = self.launch("probe", "--dry-run", "--target", target)
             self.assertIn("offline --target preview", err)
             self.assertIn(f"/{target}/libggml-agx.so", cmd)
-        mesh.RENDER.touch()
+        mesh.DRI.mkdir()
+        (mesh.DRI / "renderD130").touch()
         with patch.object(mesh.platform, "machine", return_value="aarch64"):
             self.launch("probe", "--dry-run", "--target", "g13s", error="cannot detect")
 

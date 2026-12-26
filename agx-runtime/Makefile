@@ -79,7 +79,11 @@ $(builddir)/test-chips: tests/test-chips.c $(archive)
 $(builddir)/test-fence: tests/test-fence.c tests/mock-drm.h $(archive)
 	$(CC) $(compile_flags) -UNDEBUG -Isrc -Itests "$<" "$(archive)" -Wl,--wrap=ioctl -Wl,--wrap=open -Wl,--wrap=clock_gettime $(LDFLAGS) -o "$@"
 
-check: check-headers $(builddir)/smoke $(builddir)/test-runtime-archive $(builddir)/test-chips $(builddir)/test-fence
+$(builddir)/test-render: tests/test-render.c tests/mock-drm.h $(archive)
+	$(CC) $(compile_flags) -UNDEBUG -Isrc -Itests "$<" "$(archive)" -Wl,--wrap=ioctl,--wrap=open,--wrap=clock_gettime,--wrap=scandir $(LDFLAGS) -o "$@"
+
+check: $(builddir)/test-render check-headers $(builddir)/smoke $(builddir)/test-runtime-archive $(builddir)/test-chips $(builddir)/test-fence
+	"$(builddir)/test-render"
 	"$(builddir)/smoke"
 	"$(builddir)/test-runtime-archive"
 	"$(builddir)/test-chips"
@@ -97,6 +101,6 @@ check-native:
 	cmp "$(OUT)/native/native_m4.h" src/native_m4.h
 
 clean:
-	rm -f "$(archive)" $(objects) $(objects:.o=.d) "$(builddir)/config" "$(builddir)/config.tmp" "$(builddir)/smoke" "$(builddir)/test-runtime-archive" "$(builddir)/test-runtime-mock" "$(builddir)/test-chips" "$(builddir)/test-fence"
+	rm -f "$(archive)" $(objects) $(objects:.o=.d) "$(builddir)/config" "$(builddir)/config.tmp" "$(builddir)/smoke" "$(builddir)/test-runtime-archive" "$(builddir)/test-runtime-mock" "$(builddir)/test-chips" "$(builddir)/test-fence" "$(builddir)/test-render"
 
 -include $(objects:.o=.d)

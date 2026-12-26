@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Start one foreground process on a Linux Apple Silicon Mac. No SSH or host changes."""
 import argparse
+import ctypes
 import hashlib
 import ipaddress
 import json
@@ -19,7 +20,7 @@ import gguf_meta
 BUILD = Path(__file__).resolve().parent / "build"
 BIN = BUILD / "llama" / "bin"
 PLUGIN = BUILD / "g13s" / "libggml-agx.so"
-RENDER = Path("/dev/dri/renderD128")
+DRI = Path("/dev/dri")
 CPU_ROOT = Path("/sys/devices/system/cpu")
 DT_COMPAT = Path("/proc/device-tree/compatible")
 # The measured 35B graph has 40 main blocks and one MTP block. Smaller
@@ -55,7 +56,7 @@ def resolve_chip(args):
     chip = detect_chip()
     args.preview = chip is None
     if args.preview:
-        if not args.dry_run or args.target == "auto" or (platform.machine() == "aarch64" and RENDER.exists()):
+        if not args.dry_run or args.target == "auto" or (platform.machine() == "aarch64" and any(DRI.glob("renderD*"))):
             raise ValueError("cannot detect this Mac's chip. On a build host use --dry-run with an explicit --target.")
         return chip_caps.preview_chip(args.target)
     if args.target not in ("auto", chip.target):
@@ -538,14 +539,30 @@ def plan(a):
     return settings, cmd
 
 
+def render_node(plugin):
+    # Ask the linked runtime so the launcher and ggml use the same DRM check.
+    try:
+        ctypes.CDLL(str(BIN / "libggml-base.so"))
+        probe = ctypes.CDLL(str(plugin)).ba_probe
+    except (OSError, AttributeError) as error:
+        raise SystemExit(f"Cannot query {plugin}. Rebuild the runtime and plugin. {error}") from None
+    probe.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    path = ctypes.create_string_buffer(256)
+    if probe(path, len(path)):
+        raise SystemExit("No usable Apple GPU render node. Check the driver, permissions and AGX_RENDER_NODE.")
+    return Path(os.fsdecode(path.value))
+
+
 def preflight(a):
+    render = None
     if sys.platform != "linux" or platform.machine() != "aarch64":
         raise SystemExit("Hardware launch requires Apple Silicon running Linux")
     if a.role != "client":
         target = a.target
         if not plugin_for(target).is_file():
             raise SystemExit(f"Build the {target} plugin first")
-        devices = [RENDER] + (a.link if a.role == "rank" else [])
+        render = render_node(plugin_for(target))
+        devices = [render] + (a.link if a.role == "rank" else [])
         for dev in devices:
             if not dev.is_absolute() or not dev.is_char_device() or not os.access(dev, os.R_OK | os.W_OK):
                 raise SystemExit(f"Expected an accessible character device at {dev}")
@@ -556,6 +573,7 @@ def preflight(a):
     program = BIN / {"rank": "ggml-rpc-server", "probe": "check-rms"}.get(a.role, "llama-server")
     if not os.access(program, os.X_OK):
         raise SystemExit(f"Build the executable at {program} first")
+    return render
 
 
 def reserve_gpu(path):
@@ -615,8 +633,11 @@ def main():
             command += " 2> " + shlex.quote(str(args.trace_dir.resolve() / "worker.log"))
         print(command)
         return
-    preflight(args)
+    render = preflight(args)
     if args.role != "client":
+        if render:
+            settings["AGX_RENDER_NODE"] = str(render)
+            print(f"[agx-mesh] render node {render}", file=sys.stderr)
         reserve_gpu(Path.home() / ".hw.lock")
     if args.role == "rank" and args.trace_dir:
         args.trace_dir.mkdir(mode=0o700, exist_ok=False)

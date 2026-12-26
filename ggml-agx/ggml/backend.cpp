@@ -28,6 +28,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -3920,11 +3922,31 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
             elapsed(start));
     return GGML_STATUS_SUCCESS;
 }
+static const std::string &render_node()
+{
+    static const std::string path = [] {
+        char node[256];
+        return ba_probe(node, sizeof(node)) == 0 ? std::string(node) : std::string();
+    }();
+    return path;
+}
+
+static FILE *memory_limit()
+{
+    struct stat st;
+    if (stat(render_node().c_str(), &st) || !S_ISCHR(st.st_mode))
+        return nullptr;
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/device/gpu_mem_limit_pct",
+             major(st.st_rdev), minor(st.st_rdev));
+    return fopen(path, "r");
+}
+
 static void memory(ggml_backend_dev_t, size_t *available, size_t *total)
 {
     size_t physical = sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
     unsigned pct = 50;
-    if (auto f = fopen("/sys/dev/char/226:128/device/gpu_mem_limit_pct", "r")) {
+    if (auto f = memory_limit()) {
         if (fscanf(f, "%u", &pct) != 1)
             pct = 50;
         else if (!pct || pct > 100)
