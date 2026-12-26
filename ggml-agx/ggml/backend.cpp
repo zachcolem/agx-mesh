@@ -6,8 +6,13 @@
 #include <agx-runtime/runtime.h>
 #include "comm.h"
 #include "slice-cache.h"
+#ifdef BA_G13
+#include "dqg-plan.h"
+#include "mmr-plan.h"
+#endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -136,6 +141,13 @@ struct Step {
     }
 };
 static unsigned permitted_verify_mask(const ba_device *dev);
+#ifdef BA_G13
+// A switch that adds operations (GGML_AGX_DFLASH_TURBO) is asked by supports_op too, which plans without a
+// device, and both answers have to be the chip's: an operation accepted there is planned by compute() later.
+// Device::init() records here that the chip refuses the opt-in kernels (Device::experiments()). Nothing is
+// refused before the first device of the process exists.
+static std::atomic<bool> chip_refuses_experiments{false};
+#endif
 struct Device {
     std::mutex mutex;
     ba_device *dev = nullptr;
@@ -173,6 +185,45 @@ struct Device {
     ba_mapping staging{};
     bool (*check)(void *) = nullptr;
     void *check_arg = nullptr;
+#ifdef BA_G13
+    // The scratch of the decode-once dense kernels (GGML_AGX_DEQUANT_GEMM): one buffer of the size the
+    // setting gives, allocated by the first plan that needs it and kept at its address until the device
+    // closes. A step that names it therefore means the same in every later graph: a recorded stream
+    // (the graph cache) or a saved plan can be replayed for as long as its tensors stay mapped. Nothing
+    // in it outlives a dispatch, and every dispatch that touches it keeps its barrier. All callers hold
+    // mutex. Returns 0 where there is no scratch; that stays so, so that a graph is planned the same
+    // way every time.
+    ba_mapping dqg_scratch{};
+    bool dqg_scratch_failed = false;
+    u64 dqg_scratch_va(size_t bytes)
+    {
+        if (dqg_scratch.cpu_base)
+            return bytes <= dqg_scratch.size ? dqg_scratch.gpu_base : 0;
+        if (dqg_scratch_failed || failed || !bytes || bytes > dqg_plan::max_scratch)
+            return 0;
+        const size_t size = (bytes + PAGE_BYTES - 1) & ~size_t(PAGE_BYTES - 1);
+        u64 va = BA_BUFFERS_VA;
+        for (auto [start, len] : ranges) {
+            if (va + size <= start)
+                break;
+            va = start + len;
+        }
+        u32 handle;
+        void *base = ba_alloc(dev, va, size, &handle);
+        if (!base) {
+            dqg_scratch_failed = true;
+            fprintf(stderr, "[ggml-agx] GGML_AGX_DEQUANT_GEMM: cannot allocate %zu bytes of scratch; its kernels "
+                            "stay off\n", size);
+            return 0;
+        }
+        ranges.emplace(va, size);
+        dqg_scratch = {base, va, size, 0, handle, ba_drm_fd(dev)};
+        return va;
+    }
+    // The plans of dqg-plan.h by product (format, K and rows, columns, weight bytes): a graph asks for
+    // the same few products hundreds of times, and is planned again every time it runs.
+    std::map<std::array<u64, 4>, dqg_plan::Plan> dqg_plans;
+#endif
 
     // GGML_AGX_PLAN_CACHE: what the planner made of a graph, with a copy of
     // every tensor it could have read. A plan is a function of those tensors,
@@ -319,6 +370,10 @@ struct Device {
             ba_drain(dev);
             if (staging.cpu_base)
                 ba_free(dev, staging.cpu_base, staging.gpu_base, staging.size, staging.handle);
+#ifdef BA_G13
+            if (dqg_scratch.cpu_base)
+                ba_free(dev, dqg_scratch.cpu_base, dqg_scratch.gpu_base, dqg_scratch.size, dqg_scratch.handle);
+#endif
         }
         ba_close(dev);
     }
@@ -534,6 +589,10 @@ struct Device {
         dev = ba_open(end - cur + 65536, capacity);
         if (!dev)
             return false;
+#ifdef BA_G13
+        if (!experiments())
+            chip_refuses_experiments = true;
+#endif
         verify_mask = permitted_verify_mask(dev);
         if (!permits(BA_CACHE)) {
             // A later marker file must not reactivate the cache either.
@@ -877,6 +936,126 @@ static unsigned solo3()
     }();
     return on;
 }
+// GGML_AGX_FAST_PREFILL=<option>[,<option>...] (off by default; needs a pack built with
+// GGML_AGX_FAST_PREFILL=1): dense Q4_K, Q8_0 and Q4_0 products of two or more columns go to the
+// register-fed matrix-unit kernels of mmr.comp. A subgroup computes a tile of rows x columns, and a pass
+// over the weights serves as many columns as the tile has. Which tiles take the columns of a product, and
+// whether row tiles or column groups run along X, is the plan mmr-plan.h has fastest for the shape and
+// the column count: its model is fitted to the kernels as timed on an M1 Pro. A product the kernels
+// without this switch are modelled faster for keeps them (a matrix of a few hundred rows).
+// Q8_0 products of two to four columns with K of 256, 512, 2048, 4096 or 8192 keep the kernels made for
+// them, which already read the weights once; of these mv_q8_0_tile4_4 gives way where an 8-column tile is
+// modelled a quarter faster (it measured 1.6 times faster on 4096 x 6656).
+//   1       the above, for every batch size ("all" is the same)
+//   mm      whole tiles of 32 columns stay with mm_* and dense_*; these kernels take a batch below 32
+//           columns and the remainder of a larger one. mm=q4k or mm=q8 for one weight format only;
+//           all=q4k and all=q8 say the same from the other side (the other format stays with mm_*).
+//   fixed   no model, and the same tiles for every product they fit: 16x16 with 16x8 (Q4_K
+//           and Q4_0), 32x16 with 32x8 (Q8_0), 16 columns a pass while more than 8 are left, row tiles
+//           along X. "mm,fixed" is what "1" was and "fixed" what "all" was.
+//   gu      gate, up and SwiGLU of a dense FFN in one kernel (Q4_K and Q4_0); gu=<rows>x<columns> for
+//           one tile, in rows of the FFN
+//   split   FP16 matrix operands, each activation in two halves, instead of FP32 operands (Q4_K, Q8_0)
+//   half    FP16 operands and FP16 activations, the arithmetic of mm_*; only where mm_* is allowed
+//   c8      8-column tiles only
+//   q4k=<rows>x<columns>, q8=<rows>x<columns>, q40=<rows>x<columns>
+//           one tile for all columns of that format, for every product it fits
+//   swap, noswap
+//           column groups along X and row tiles along Y in every step, or the other way round
+//   min=<n> fewest columns taken (default 2)
+struct FastPrefillCfg {
+    bool on = false, mm_q4k = false, mm_q8 = false, fixed = false, gu = false, wide = true;
+    int order = -1; // 0 row tiles along X, 1 column groups along X, -1 the one modelled faster
+    u32 prec = 0, min_cols = 2;
+    u32 q4k[2] = {}, q8[2] = {}, q40[2] = {}, fused[2] = {}; // rows and columns of a chosen tile
+};
+static const FastPrefillCfg &fast_prefill_cfg()
+{
+    static const FastPrefillCfg cfg = [] {
+        FastPrefillCfg c;
+        const char *e = getenv("GGML_AGX_FAST_PREFILL");
+        if (!e || !*e || !strcmp(e, "0"))
+            return c;
+        c.on = true;
+        bool all = false, all_q4k = false, all_q8 = false;
+        const std::string s(e);
+        for (size_t at = 0; at <= s.size();) {
+            const size_t end = std::min(s.find(',', at), s.size());
+            const std::string option = s.substr(at, end - at);
+            const size_t eq = std::min(option.find('='), option.size());
+            const std::string key = option.substr(0, eq);
+            u32 *tile = eq == option.size() ? nullptr
+                        : key == "q4k" ? c.q4k : key == "q8" ? c.q8 : key == "q40" ? c.q40 : key == "gu" ? c.fused : nullptr;
+            u32 rows = 0, cols = 0;
+            if (option == "all" || option == "all=q4k" || option == "all=q8") {
+                all = true;
+                all_q4k |= option != "all=q8";
+                all_q8 |= option != "all=q4k";
+            } else if (option == "mm" || option == "mm=q4k" || option == "mm=q8") {
+                c.mm_q4k |= option != "mm=q8";
+                c.mm_q8 |= option != "mm=q4k";
+            } else if (option == "fixed")
+                c.fixed = true;
+            else if (option == "gu")
+                c.gu = true;
+            else if (option == "split")
+                c.prec = 1;
+            else if (option == "half")
+                c.prec = 2;
+            else if (option == "c8")
+                c.wide = false;
+            else if (option == "swap")
+                c.order = 1;
+            else if (option == "noswap")
+                c.order = 0;
+            else if (option.rfind("min=", 0) == 0)
+                c.min_cols = std::max(2, atoi(option.c_str() + 4));
+            else if (tile && sscanf(option.c_str() + eq + 1, "%ux%u", &rows, &cols) == 2 && rows &&
+                     (cols == 8 || cols == 16)) {
+                tile[0] = rows;
+                tile[1] = cols;
+                c.gu |= tile == c.fused;
+            } else if (option != "1" && !option.empty())
+                fprintf(stderr, "[ggml-agx] GGML_AGX_FAST_PREFILL: unknown option '%s'\n", option.c_str());
+            at = end + 1;
+        }
+        // Naming one format for whole batches leaves the other with mm_*.
+        if (all) {
+            c.mm_q4k |= !all_q4k;
+            c.mm_q8 |= !all_q8;
+        }
+        if (c.fixed && c.order < 0)
+            c.order = 0;
+        return c;
+    }();
+    return cfg;
+}
+
+// GGML_AGX_DEQUANT_GEMM (off by default; needs a pack built with GGML_AGX_DEQUANT_GEMM=1): the whole passes
+// (32 columns, or 16 with tile=32x16) of a wide batch (64 columns or more, unless the setting says
+// otherwise) of a dense Q4_K or Q8_0 matmul go to the decode-once kernels of dqg.comp. They turn the
+// weights of a 256-wide block into FP16 once, in a bounded scratch (8 MiB or less), and multiply them with
+// every column in a dense FP16 x FP16 -> FP32 matrix-unit loop over activations that were converted to
+// FP16 once as well. That is the arithmetic of mm_* (FP16 weights and activations, FP32 sums), so they
+// take a product only where mm_* may. The columns left over, narrower batches, short matrices and every
+// other format keep the kernels they have, GGML_AGX_FAST_PREFILL's among them.
+// "1" (or "auto") takes only the shapes these kernels were faster on when they were timed on an M1 Pro:
+// Q4_K matrices at least as tall as they are wide, and Q8_0 matrices of 6144 rows or more, with rows no
+// longer than 6656, in whole chunks of 128 columns (dqg_plan::gate, with the measurements). "all" (or
+// "force") takes every product that fits, for comparisons. dqg-plan.h has the other options and the
+// dispatches.
+static const dqg_plan::Options &dqg_cfg()
+{
+    static const dqg_plan::Options cfg = [] {
+        dqg_plan::Options o;
+        std::string bad;
+        if (!dqg_plan::parse(getenv("GGML_AGX_DEQUANT_GEMM"), o, &bad))
+            fprintf(stderr, "[ggml-agx] GGML_AGX_DEQUANT_GEMM: unknown option '%s'; its kernels stay off\n",
+                    bad.c_str());
+        return o;
+    }();
+    return cfg;
+}
 #endif
 
 struct Plan {
@@ -908,6 +1087,141 @@ struct Plan {
         return true;
     }
     bool node(Tensor t);
+#ifdef BA_G13
+    // The kernels of mmr.comp in the pack as a mask over mmr_plan::tiles, by operand precision.
+    u32 mmr_masks[3] = {};
+    bool mmr_listed[3] = {};
+    // What a product with weights of `type` asks of mmr-plan.h, except its columns. fmt stays 0 where
+    // these kernels cannot take the product. `fused`: gate, up and SwiGLU in one kernel.
+    mmr_plan::Request mmr_request(ggml_type type, u32 k, u32 n, bool allow_half, bool fused = false)
+    {
+        const FastPrefillCfg &fp = fast_prefill_cfg();
+        mmr_plan::Request r;
+        const int fmt = type == GGML_TYPE_Q4_K ? mmr_plan::Q4_K
+                        : type == GGML_TYPE_Q8_0 ? mmr_plan::Q8_0 : type == GGML_TYPE_Q4_0 ? mmr_plan::Q4_0 : 0;
+        if (!fp.on || !dev || !dev->experiments() || !fmt || k % mmr_plan::k_multiple(fmt) ||
+            (fused && fmt == mmr_plan::Q8_0))
+            return r;
+        // Q4_0 and the fused kernels have FP32 operands only, and FP16 activations need leave.
+        const u32 prec = fmt == mmr_plan::Q4_0 || fused || (fp.prec == 2 && !allow_half) ? 0 : fp.prec;
+        if (!mmr_listed[prec]) {
+            mmr_masks[prec] = mmr_plan::available(prec, [&](const std::string &name) { return dev->shaders.count(name) != 0; });
+            mmr_listed[prec] = true;
+        }
+        bool any = false;
+        for (u32 i = 0; i < mmr_plan::tile_count; ++i)
+            any = any || (mmr_plan::tiles[i].fmt == fmt && mmr_plan::tiles[i].gu == fused && (mmr_masks[prec] >> i & 1));
+        if (!any) {
+            static bool warned[2][3];
+            bool &w = warned[fused][fmt == mmr_plan::Q4_K ? 0 : fmt == mmr_plan::Q8_0 ? 1 : 2];
+            if (!w)
+                fprintf(stderr, "[ggml-agx] GGML_AGX_FAST_PREFILL is set, but the kernel pack has no %s: build the "
+                                "pack with GGML_AGX_FAST_PREFILL=1\n",
+                        mmr_plan::name({fmt, 16, 8, fused, false, 0, {}, {}, {}}, prec).c_str());
+            w = true;
+            return r;
+        }
+        r.fmt = fmt;
+        r.k = k;
+        r.n = n;
+        r.prec = prec;
+        r.available = mmr_masks[prec];
+        r.gu = fused;
+        r.wide = fp.wide;
+        r.order = fp.order;
+        r.fixed = fp.fixed;
+        const u32 *chosen = fused ? fp.fused : fmt == mmr_plan::Q4_K ? fp.q4k : fmt == mmr_plan::Q8_0 ? fp.q8 : fp.q40;
+        r.rows = chosen[0];
+        r.tile_cols = chosen[1];
+        return r;
+    }
+    // The steps of a plan. w are the weights (up: the second matrix of a fused kernel), `bytes` those of
+    // one matrix, x and y the first column of the activations and of the results. Each step stays
+    // within the command budget.
+    bool mmr_emit(const mmr_plan::Choice &plan, u32 prec, u64 w, u64 x, u64 y, u64 up, u32 k, u32 n, size_t bytes)
+    {
+        u32 first = 0;
+        for (const mmr_plan::Part &part : plan.parts) {
+            const mmr_plan::Tile &t = *part.tile;
+            const size_t pass = bytes * (t.gu ? 2 : 1); // what one column group reads
+            const u32 step = t.cols * u32(std::min(std::max(size_t(1), command_budget / pass), size_t(1) << 16));
+            const u32 tiles = n / t.rows;
+            for (const u32 end = first + part.cols; first < end;) {
+                const u32 batch = std::min(step, end - first), groups = ceildiv(batch, t.cols);
+                ba_args mm = {{w, x + size_t(first) * k * 4, y + size_t(first) * n * 4, up},
+                              // The 20-word push block of mmr_push.glsl.
+                              {k, n, batch, k / 4, n, part.swap, 0x000f000fu, 0x0f0f0f0fu, 0x30303030u,
+                               0x4b800000u, 0x4b800000u, 0x3a000000u, 0, 0x35000000u, 0, 0x00f000f0u,
+                               0xf000f000u, 0x49800000u, 0x000003f0u, 0x37000000u},
+                              {part.swap ? groups : tiles, part.swap ? tiles : groups, 1},
+                              0};
+                if (!emit(mmr_plan::name(t, prec), mm, size_t(groups) * pass))
+                    return false;
+                first += batch;
+            }
+        }
+        return true;
+    }
+    // The plan of dqg-plan.h for a product, or null where GGML_AGX_DEQUANT_GEMM's kernels do not take it:
+    // the setting, the shape, a pack without them, a product whose FP32 operands may not be rounded to
+    // FP16 (`half`: what mm_* needs too), or a scratch that cannot hold a plan or cannot be had. The
+    // pointer is good until the next call.
+    const dqg_plan::Plan *dqg_for(ggml_type type, u32 k, u32 n, u32 cols, size_t bytes, bool half)
+    {
+        const dqg_plan::Options &o = dqg_cfg();
+        dqg_plan::Request r;
+        r.fmt = type == GGML_TYPE_Q4_K ? dqg_plan::Q4_K : type == GGML_TYPE_Q8_0 ? dqg_plan::Q8_0 : 0;
+        r.k = k;
+        r.n = n;
+        r.cols = cols;
+        r.bytes = bytes;
+        if (!o.on || !dev || !dev->experiments() || !valid || !half || !dqg_plan::wanted(r, o))
+            return nullptr;
+        // The conversion and the fused kernel, or the kernels of the slab mode, with the setting's tile.
+        const bool x32 = o.slab && o.x32;
+        const u32 tile = dqg_plan::tile(o);
+        const int needed[] = {x32 ? dqg_plan::DECODE : dqg_plan::XH, o.slab ? dqg_plan::DECODE : dqg_plan::FUSED,
+                              x32 ? dqg_plan::MULTIPLY_X32 : o.slab ? dqg_plan::MULTIPLY : dqg_plan::XH};
+        for (int kernel : needed) {
+            if (!dev->shaders.count(dqg_plan::name(kernel, r.fmt, tile))) {
+                static bool warned;
+                if (!warned)
+                    fprintf(stderr, "[ggml-agx] GGML_AGX_DEQUANT_GEMM is set, but the kernel pack has no %s: build "
+                                    "the pack with GGML_AGX_DEQUANT_GEMM=1\n", dqg_plan::name(kernel, r.fmt, tile));
+                warned = true;
+                return nullptr;
+            }
+        }
+        auto &plans = dev->dqg_plans;
+        const std::array<u64, 4> key = {{u64(r.fmt), u64(k) << 32 | n, cols, bytes}};
+        auto it = plans.find(key);
+        if (it == plans.end()) {
+            if (plans.size() >= 64)
+                plans.clear();
+            it = plans.emplace(key, dqg_plan::plan(r, o, command_budget)).first;
+        }
+        if (it->second.launches.empty() || !dev->dqg_scratch_va(o.scratch))
+            return nullptr;
+        return &it->second;
+    }
+    // The steps of such a plan: w the weights, x and y the first column of the activations and of the
+    // results.
+    bool dqg_emit(const dqg_plan::Plan &plan, u64 w, u64 x, u64 y)
+    {
+        const u64 bases[] = {0, w, x, y, dev->dqg_scratch_va(dqg_cfg().scratch)};
+        for (const dqg_plan::Launch &l : plan.launches) {
+            ba_args args{};
+            for (int b = 0; b < 4; ++b)
+                if (l.buffers[b].base != dqg_plan::NONE)
+                    args.buffers[b] = bases[l.buffers[b].base] + l.buffers[b].offset;
+            memcpy(args.push, &l.push, sizeof l.push);
+            memcpy(args.groups, l.groups, sizeof args.groups);
+            if (!emit(dqg_plan::name(l.kernel, plan.fmt, l.tile), args, l.work))
+                return false;
+        }
+        return true;
+    }
+#endif
 #ifndef BA_AGX3
     bool pair_q8(const ba_args &next, size_t bytes)
     {
@@ -1375,6 +1689,21 @@ bool Plan::node(Tensor t)
                 // dots and wide outputs with enough independent groups.
                 const bool wide = (k == 2048 && n >= 4096) || (k == 4096 && n >= 2048);
                 const u32 tile = wide && n % 4 == 0 ? 4 : 2;
+#ifdef BA_G13
+                // mv_q8_0_tile4_4 reads the weights once for its four columns, and so does an 8-column
+                // tile of mmr.comp, which took 231 us against 378 us for a 4096 x 6656 product
+                // (GGML_AGX_FAST_PREFILL). The tile takes the products it is modelled a quarter faster for.
+                const FastPrefillCfg &fp = fast_prefill_cfg();
+                const size_t bytes = ggml_row_size(a->type, k) * n;
+                if (tile == 4 && fp.on && !fp.fixed && fp.min_cols <= 4 && bytes >= (1u << 20) &&
+                    ggml_nbytes(a) <= UINT32_MAX && !(args.buffers[2] % 16)) {
+                    mmr_plan::Request r = mmr_request(a->type, k, n, allow_half);
+                    r.cols = 4;
+                    const mmr_plan::Choice plan = r.fmt ? mmr_plan::choose(r) : mmr_plan::Choice();
+                    if (!plan.parts.empty() && (r.rows || plan.us <= mmr_plan::unmeasured_margin * mmr_plan::tile4_us(k, n)))
+                        return mmr_emit(plan, r.prec, args.buffers[0], args.buffers[1], args.buffers[2], 0, k, n, bytes);
+                }
+#endif
 #endif
                 args.groups[0] = n / tile;
                 args.groups[1] = 1;
@@ -1481,6 +1810,56 @@ bool Plan::node(Tensor t)
         const bool can_round = allow_half || src_prec == GGML_PREC_Q8 || src_prec == GGML_PREC_Q4;
         const bool matrix_quant = can_round && (a->type == GGML_TYPE_Q5_K ||
                                                  (a->type == GGML_TYPE_Q8_0 && n % 64 != 0));
+#ifdef BA_G13
+        // Decode-once kernels (GGML_AGX_DEQUANT_GEMM): the whole passes of 16 or 32 columns of a wide
+        // batch. What is left of the batch goes on below, as the columns mm_* leaves do.
+        if (!id && tokens >= 16 && per_token >= (1u << 20) && ggml_nbytes(a) <= UINT32_MAX &&
+            size_t(n) * tokens <= UINT32_MAX && !((args.buffers[0] | args.buffers[1] | args.buffers[2]) % 16)) {
+            if (const dqg_plan::Plan *dq = dqg_for(a->type, k, n, tokens, per_token, allow_half)) {
+                const u32 taken = dq->cols;
+                if (!dqg_emit(*dq, args.buffers[0], args.buffers[1], args.buffers[2]))
+                    return false;
+                if (taken == tokens)
+                    return true;
+                args.buffers[1] += size_t(taken) * k * 4;
+                args.buffers[2] += size_t(taken) * n * 4;
+                tokens -= taken;
+            }
+        }
+        // Register-fed matrix-unit kernels (GGML_AGX_FAST_PREFILL). A step streams the matrix once per
+        // column group of its tile. FP32 and split operands keep the accuracy class of tile_ and mv_,
+        // which they replace.
+        const FastPrefillCfg &fp = fast_prefill_cfg();
+        mmr_plan::Request mmr; // fmt 0: not for these kernels
+        if (fp.on && !id && tokens >= fp.min_cols && per_token >= (1u << 20) && ggml_nbytes(a) <= UINT32_MAX &&
+            size_t(n) * tokens <= UINT32_MAX && !((args.buffers[0] | args.buffers[1] | args.buffers[2]) % 16))
+            mmr = mmr_request(a->type, k, n, allow_half);
+        // The plan for `cols` columns. Empty where the kernels cannot take them, and where those they
+        // would replace are modelled faster (as fast, for a plan that was not measured): tile_ and mv_,
+        // and for tiles of 32 columns what `blocks` says (mmr_plan::stock_us). A setting that names the
+        // tiles takes every product they fit.
+        auto mmr_for = [&](u32 cols, int blocks) {
+            mmr_plan::Choice plan;
+            if (!mmr.fmt || cols < fp.min_cols)
+                return plan;
+            mmr.cols = cols;
+            plan = mmr_plan::choose(mmr);
+            if (!plan.parts.empty() && !fp.fixed && !mmr.rows &&
+                plan.us > (plan.measured ? 1.0 : mmr_plan::unmeasured_margin) *
+                              mmr_plan::stock_us(mmr.fmt, k, n, cols, blocks))
+                plan.parts.clear();
+            return plan;
+        };
+        // Which of the two branches below takes tiles of 32 columns: 2 dense_*, 1 mm_*, 0 neither.
+        const int blocks32 = id || !coop || tokens < 32 ? 0
+                             : dense && n >= 32 && k % 32 == 0 && (matrix_fp || matrix_quant) ? 2
+                             : allow_half && tile && a->type != GGML_TYPE_F32 && !(n % 64) && !(k % 256) ? 1 : 0;
+        if (!(blocks32 && (a->type == GGML_TYPE_Q4_K ? fp.mm_q4k : fp.mm_q8))) {
+            const mmr_plan::Choice plan = mmr_for(tokens, blocks32);
+            if (!plan.parts.empty())
+                return mmr_emit(plan, mmr.prec, args.buffers[0], args.buffers[1], args.buffers[2], 0, k, n, per_token);
+        }
+#endif
         if (!id && coop && dense && tokens >= 32 && n >= 32 && k % 32 == 0 && (matrix_fp || matrix_quant) &&
             !((args.buffers[0] | args.buffers[1] | args.buffers[2]) % 16)) {
             const MmTile &mt = mm_tile(false);
@@ -1524,6 +1903,14 @@ bool Plan::node(Tensor t)
                 tokens -= cols;
             }
         }
+#ifdef BA_G13
+        // What the tiles of 32 columns left.
+        {
+            const mmr_plan::Choice plan = mmr_for(tokens, 0);
+            if (!plan.parts.empty())
+                return mmr_emit(plan, mmr.prec, args.buffers[0], args.buffers[1], args.buffers[2], 0, k, n, per_token);
+        }
+#endif
         // GGML_AGX_SMALL_DENSE=<min columns> (1 means 8; off by default): a batch of fewer than 32 columns,
         // or the columns left after the whole 32-column tiles above, would otherwise read the whole weight
         // matrix once per 4 columns (tile_) or once per column (mv_; the only choice for Q5_K). Give them to
@@ -2297,6 +2684,65 @@ static bool q8_gu_swiglu(Plan &p, const ggml_cgraph *graph, int &j)
     return true;
 }
 
+#ifdef BA_G13
+// Gate, up and SwiGLU of a dense FFN of two or more columns in one kernel of mmr.comp (Q4_K and Q4_0;
+// GGML_AGX_FAST_PREFILL=...,gu). A workgroup computes the same rows of both products with the plain
+// kernel's arithmetic and stores silu(gate) * up: the two products are never written.
+static bool mmr_gate_up_glu(Plan &p, const ggml_cgraph *graph, int &j)
+{
+    const FastPrefillCfg &fp = fast_prefill_cfg();
+    if (!fp.on || !fp.gu || !graph->use_counts || !graph->visited_hash_set.size || j + 2 >= graph->n_nodes)
+        return false;
+    Tensor n0 = graph->nodes[j], n1 = graph->nodes[j + 1], glu = graph->nodes[j + 2];
+    if (n0->op != GGML_OP_MUL_MAT || n1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU ||
+        has_matmul_scales(n0) || has_matmul_scales(n1) ||
+        ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->op_params[1] != 0 || glu->src[2] ||
+        !ggml_node_has_n_uses(graph, j, 1) || !ggml_node_has_n_uses(graph, j + 1, 1) ||
+        !(n1->flags & GGML_TENSOR_FLAG_COMPUTE) || !(glu->flags & GGML_TENSOR_FLAG_COMPUTE))
+        return false;
+    Tensor gate = glu->src[0], up = glu->src[1];
+    if (!((gate == n0 && up == n1) || (gate == n1 && up == n0)))
+        return false;
+    Tensor wg = gate->src[0], wu = up->src[0], x = gate->src[1];
+    if (!wg || !wu || !x || up->src[1] != x || gate->src[2] || up->src[2] || wg->type != wu->type ||
+        x->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
+        glu->type != GGML_TYPE_F32 || !ggml_is_matrix(wg) || !ggml_is_matrix(wu) || wg->ne[0] != wu->ne[0] ||
+        wg->ne[1] != wu->ne[1] || x->ne[0] != wg->ne[0] || !ggml_are_same_shape(gate, up) ||
+        !ggml_are_same_shape(gate, glu) || !ggml_is_contiguous(wg) || !ggml_is_contiguous(wu) ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(glu) || wg->view_offs % 16 || wu->view_offs % 16 ||
+        x->view_offs % 16 || glu->view_offs % 16 || ggml_nelements(wg) > UINT32_MAX ||
+        ggml_nbytes(wg) > UINT32_MAX || ggml_nelements(x) > UINT32_MAX || ggml_nelements(glu) > UINT32_MAX)
+        return false;
+    const u32 k = wg->ne[0], n = wg->ne[1], tokens = ggml_nrows(x);
+    const size_t bytes = ggml_row_size(wg->type, k) * n;
+    if (tokens < fp.min_cols || bytes < (1u << 20) || ggml_nelements(glu) != int64_t(n) * tokens)
+        return false;
+    // Where GGML_AGX_DEQUANT_GEMM takes the two products, they go to its kernels one by one.
+    const auto half = [](Tensor product) {
+        const auto prec = ggml_prec_get_src(product, 1);
+        return prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_F16;
+    };
+    if (p.dqg_for(wg->type, k, n, tokens, bytes, half(gate)) && p.dqg_for(wu->type, k, n, tokens, bytes, half(up)))
+        return false;
+    mmr_plan::Request r = p.mmr_request(wg->type, k, n, false, true);
+    if (!r.fmt)
+        return false;
+    r.cols = tokens;
+    const mmr_plan::Choice plan = mmr_plan::choose(r);
+    const u64 awg = p.addr(wg), awu = p.addr(wu), ax = p.addr(x), ay = p.addr(glu);
+    if (plan.parts.empty() || !p.valid || (awg | awu | ax | ay) % 16 || !safe_output(p, glu, wg) ||
+        !safe_output(p, glu, wu) || !safe_output(p, glu, x))
+        return false;
+    const size_t first = p.steps.size();
+    if (!p.mmr_emit(plan, r.prec, awg, ax, ay, awu, k, n, bytes)) {
+        p.steps.erase(p.steps.begin() + first, p.steps.end());
+        return false;
+    }
+    j += 2;
+    return true;
+}
+#endif
+
 // Fuses GATED_DELTA_NET (replay128) + state VIEW + CPY into cache_s_l* by writing
 // the updated state directly to state_dst via push[28..29], eliminating 30x 1-2 MB linear_copy.
 // Fuses GATED_DELTA_NET (replay128) + state VIEW + CPY into cache_s_l* by writing
@@ -2573,6 +3019,10 @@ static ggml_status plan_node(Plan &p, const ggml_cgraph *graph, int &j, bool *de
             done = true;
         } else if (t->op == GGML_OP_MUL_MAT && q8_gu_swiglu(p, graph, j)) {
             done = true;
+#ifdef BA_G13
+        } else if (t->op == GGML_OP_MUL_MAT && mmr_gate_up_glu(p, graph, j)) {
+            done = true;
+#endif
         } else if (t->op == GGML_OP_MUL_MAT && shared_gate_fused(p, graph, j)) {
             done = true;
         } else if (t->op == GGML_OP_GATED_DELTA_NET && gdn_replay_direct(p, graph, j)) {

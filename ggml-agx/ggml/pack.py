@@ -47,7 +47,7 @@ def build(root, out, compiler):
         spv = root / "tmp.spv"
         subprocess.run(["glslc", "--target-env=vulkan1.2", "-O", *("-D"+d for d in defs.split()),
                         str(root / filename), "-o", str(spv)], check=True)
-        flags = [] if name.startswith(("mv_", "tile_", "id_", "paired256")) else ["--views"]
+        flags = [] if name.startswith(("mv_", "tile_", "id_", "paired256", "mmr_", "dqg_")) else ["--views"]
         if name in ("ffn_gate_up_glu_q4k", "ffn_gate_up_glu_q4k_r4"):
             flags = []
         # Doorbells must be coherent words. Generic half-aligned views
@@ -825,6 +825,54 @@ layout(binding = 7) """ + gdn[last:]
             add("attn128_g", "attention.comp", "HEAD=128 GATE=1")
             add("merge128_g", "attention.comp", "HEAD=128 MERGE=1 GATE=1")
             add("mv_q8_qgkv", "solo3_q8_qgkv.comp")
+        # Batched dense matmul for 2..N columns: register-fed matrix-unit kernels, named by weight
+        # format, matrix operands and the rows x columns one subgroup computes (8 MR x 8 MC).
+        # GGML_AGX_FAST_PREFILL selects them at runtime. f32 is the default; split and half use only
+        # FP16 matrix operands, the form every other kernel here uses.
+        if os.environ.get("GGML_AGX_FAST_PREFILL") == "1":
+            for filename in ("mmr.comp", "mmr_body.glsl", "mmr_push.glsl"):
+                shutil.copyfile(Path(__file__).with_name(filename), root / filename)
+            for fmt, tag, mr, mc in (
+                    (4, "f32", 2, 1), (4, "f32", 4, 1), (4, "f32", 1, 2), (4, "f32", 2, 2),
+                    (4, "split", 2, 1), (4, "half", 2, 1),
+                    (8, "f32", 4, 1), (8, "f32", 2, 2), (8, "f32", 4, 2),
+                    (8, "split", 4, 1), (8, "half", 4, 1)):
+                add(f"mmr_q{'4k' if fmt == 4 else '8'}_{tag}_{8 * mr}x{8 * mc}", "mmr.comp",
+                    f"FMT={fmt} MR={mr} MC={mc} PREC={('f32', 'split', 'half').index(tag)}")
+            # Appended, so that a pack built before them is the first bytes of this one: two Q8_0 tiles
+            # for short matrices, Q4_0 (FMT 40), and gate, up and SwiGLU of an FFN in one kernel (GU:
+            # MR row groups of each of the two matrices). FP32 operands.
+            for fmt, mr, mc, gu in (
+                    (8, 2, 1, 0), (8, 1, 1, 0),
+                    (40, 1, 1, 0), (40, 2, 1, 0), (40, 4, 1, 0), (40, 2, 2, 0),
+                    (4, 1, 1, 1), (4, 2, 1, 1), (4, 1, 2, 1),
+                    (40, 1, 1, 1), (40, 2, 1, 1), (40, 1, 2, 1)):
+                add(f"mmr_{ {4: 'q4k', 8: 'q8', 40: 'q40'}[fmt]}_f32_{'gate_up_glu_' if gu else ''}{8 * mr}x{8 * mc}",
+                    "mmr.comp", f"FMT={fmt} MR={mr} MC={mc} PREC=0" + (" GU=1" if gu else ""))
+
+    # Decode-once dense matmul for wide batches: the weights of a 256-wide block become FP16 once and
+    # a dense FP16 loop multiplies them with every column (dqg.comp). GGML_AGX_DEQUANT_GEMM selects
+    # them at runtime. They come after everything else, the kernels of the GPU-direct link included, so
+    # that a pack built without them is the first bytes of this one.
+    if g13 and os.environ.get("GGML_AGX_DEQUANT_GEMM") == "1":
+        for filename in ("dqg.comp", "dqg_body.glsl", "dqg_push.glsl"):
+            shutil.copyfile(Path(__file__).with_name(filename), root / filename)
+        # The conversion of the activations to FP16 pairs, the slab multiply (and the same from FP32
+        # activations, for comparison), the two decodes into a slab, the multiply over a matrix
+        # that is FP16 already (for measuring it alone), and decode and multiply in one kernel.
+        add("dqg_xh", "dqg.comp", "KIND=3")
+        add("dqg_gemm_32x32", "dqg.comp", "KIND=0")
+        add("dqg_gemm_x32_32x32", "dqg.comp", "KIND=0 XH=0")
+        add("dqg_q4k_slab", "dqg.comp", "KIND=1 FMT=4")
+        add("dqg_q8_slab", "dqg.comp", "KIND=1 FMT=8")
+        add("dqg_f16_32x32", "dqg.comp", "KIND=2 FMT=16")
+        add("dqg_q4k_32x32", "dqg.comp", "KIND=2 FMT=4")
+        add("dqg_q8_32x32", "dqg.comp", "KIND=2 FMT=8")
+        # The same multiply 16 columns a pass instead of 32: 104 half-registers instead of 160.
+        add("dqg_gemm_32x16", "dqg.comp", "KIND=0 MC=2")
+        add("dqg_f16_32x16", "dqg.comp", "KIND=2 FMT=16 MC=2")
+        add("dqg_q4k_32x16", "dqg.comp", "KIND=2 FMT=4 MC=2")
+        add("dqg_q8_32x16", "dqg.comp", "KIND=2 FMT=8 MC=2")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

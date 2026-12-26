@@ -146,6 +146,109 @@ of several commands repeats or changes, and that long prefill graphs are never
 waited for longer than the fence wait allows. It needs the DRM headers that
 `make -C agx-runtime fetch-uapi` downloads.
 
+`make test` also runs the batched matmul kernels of `mmr.comp` (Q4_K, Q8_0 and
+Q4_0, and the kernels that fuse the gate and up products of an FFN with SwiGLU)
+in a CPU lane emulator (`test_mmr`) and checks the plans the backend makes with
+and without `GGML_AGX_FAST_PREFILL`, and with `GGML_AGX_DFLASH_TURBO=1` and
+`GGML_AGX_DEQUANT_GEMM` beside it (`test_mmr_dispatch`, which links
+`$LLAMA_BUILD/bin/libggml-base.so`). The emulator runs the kernel source, not
+the compiled kernel. `make bench_mmr` builds `build/bench_mmr`, which runs the
+compiled kernels of a pack built with `GGML_AGX_FAST_PREFILL=1` on an M1-family
+GPU, checks every result and times them next to the kernels they replace:
+`build/bench_mmr pack-g13s.bin`. With `--emulate` it needs no GPU and checks
+itself.
+
+Which of these kernels takes a product, and in which grid order, is decided by
+the timing model in `ggml/mmr-plan.h`, which is fitted to `bench_mmr` on an M1
+Pro. `bench_mmr` prints the model's time beside each measured one and, per
+product, how far the plan of `GGML_AGX_FAST_PREFILL=1` is from the fastest
+single kernel: after a run on another chip, or with kernels the model has only
+estimates for, these are the numbers to put into the table of `mmr-plan.h`.
+The options of the switch are listed above `FastPrefillCfg` in
+`ggml/backend.cpp`.
+
+### Decode-once kernels (`GGML_AGX_DEQUANT_GEMM`)
+
+`dqg.comp` holds a second, opt-in family of G13S kernels for wide batches of
+Q4_K and Q8_0 products. The kernels above decode a weight again for every 8 or
+16 columns of a batch. These turn the weights of a 256-wide block into FP16
+once, in a scratch of at most 8 MiB that the backend allocates on first use and
+keeps, and multiply them with every column in a dense FP16 loop with FP32 sums.
+A decoded weight is the stock dequantizer's FP32 number rounded to FP16 and an
+activation is rounded to FP16: the arithmetic class of `mm_*`, not the FP32
+operands of the `mmr_*` kernels. Products that ask for FP32 operands are not
+taken.
+
+The dense loop comes in two tiles: 32 rows by 32 columns a pass (the default;
+fewer instructions per matrix instruction, 160 half-registers) and 32 by 16
+(`tile=32x16`; 104 half-registers). On an M1 Pro the wider tile was the faster
+one on every product and width that was timed, by 12% to 22%.
+
+Build the pack with `GGML_AGX_DEQUANT_GEMM=1` beside the other switches (it
+appends twelve `dqg_*` kernels after every other kernel, those of the
+GPU-direct link included, so a pack built without it is the first bytes of
+this one) and set `GGML_AGX_DEQUANT_GEMM` at run time. Unset or `0`, nothing
+changes.
+
+`GGML_AGX_DEQUANT_GEMM=1` (or `auto`) takes only the shapes these kernels were
+faster on when `bench_dequant_gemm` timed them on an M1 Pro, beside what
+`GGML_AGX_FAST_PREFILL=1` plans for the same product. Time of that plan over
+theirs, for the dense products of Muse and a 6144-row Q8_0 matrix:
+
+| product (K x N) | 64 columns | 128 | 184 | 512 | `=1` |
+|---|---|---|---|---|---|
+| Q4_K 6656 x 19968 | 1.11 | 1.20 | 1.11 | 1.20 | taken, from 64 columns |
+| Q4_K 19968 x 6656 | 1.06 | 0.76 | 1.06 | 0.97 | left |
+| Q8_0 4096 x 6656 | 1.06 | 1.11 | 0.99 | 1.08 | taken in whole chunks of 128 columns |
+| Q8_0 6656 x 6144 | 0.95 | 1.07 | 0.96 | 1.06 | taken in whole chunks of 128 columns |
+| Q8_0 6656 x 4096 | 0.78 | 0.81 | 0.75 | 0.79 | left |
+
+The rule is `gate` in `ggml/dqg-plan.h`: a Q4_K matrix with at least as many
+rows as columns (N >= K), in batches of 64 columns or more; a Q8_0 matrix of
+6144 rows or more whose rows are no longer than 6656 (N >= 6144, K <= 6656),
+in a batch that is whole chunks of 128 columns and less than one 32-column
+pass more (128 to 159 columns, 256 to 287, and so on). Everything else keeps
+the kernels it has. The rule takes nothing that was measured slower and leaves
+three cells that were 6% faster.
+
+The limit on K is not from a Q8_0 timing: no Q8_0 matrix with a longer row was
+timed. The one matrix with a longer row that was (Q4_K 19968 x 6656) lost by a
+quarter in a whole chunk of 128 columns, and whole chunks are all the rule
+takes of a Q8_0 batch. So the `ffn_down` of a Q8_0 Muse (Q8_0 19968 x 6656) is
+left until it is timed, while its `ffn_gate` and `ffn_up` (Q8_0 6656 x 19968)
+are taken like the other tall Q8_0 matrices.
+
+The rule rests on five shapes on one GPU, so `GGML_AGX_DEQUANT_GEMM=all` (or
+`force`) takes every product that fits, whatever its shape: for comparisons,
+and for timing a shape the rule knows nothing of.
+
+The value also takes options: a bare number is the fewest columns of a batch
+that is taken (default 64), `tile=` names the tile, `slab` decodes and
+multiplies in separate dispatches, `mb=`, `chunk=` and `strips=` size the
+scratch and the dispatches. They are listed above `parse` in
+`ggml/dqg-plan.h`, which also plans the dispatches for the backend, the tests
+and the benchmark alike. An option that is not understood turns the switch off
+and says so.
+
+`make test` runs the kernel source in the CPU lane emulator against arithmetic
+written without it (`test_dqg`), and checks the plans the backend makes under
+several settings and that the products of the table go where it says
+(`test_dqg_dispatch`, `test_mmr_dispatch`). `make bench_dequant_gemm` builds
+`build/bench_dequant_gemm`, which runs the compiled kernels on an M1-family
+GPU: `build/bench_dequant_gemm pack-g13s.bin`. It checks every result bit for
+bit on data that is exact in FP16, reads the scratch back, and times the dense
+multiply alone and decode plus multiply, with either tile, next to what
+`GGML_AGX_FAST_PREFILL=1` plans for the same product. Beside every timing it
+says whether `GGML_AGX_DEQUANT_GEMM=1` takes that product, and at the end
+whether anything it takes was slower: the numbers to look at before the rule
+is used on another chip. With `--emulate` it needs no GPU and checks itself.
+
+The times in `dqg-plan.h` are a model, the one `mmr-plan.h` was fitted to,
+applied to the instruction counts of these loops; the benchmark prints them
+beside the measured ones. Memory traffic is not in the model, and the GPU
+showed a cost it lacks for a wide K and for few rows. That is why the shapes
+are chosen by the measurements above and the model only picks the dispatches.
+
 ## License
 
 [MIT License](../LICENSE). The separately downloaded Mesa sources retain their own notices.

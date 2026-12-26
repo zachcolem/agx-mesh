@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+// G13S batched dense matmul for 2..N input columns (prefill, speculative verify, drafting): register-fed
+// 8x8x8 matrix-unit kernels. No threadgroup memory, no barriers. A workgroup is one 32-lane subgroup and
+// computes a tile of 8*MR output rows by 8*MC input columns: the activations of a 32-wide K step are
+// loaded once into B fragments, and each of the MR row groups turns its weights, straight from the
+// stock GGUF blocks, into A fragments that all MC column groups multiply. The dispatch is
+// (N / (8*MR)) row tiles by ceil(columns / (8*MC)) column groups, and every pass over the weights
+// serves 8*MC columns.
+//
+// FMT   4: Q4_K (K % 256 == 0)   8: Q8_0 (K % 32 == 0)   40: Q4_0 (K % 64 == 0, FP32 operands only)
+// PREC  0: FP32 matrix operands (simd_matrix_fmadd32 with 32-bit sources), FP32 accumulators
+//       1: FP16 operands, each activation split into two halves hi + 2^-11 lo (two products per K step)
+//       2: FP16 operands, activations rounded to FP16 (the arithmetic class of mm_*)
+// GU    1: gate and up in one pass with SwiGLU on the results (FP32 operands, Q4_K or Q4_0). A
+//       subgroup then computes 8*MR rows of the FFN by 8*MC columns from 8*MR rows of each matrix,
+//       which is the work of a plain tile of 16*MR rows: binding 0 is gate, binding 3 is up, and
+//       both have the shape and format of FMT.
+// Requires N % (8*MR) == 0, 16-byte aligned bindings, contiguous FP32 activations and results.
+//
+// The arithmetic lives in mmr_body.glsl, which the CPU lane emulator (mmr_emu.h) compiles unchanged.
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#ifndef MR
+#define MR 4
+#endif
+#ifndef MC
+#define MC 1
+#endif
+#ifndef PREC
+#define PREC 0
+#endif
+#ifndef GU
+#define GU 0
+#endif
+// Row groups a subgroup accumulates: with GU the MR of gate, then the MR of up.
+#if GU
+#define MRT (2 * MR)
+#else
+#define MRT MR
+#endif
+
+layout(local_size_x = 32) in;
+
+#if FMT == 4
+layout(std430, binding = 0) readonly buffer Headers { uvec4 header[]; };
+layout(std430, binding = 0) readonly buffer Quants { uvec2 q2[]; };
+#if GU
+layout(std430, binding = 3) readonly buffer HeadersUp { uvec4 header_up[]; };
+layout(std430, binding = 3) readonly buffer QuantsUp { uvec2 q2_up[]; };
+#endif
+#elif FMT == 40
+struct Block40 { uint16_t d; u16vec4 q[2]; };
+layout(scalar, binding = 0) readonly buffer Weights { Block40 w40[]; };
+#if GU
+layout(scalar, binding = 3) readonly buffer WeightsUp { Block40 w40_up[]; };
+#endif
+#else
+struct Block { uint16_t d; i16vec4 q[4]; };
+layout(scalar, binding = 0) readonly buffer Weights { Block w[]; };
+#endif
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Shape {
+#include "mmr_push.glsl"
+} p;
+
+#define UNI uint
+#define LANE gl_LocalInvocationID.x
+#define WG_X gl_WorkGroupID.x
+#define WG_Y gl_WorkGroupID.y
+#define STORE_IF(cond, buf, index, value) if (cond) buf[index] = value
+#if PREC == 0
+#define OPT float
+#define OPT4 vec4
+#else
+#define OPT float16_t
+#define OPT4 f16vec4
+#endif
+#define CMA coopmat<OPT, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define CMB coopmat<OPT, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define CMC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+#include "mmr_body.glsl"
