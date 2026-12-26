@@ -900,6 +900,20 @@ static bool fast_dense_enabled()
     }();
     return on;
 }
+// GGML_AGX_ID_Q8_FAST (off by default; needs a pack built with GGML_AGX_ID_Q8_FAST=1):
+//   1   routed Q8_0 experts that would take the generic id_q8_0 kernel take id_q8_fast_r4. Each selected
+//       expert is still read once per routed slot, but eight rows per 64-thread workgroup share the input
+//       loads, instead of one row per 32-thread workgroup.
+//   gu  as 1, and gate + up + SwiGLU of one to four tokens become a single launch (id_gu_q8_fast_r2).
+static int id_q8_fast_mode()
+{
+    static const int mode = [] {
+        const char *e = getenv("GGML_AGX_ID_Q8_FAST");
+        return !e ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "gu") ? 2 : 0;
+    }();
+    return mode;
+}
+
 // GGML_AGX_SOLO3: opt-in single-token decode kernels and fusions for G13S, on
 // top of GGML_AGX_DENSE_FUSE. "1" enables all of them, a comma-separated list
 // some of them, anything else none:
@@ -1056,6 +1070,92 @@ static const dqg_plan::Options &dqg_cfg()
     }();
     return cfg;
 }
+// GGML_AGX_ID_Q4K_V3=1 (off by default; needs a pack built with the same switch): routed Q4_K experts with
+// eight slots a token take the binary16-subnormal kernels of id_q4k_v3.comp. id_q4k_v3 handles eight rows of
+// one expert per 32-thread workgroup for every token count that the tiled id_mm path does not take, and
+// id_gu_q4k_v3 computes an adjacent gate + up + SwiGLU in one launch (expert_gu_q4k_v3 below).
+static bool id_q4k_v3_enabled()
+{
+    static const bool on = [] {
+        const char *e = getenv("GGML_AGX_ID_Q4K_V3");
+        return e && !strcmp(e, "1");
+    }();
+    return on;
+}
+// A switch that is on must not fall back silently: the older kernels give the same numbers more slowly, and a
+// check of the new ones would pass without ever running them.
+static bool id_q4k_v3_kernels(const Device *dev)
+{
+    if (dev->shaders.count("id_q4k_v3") && dev->shaders.count("id_gu_q4k_v3"))
+        return true;
+    fprintf(stderr, "[ggml-agx] GGML_AGX_ID_Q4K_V3=1, but the kernel pack has no id_q4k_v3 and id_gu_q4k_v3: "
+                    "build the pack with the same switch\n");
+    return false;
+}
+// The push block of id_q4k_v3.comp: K, two unused words, N, the masks and scales its loop keeps in uniform
+// registers (0x000f000f, 0x00f000f0, 0x003f003f, 2^-24, 2^-20), the input shift (3 when the eight slots of a
+// token share one input row, 0 when each has its own), the expert count and the ID row stride.
+static ba_args id_q4k_v3_args(u32 k, u32 n, u32 inputs, u32 experts, u32 id_stride)
+{
+    return {{},
+            {k, 0, 0, n, 0x000f000fu, 0x00f000f0u, 0x003f003fu, 0x33800000u, 0x35800000u, inputs == 1 ? 3u : 0u,
+             experts, id_stride},
+            {},
+            0};
+}
+// GGML_AGX_Q36_FAST=1 (off by default; GGML_AGX_ID_Q4K_V3=1 turns it on too unless this is set to 0): the
+// one-token Q8_0 K=4096, N=2048 projections (Qwen3.6 and Qwen4 attn_output and ssm_out, Solo only: a Pair
+// splits these along K) take mv_q8_fast_r4, which every G13 pack has, instead of the generic mv_q8_0.
+// Without the switch they keep the kernel Qwen4 was measured with.
+static bool q36_fast_enabled()
+{
+    static const bool on = [] {
+        const char *e = getenv("GGML_AGX_Q36_FAST");
+        return e ? !strcmp(e, "1") : id_q4k_v3_enabled();
+    }();
+    return on;
+}
+// GGML_AGX_Q36_TURBO=<option>[,<option>...] (off by default): G13S Qwen3.6-35B-A3B experimental path — fuses
+// GDN conv+state+L2, GDN alpha/beta, vectorized direct-state GDN, Z silu*mul, V+K pair, attention output
+// gating, shared-gate+residual+norm, routes 1-token dense Q8_0 to mv_q8_fast_r4/r2, enables BN=8
+// register-fed matrix-unit routed experts for medium batches (32..255), and lifts verify-width fusion
+// caps for prefill.
+//   1            enable; Q4_K and Q8_0 id_mmr require k >= 512 && n >= 512 (keeps Solo pp128 and avoids
+//                Pair TP2 N=256/K=256 host_reduce PMP DVFS collapse + 1-K-block down overhead)
+//   pair_id_mmr  (or "all") also enable Q4_K/Q8_0 id_mmr on TP2-halved widths (k == 256 or n == 256)
+//   noidmmr      disable medium-batch id_mmr (keep all other Q36_TURBO fusions and decode wins)
+struct Q36TurboCfg {
+    bool on = false;
+    bool allow_id_mmr = true;
+    bool pair_id_mmr = false;
+};
+static const Q36TurboCfg &q36_turbo_cfg()
+{
+    static const Q36TurboCfg cfg = [] {
+        Q36TurboCfg c;
+        const char *e = getenv("GGML_AGX_Q36_TURBO");
+        if (!e || !*e || !strcmp(e, "0"))
+            return c;
+        c.on = true;
+        const std::string s(e);
+        for (size_t at = 0; at <= s.size();) {
+            const size_t end = std::min(s.find(',', at), s.size());
+            const std::string opt = s.substr(at, end - at);
+            if (opt == "pair_id_mmr" || opt == "all")
+                c.pair_id_mmr = true;
+            else if (opt == "noidmmr")
+                c.allow_id_mmr = false;
+            else if (opt != "1" && !opt.empty())
+                fprintf(stderr, "[ggml-agx] GGML_AGX_Q36_TURBO: unknown option '%s'\n", opt.c_str());
+            at = end + 1;
+        }
+        return c;
+    }();
+    // On a chip that refuses the opt-in kernels the switch reads as unset.
+    static const Q36TurboCfg off;
+    return chip_refuses_experiments.load(std::memory_order_relaxed) ? off : cfg;
+}
+static bool q36_turbo_enabled() { return q36_turbo_cfg().on; }
 // GGML_AGX_ATTN_BATCH=<option>[,<option>...] (off by default; needs a pack built with
 // GGML_AGX_ATTN_BATCH=1): G13S batched GQA head_dim=128 FlashAttention using register-fed
 // 8x8x8 FP32 matrix-unit ops (attn_batch.comp). Each 4-subgroup workgroup computes 8 queries
@@ -1105,6 +1205,8 @@ static const AttnBatchCfg &attn_batch_cfg()
     static const AttnBatchCfg off;
     return chip_refuses_experiments.load(std::memory_order_relaxed) ? off : cfg;
 }
+#else
+static constexpr bool q36_turbo_enabled() { return false; }
 #endif
 
 struct Plan {
@@ -1397,6 +1499,35 @@ bool Plan::node(Tensor t)
                             "pack with the same switch\n");
             return false;
         }
+#ifdef BA_G13
+        // The same rule for GGML_AGX_ID_Q8_FAST: both kernels come from one pack switch.
+        const bool id_q8_fast = id_q8_fast_mode() && dev->experiments() && id && a->type == GGML_TYPE_Q8_0;
+        if (id_q8_fast && (!dev->shaders.count("id_q8_fast_r4") ||
+                           (id_q8_fast_mode() == 2 && !dev->shaders.count("id_gu_q8_fast_r2")))) {
+            fprintf(stderr, "[ggml-agx] GGML_AGX_ID_Q8_FAST is set, but the kernel pack has no id_q8_fast_r4 / "
+                            "id_gu_q8_fast_r2: build the pack with GGML_AGX_ID_Q8_FAST=1\n");
+            return false;
+        }
+#else
+        constexpr bool id_q8_fast = false;
+#endif
+#ifdef BA_G13
+        // GGML_AGX_TILE_Q4_0=1 (off by default; needs a pack built with the same switch): a dense Q4_0 product
+        // of four or more columns takes the four-column tile, as Q4_K, Q6_K, Q8_0 and F32 do, instead of one
+        // weight pass per column. DFlash drafts are Q4_0 and multiply n_max + 1 columns at once.
+        static const bool tile_q4_0_on = [] {
+            const char *e = getenv("GGML_AGX_TILE_Q4_0");
+            return e && !strcmp(e, "1");
+        }();
+        const bool tile_q4_0 = tile_q4_0_on && dev->experiments() && !id && a->type == GGML_TYPE_Q4_0;
+        if (tile_q4_0 && !dev->shaders.count("tile_q4_0")) {
+            fprintf(stderr, "[ggml-agx] GGML_AGX_TILE_Q4_0=1, but the kernel pack has no tile_q4_0: build the "
+                            "pack with the same switch\n");
+            return false;
+        }
+#else
+        constexpr bool tile_q4_0 = false;
+#endif
         // Reuse each expert across a tile of 32 routed input vectors. With
         // too few tokens the padding per active expert dominates the work.
         if (indexed_mm && id && coop && allow_half && slots == 8 && tokens >= 32 &&
@@ -1428,6 +1559,73 @@ bool Plan::node(Tensor t)
             return emit("prep8", prep) &&
                    emit(std::string("id_mm_") + fmt + suffix, mm, ggml_row_size(a->type, k) * n * tiles);
         }
+#ifdef BA_G13
+        // GGML_AGX_Q36_TURBO=1: medium-batch grouped BN=8 register-fed matrix-unit routed experts
+        // (32 <= tokens < experts for Q4_K, or Q8_0 up to max_group when !id_mm_q8; both require
+        // k >= 512 && n >= 512 unless pair_id_mmr is set).
+        const Q36TurboCfg &q36 = q36_turbo_cfg();
+        if (q36.on && q36.allow_id_mmr && indexed_mm && id && coop && slots == 8 && tokens >= 32 &&
+            tokens <= max_group && (b->ne[1] == 1 || b->ne[1] == slots) &&
+            (q36.pair_id_mmr || (k >= 512 && n >= 512)) &&
+            ((a->type == GGML_TYPE_Q4_K && tokens < a->ne[2] && k % 256 == 0 && n % 16 == 0) ||
+             (a->type == GGML_TYPE_Q8_0 && (tokens < a->ne[2] || !id_mm_q8) && k % 32 == 0 && n % 32 == 0)) &&
+            ggml_nbytes(a) <= UINT32_MAX && ggml_nbytes(b) <= UINT32_MAX && ggml_nbytes(t) <= UINT32_MAX &&
+            ggml_nbytes(c) / 4 <= UINT32_MAX &&
+            !((args.buffers[0] | args.buffers[1] | args.buffers[2] | args.buffers[5]) % 16) &&
+            ba_prepare_scratch(dev->dev) == 0) {
+            const u32 experts = a->ne[2], inputs = b->ne[1];
+            const u32 active_max = std::min(experts, slots * tokens);
+            const u32 tiles = active_max + (slots * tokens - active_max) / 8u;
+            const u32 ids_offset = 1u + 2u * tiles;
+            const size_t work = ggml_row_size(a->type, k) * n * tiles;
+            if ((ids_offset + tiles * 8u) * sizeof(u32) <= BA_SCRATCH_BYTES && work <= command_budget) {
+                const bool is_q4k = a->type == GGML_TYPE_Q4_K;
+                ba_args prep = {{args.buffers[5], BA_SCRATCH_VA, args.buffers[2]},
+                                {slots, tokens, 1u, args.push[11], 0u, experts, 0u, 0u, 8u, ids_offset,
+                                 n, n, n * slots},
+                                {1u, 1u, 1u},
+                                0};
+                ba_args mm = {{args.buffers[0], args.buffers[1], args.buffers[2], 0, BA_SCRATCH_VA},
+                              {k, n, slots, inputs, ids_offset, 0x000f000fu, 0x0f0f0f0fu, 0x30303030u, 0x4b800000u},
+                              {n / (is_q4k ? 16u : 32u), tiles, 1u},
+                              0};
+                return emit("prep8", prep) &&
+                       emit(is_q4k ? "id_mmr_q4k_16x8" : "id_mmr_q8_32x8", mm, work);
+            }
+        }
+        // GGML_AGX_ID_Q4K_V3=1: every routed Q4_K product left by the tiled path above. This replaces the
+        // one-token kernels (id_q4_k_<K>_<rows>, _p1), the two-to-four-token tiles (_b2, _w4, ...) and the
+        // generic id_q4_k of larger batches. Every byte offset the kernel forms fits 32 bits.
+        if (id_q4k_v3_enabled() && dev->experiments() && id && a->type == GGML_TYPE_Q4_K && slots == 8 &&
+            k % 256 == 0 && n % 8 == 0 &&
+            (b->ne[1] == 1 || b->ne[1] == slots) && c->nb[1] % 16 == 0 && ggml_nbytes(a) <= UINT32_MAX &&
+            ggml_nbytes(b) <= UINT32_MAX && ggml_nbytes(t) <= UINT32_MAX && ggml_nbytes(c) <= UINT32_MAX &&
+            !((args.buffers[0] | args.buffers[1] | args.buffers[2] | args.buffers[5]) % 16)) {
+            if (!id_q4k_v3_kernels(dev))
+                return false;
+            const u32 inputs = b->ne[1];
+            const size_t per_token = ggml_row_size(a->type, k) * n * slots;
+            const size_t limit = std::max(size_t(1), command_budget / per_token);
+            ba_args v3 = id_q4k_v3_args(k, n, inputs, a->ne[2], c->nb[1] / 4);
+            v3.buffers[0] = args.buffers[0];
+            v3.buffers[1] = args.buffers[1];
+            v3.buffers[2] = args.buffers[2];
+            v3.buffers[5] = args.buffers[5];
+            v3.groups[0] = n / 8;
+            v3.groups[2] = 1;
+            for (u32 first = 0; first < tokens;) {
+                const u32 batch = std::min(limit, size_t(tokens - first));
+                v3.groups[1] = batch * slots;
+                if (!emit("id_q4k_v3", v3, batch * per_token))
+                    return false;
+                v3.buffers[1] += size_t(batch) * inputs * k * 4;
+                v3.buffers[2] += size_t(batch) * slots * n * 4;
+                v3.buffers[5] += size_t(batch) * c->nb[1];
+                first += batch;
+            }
+            return true;
+        }
+#endif
         // Compile only measured expert widths. Keep arbitrary sizes, tails
         // and prefill on the generic indexed path.
         static const bool packed = getenv("GGML_AGX_DISABLE_EXPERT") == nullptr;
@@ -1793,6 +1991,31 @@ bool Plan::node(Tensor t)
             args.groups[1] = 1;
             return emit("mv_q8_fast_r4", args, ggml_row_size(a->type, k) * n);
         }
+        // GGML_AGX_Q36_TURBO=1: route 1-token dense Q8_0 projections (K >= 512, K % 256 == 0, N >= 16, N % 4 == 0)
+        // to mv_q8_fast_r4/r2 instead of legacy mv_q8_0_2048_1/2, mv_q8_0_512_4, or generic mv_q8_0.
+        if (q36_turbo_enabled() && !id && tokens == 1 && a->type == GGML_TYPE_Q8_0 &&
+            k >= 512 && k % 256 == 0 && n >= 16 && n % 4 == 0 && ggml_nbytes(a) <= UINT32_MAX &&
+            !((args.buffers[0] | args.buffers[1] | args.buffers[2]) % 16)) {
+            const u32 rows = (n >= 512 && n % 8 == 0) ? 4u : 2u;
+            const char *kname = rows == 4u ? "mv_q8_fast_r4" : "mv_q8_fast_r2";
+            args.groups[0] = n / (2u * rows);
+            args.groups[1] = 1;
+            return emit(kname, args, ggml_row_size(a->type, k) * n);
+        }
+        // GGML_AGX_Q36_FAST=1: Qwen3.6 attn_output and ssm_out, which otherwise reach the generic mv_q8_0 at
+        // the end of this branch (one row per workgroup). The same kernel already takes K=4096 with N > 2048.
+        if (q36_fast_enabled() && dev->experiments() && !id && tokens == 1 && a->type == GGML_TYPE_Q8_0 &&
+            k == 4096 && n == 2048 &&
+            ggml_nbytes(a) <= UINT32_MAX && !((args.buffers[0] | args.buffers[1] | args.buffers[2]) % 16)) {
+            if (!dev->shaders.count("mv_q8_fast_r4")) {
+                fprintf(stderr, "[ggml-agx] GGML_AGX_Q36_FAST is on, but the kernel pack has no mv_q8_fast_r4: "
+                                "rebuild the pack from this tree\n");
+                return false;
+            }
+            args.groups[0] = n / 8;
+            args.groups[1] = 1;
+            return emit("mv_q8_fast_r4", args, ggml_row_size(a->type, k) * n);
+        }
 #endif
         if (!id && tokens == 1 && a->type == GGML_TYPE_Q8_0 && n % 4 == 0 &&
             (((k == 256 || k == 512) && n >= 2048) || (k == 2048 && n >= 512))) {
@@ -1987,6 +2210,11 @@ bool Plan::node(Tensor t)
             return emit(std::string("dense_") + fmt, mm, per_token);
         }
         const size_t limit = std::max(size_t(1), command_budget / per_token);
+        // id_q8_fast_r4 reads the argument block of id_q8_0 and addresses tokens the same way, so only the
+        // kernel and its row tile change: eight rows per workgroup, Y still one routed (token, slot) each.
+        // Its inner loop covers 256 columns, and it hard-codes eight slots.
+        const bool fast_id = id_q8_fast && slots == 8 && k % 256 == 0 && n % 8 == 0 &&
+                             (b->ne[1] == 1 || b->ne[1] == slots) && ggml_nbytes(a) <= UINT32_MAX;
         for (u32 first = 0; first < tokens;) {
             u32 batch = std::min(limit, size_t(tokens - first));
             if (batch < tokens - first && batch % 4) {
@@ -1994,12 +2222,17 @@ bool Plan::node(Tensor t)
                 if (!batch)
                     return false;
             }
-            bool multi = tile && batch >= 4;
+            // Q4_0 has the tile_ kernel only, so it joins here and not in the cooperative-matrix paths above.
+            bool multi = (tile || tile_q4_0) && batch >= 4;
             if (multi)
                 batch -= batch % 4;
-            args.groups[0] = multi ? n : ceildiv(n, rm);
+            // Word loads of the IDs and vec4 loads of the input need aligned bases, per batch.
+            const bool fast = fast_id &&
+                              !((args.buffers[0] | args.buffers[1] | args.buffers[2] | args.buffers[5]) % 16);
+            args.groups[0] = multi ? n : (fast ? n / 8 : ceildiv(n, rm));
             args.groups[1] = multi ? batch / 4 : batch * slots;
-            if (!emit(multi ? std::string("tile_") + fmt : shader, args, batch * per_token))
+            if (!emit(multi ? std::string("tile_") + fmt : (fast ? std::string("id_q8_fast_r4") : shader), args,
+                      batch * per_token))
                 return false;
             args.buffers[1] += size_t(batch) * args.push[5] * 4;
             args.buffers[2] += size_t(batch) * args.push[6] * 4;
@@ -2578,8 +2811,10 @@ static bool sum_eight(Plan &p, const ggml_cgraph *graph, int first, bool weighte
             return false;
     }
     if (weighted) {
+        const int64_t lo = (verify || q36_turbo_enabled()) ? 1 : 256;
+        const int64_t hi = (verify && !q36_turbo_enabled()) ? 16 : 1024;
         if (root != graph->nodes[first - 9] || !ggml_node_has_n_uses(graph, first - 9, 8) ||
-            root->ne[0] != 2048 || root->ne[2] < (verify ? 1 : 256) || root->ne[2] > (verify ? 16 : 1024) ||
+            root->ne[0] != 2048 || root->ne[2] < lo || root->ne[2] > hi ||
             !(dst->flags & GGML_TENSOR_FLAG_COMPUTE) || !p.dev->shaders.count("weighted8"))
             return false;
         for (int i = 0; i < 8; ++i) {
@@ -2622,7 +2857,7 @@ static bool rms_mul(Plan &p, const ggml_cgraph *graph, int first)
     static const bool enabled = option && !strcmp(option, "1");
     const int64_t k = graph->nodes[first]->ne[0];
     const bool wide = k >= 512 && k % 256 == 0 && k != 2048 && k != 8192 && p.dev->shaders.count("rms_wide_mul");
-    if (!(wide || (enabled && k == 2048)) || !graph->use_counts || !graph->visited_hash_set.size ||
+    if (!(wide || ((enabled || q36_turbo_enabled()) && k == 2048)) || !graph->use_counts || !graph->visited_hash_set.size ||
         !ggml_can_fuse(graph, first, {GGML_OP_RMS_NORM, GGML_OP_MUL}))
         return false;
     Tensor norm = graph->nodes[first], dst = graph->nodes[first + 1];
@@ -2660,6 +2895,69 @@ static bool safe_output(Plan &p, Tensor dst, Tensor src, bool pointwise = false)
     const u64 d = p.addr(dst), s = p.addr(src);
     return p.valid && ((pointwise && d == s) || d + ggml_nbytes(dst) <= s || s + ggml_nbytes(src) <= d);
 }
+
+#ifdef BA_G13
+// GGML_AGX_ID_Q4K_V3=1: routed Q4_K gate + up + SwiGLU as one launch of id_gu_q4k_v3. The graph pattern is that
+// of expert_gu_swiglu below, which this precedes, with K any multiple of 256 and any number of tokens that the
+// tiled id_mm path cannot take (it reuses an expert across 32 routed inputs, which wins on large batches).
+// The two products are never stored: each has one use, the GLU, and is neither a view nor an output.
+static bool expert_gu_q4k_v3(Plan &p, const ggml_cgraph *graph, int &j)
+{
+    if (!id_q4k_v3_enabled() || !p.dev->experiments() || !graph->use_counts || !graph->visited_hash_set.size ||
+        j + 2 >= graph->n_nodes)
+        return false;
+    Tensor n0 = graph->nodes[j], n1 = graph->nodes[j + 1], glu = graph->nodes[j + 2];
+    if (n0->op != GGML_OP_MUL_MAT_ID || n1->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU ||
+        has_matmul_scales(n0) || has_matmul_scales(n1) ||
+        ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->op_params[1] != 0 ||
+        !ggml_node_has_n_uses(graph, j, 1) || !ggml_node_has_n_uses(graph, j + 1, 1) ||
+        !(n1->flags & GGML_TENSOR_FLAG_COMPUTE) || !(glu->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        ((n0->flags | n1->flags) & GGML_TENSOR_FLAG_OUTPUT))
+        return false;
+    Tensor gate = glu->src[0], up = glu->src[1];
+    if (!((gate == n0 && up == n1) || (gate == n1 && up == n0)))
+        return false;
+    Tensor wg = gate->src[0], wu = up->src[0], x = gate->src[1], ids = gate->src[2];
+    if (!wg || !wu || !x || !ids || up->src[1] != x || up->src[2] != ids || gate->src[3] || up->src[3] ||
+        wg->type != GGML_TYPE_Q4_K || wu->type != GGML_TYPE_Q4_K || x->type != GGML_TYPE_F32 ||
+        ids->type != GGML_TYPE_I32 || gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
+        glu->type != GGML_TYPE_F32 || wg->ne[0] != wu->ne[0] || wg->ne[1] != wu->ne[1] ||
+        wg->ne[2] != wu->ne[2] || wg->ne[3] != 1 || wu->ne[3] != 1 || x->ne[3] != 1 || ids->ne[0] != 8 ||
+        (x->ne[1] != 1 && x->ne[1] != ids->ne[0]) || wg->ne[0] % 256 != 0 || wg->ne[1] % 4 != 0 ||
+        !ggml_is_contiguous(wg) || !ggml_is_contiguous(wu) || !ggml_is_contiguous(x) ||
+        !ggml_is_contiguous(glu) || ids->nb[0] != 4 || ids->nb[1] % 4 || wg->view_offs % 16 ||
+        wu->view_offs % 16 || x->view_offs % 16 || ids->view_offs % 16 || glu->view_offs % 16)
+        return false;
+    const u32 k = wg->ne[0], n = wg->ne[1], experts = wg->ne[2], slots = ids->ne[0], tokens = ids->ne[1];
+    const size_t work = ggml_row_size(GGML_TYPE_Q4_K, k) * n * slots * tokens * 2;
+    if ((tokens >= 32 && tokens >= experts) || work > command_budget || ggml_nbytes(wg) > UINT32_MAX ||
+        ggml_nbytes(wu) > UINT32_MAX || ggml_nbytes(x) > UINT32_MAX || ggml_nbytes(glu) > UINT32_MAX ||
+        ggml_nbytes(ids) > UINT32_MAX)
+        return false;
+    const u64 awg = p.addr(wg), awu = p.addr(wu), ax = p.addr(x), aids = p.addr(ids), adst = p.addr(glu);
+    if (!p.valid || (awg | awu | ax | aids | adst) % 16 || !safe_output(p, glu, wg) ||
+        !safe_output(p, glu, wu) || !safe_output(p, glu, x) || !safe_output(p, glu, ids))
+        return false;
+    if (!id_q4k_v3_kernels(p.dev)) {
+        // Fail the graph here: expert_gu_swiglu must not take the pattern quietly in its place.
+        p.valid = false;
+        return false;
+    }
+    ba_args args = id_q4k_v3_args(k, n, x->ne[1], experts, ids->nb[1] / 4);
+    args.buffers[0] = awg;
+    args.buffers[1] = ax;
+    args.buffers[2] = adst;
+    args.buffers[3] = awu;
+    args.buffers[5] = aids;
+    args.groups[0] = n / 4;
+    args.groups[1] = slots * tokens;
+    args.groups[2] = 1;
+    if (!p.emit("id_gu_q4k_v3", args, work))
+        return false;
+    j += 2;
+    return true;
+}
+#endif
 
 // Fused routed-expert gate + up + SwiGLU (Q4_K / Q5_K, K=2048, width 1 or 4).
 // Opt-in via GGML_AGX_EXPERT_GU=f32|hfma|pf32|phfma.
@@ -2725,6 +3023,58 @@ static bool expert_gu_swiglu(Plan &p, const ggml_cgraph *graph, int &j)
     j += 2;
     return true;
 }
+
+#ifdef BA_G13
+// Fused routed-expert gate + up + SwiGLU for Q8_0 (K a multiple of 256, one to four tokens).
+// Opt-in via GGML_AGX_ID_Q8_FAST=gu. Larger batches keep the separate products.
+static bool expert_gu_q8_fast(Plan &p, const ggml_cgraph *graph, int &j)
+{
+    if (id_q8_fast_mode() != 2 || !p.dev->experiments() || !graph->use_counts || !graph->visited_hash_set.size ||
+        j + 2 >= graph->n_nodes)
+        return false;
+    Tensor n0 = graph->nodes[j], n1 = graph->nodes[j + 1], glu = graph->nodes[j + 2];
+    if (n0->op != GGML_OP_MUL_MAT_ID || n1->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU ||
+        has_matmul_scales(n0) || has_matmul_scales(n1) ||
+        ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->op_params[1] != 0 ||
+        !ggml_node_has_n_uses(graph, j, 1) || !ggml_node_has_n_uses(graph, j + 1, 1) ||
+        !(glu->flags & GGML_TENSOR_FLAG_COMPUTE))
+        return false;
+    Tensor gate = glu->src[0], up = glu->src[1];
+    if (!((gate == n0 && up == n1) || (gate == n1 && up == n0)))
+        return false;
+    Tensor wg = gate->src[0], wu = up->src[0], x = gate->src[1], ids = gate->src[2];
+    if (!wg || !wu || !x || !ids || up->src[1] != x || up->src[2] != ids || gate->src[3] || up->src[3] ||
+        wg->type != GGML_TYPE_Q8_0 || wu->type != GGML_TYPE_Q8_0 ||
+        x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || glu->type != GGML_TYPE_F32 ||
+        gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
+        wg->ne[0] % 256 != 0 || wg->ne[0] != wu->ne[0] || wg->ne[1] != wu->ne[1] || wg->ne[2] != wu->ne[2] ||
+        wg->ne[3] != 1 || wu->ne[3] != 1 || wg->ne[1] % 4 != 0 || x->ne[0] != wg->ne[0] || x->ne[1] != 1 ||
+        x->ne[3] != 1 || ids->ne[0] != 8 || ids->ne[1] < 1 || ids->ne[1] > 4 || x->ne[2] != ids->ne[1] ||
+        glu->ne[0] != wg->ne[1] || glu->ne[1] != ids->ne[0] || glu->ne[2] != ids->ne[1] ||
+        !ggml_is_contiguous(wg) || !ggml_is_contiguous(wu) || !ggml_is_contiguous(x) ||
+        !ggml_is_contiguous(glu) || ids->nb[0] != 4 || ids->nb[1] % 4 ||
+        wg->view_offs % 16 || wu->view_offs % 16 || x->view_offs % 16 ||
+        ids->view_offs % 16 || glu->view_offs % 16 ||
+        ggml_nbytes(wg) > UINT32_MAX || ggml_nbytes(wu) > UINT32_MAX || ggml_nbytes(ids) / 4 > UINT32_MAX)
+        return false;
+    const u32 k = wg->ne[0], n = wg->ne[1], experts = wg->ne[2], slots = ids->ne[0], tokens = ids->ne[1];
+    if (!p.dev->shaders.count("id_gu_q8_fast_r2"))
+        return false;
+    const u64 awg = p.addr(wg), awu = p.addr(wu), ax = p.addr(x), aids = p.addr(ids), adst = p.addr(glu);
+    if (!p.valid || (awg | awu | ax | aids | adst) % 16 ||
+        !safe_output(p, glu, wg) || !safe_output(p, glu, wu) ||
+        !safe_output(p, glu, x) || !safe_output(p, glu, ids))
+        return false;
+    // The argument block of id_q8_0, with one shared input row per token.
+    ba_args args = {{awg, ax, adst, awu, 0, aids},
+                    {k, k, k, n, k * n, k, slots * n, 0u, slots, 1u, experts, u32(ids->nb[1] / 4)},
+                    {n / 4, slots * tokens, 1u}, 0};
+    if (!p.emit("id_gu_q8_fast_r2", args, ggml_row_size(wg->type, k) * n * slots * tokens * 2))
+        return false;
+    j += 2;
+    return true;
+}
+#endif
 
 // Fused shared-expert Q8_0 gate + up + SwiGLU (K=2048, width 4).
 // Opt-in via GGML_AGX_Q8_GU=f32|hfma|k2f32|k2hfma|k4hfma.
@@ -3087,6 +3437,7 @@ static bool prefill_gate(Plan &p, const ggml_cgraph *graph, int &j, unsigned ver
 
 #include "verify-fuse.h"
 #include "dense-fuse.h"
+#include "q36-turbo.h"
 #include "barrier-elide.h"
 #include "solo3-block.h"
 
@@ -3102,19 +3453,28 @@ static ggml_status plan_node(Plan &p, const ggml_cgraph *graph, int &j, bool *de
         bool done = false;
 #ifdef BA_G13
         const bool attention = s3_block(p, graph, j, fps);
-        const bool fused = attention || dense_fuse(p, graph, j);
+        const bool turbo = !attention && q36_turbo_fuse(p, graph, j);
+        const bool fused = attention || (!turbo && dense_fuse(p, graph, j));
 #else
-        constexpr bool attention = false, fused = false;
+        constexpr bool attention = false, turbo = false, fused = false;
         (void)fps;
 #endif
         if (dense)
             *dense = fused;
         if (block)
             *block = attention;
-        if (fused || verify_fuse(p, graph, j)) {
+        if (turbo || fused || verify_fuse(p, graph, j)) {
             done = true;
+#ifdef BA_G13
+        } else if (t->op == GGML_OP_MUL_MAT_ID && expert_gu_q4k_v3(p, graph, j)) {
+            done = true;
+#endif
         } else if (t->op == GGML_OP_MUL_MAT_ID && expert_gu_swiglu(p, graph, j)) {
             done = true;
+#ifdef BA_G13
+        } else if (t->op == GGML_OP_MUL_MAT_ID && expert_gu_q8_fast(p, graph, j)) {
+            done = true;
+#endif
         } else if (t->op == GGML_OP_MUL_MAT && q8_gu_swiglu(p, graph, j)) {
             done = true;
 #ifdef BA_G13
@@ -3136,8 +3496,9 @@ static ggml_status plan_node(Plan &p, const ggml_cgraph *graph, int &j, bool *de
             done = true;
         } else {
             static const char *weight_opt = getenv("GGML_AGX_WEIGHTED8");
-            if (weight_opt && !strcmp(weight_opt, "1") && t->op == GGML_OP_MUL && j + 15 < graph->n_nodes &&
-                p.dev->permits(BA_WEIGHTED8) && graph->nodes[j + 9]->op == GGML_OP_ADD && sum_eight(p, graph, j + 9, true)) {
+            if (((weight_opt && !strcmp(weight_opt, "1")) || q36_turbo_enabled()) && t->op == GGML_OP_MUL &&
+                j + 15 < graph->n_nodes && p.dev->permits(BA_WEIGHTED8) &&
+                graph->nodes[j + 9]->op == GGML_OP_ADD && sum_eight(p, graph, j + 9, true)) {
                 j += 15;
                 done = true;
             } else if (t->op == GGML_OP_ADD && sum_eight(p, graph, j)) {
@@ -3168,6 +3529,10 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph *graph)
     std::lock_guard<std::mutex> lock(d->mutex);
     if (d->failed)
         return GGML_STATUS_FAILED;
+#ifdef BA_G13
+    if (q36_turbo_enabled() && !q36_turbo_kernels(d.get()))
+        return GGML_STATUS_FAILED;
+#endif
     // Profiling intentionally synchronizes between kernels. Report those
     // numbers separately from intact-stream timing and always label them.
     using Clock = std::chrono::steady_clock;

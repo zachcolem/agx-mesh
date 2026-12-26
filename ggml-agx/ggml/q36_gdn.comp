@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT
+// Vectorized direct-state-store Gated DeltaNet (S_V = 128, K = 1, non-replay).
+// Writes the updated recurrent state directly to cache_s_l* (binding 7), eliminating
+// the 30x 1-2 MB linear_copy dispatches per token and prefill batch. Uses 128-bit
+// vec4 loads/stores for state, Q, and K (4 rows per lane, contiguous).
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint H;
+    uint n_tokens;
+    uint n_seqs;
+    uint sq1, sq2, sq3; // vec4 strides of Q (nb / 16)
+    uint sk1, sk2, sk3; // vec4 strides of K (nb / 16)
+    uint sv1, sv2, sv3; // float strides of V (nb / 4)
+    uint sb1, sb2, sb3; // float strides of G/Beta (nb / 4)
+    uint neq1, rq3;
+    float scale;
+};
+
+layout(std430, binding = 0) readonly  buffer QBuf        { vec4  data_q[];         };
+layout(std430, binding = 1) readonly  buffer KBuf        { vec4  data_k[];         };
+layout(std430, binding = 2) readonly  buffer VBuf        { float data_v[];         };
+layout(std430, binding = 3) readonly  buffer GBuf        { float data_g[];         };
+layout(std430, binding = 4) readonly  buffer BetaBuf     { float data_beta[];      };
+layout(std430, binding = 5) readonly  buffer StateInBuf  { vec4  data_state[];     };
+layout(std430, binding = 6) writeonly buffer DstBuf      { float data_dst[];       };
+layout(std430, binding = 7) writeonly buffer StateOutBuf { vec4  data_state_out[]; };
+
+void main() {
+    const uint head_id = gl_WorkGroupID.x;
+    const uint seq_id  = gl_WorkGroupID.y;
+    const uint col     = gl_WorkGroupID.z;
+    const uint lane    = gl_SubgroupInvocationID;
+
+    const uint iq1 = head_id % neq1;
+    const uint iq3 = seq_id / rq3;
+
+    // Each column has 128 floats = 32 vec4s; lane owns 4 contiguous rows.
+    const uint s_vec_idx = ((seq_id * H + head_id) * 128u + col) * 32u + lane;
+    vec4 sv = data_state[s_vec_idx];
+
+    uint attn_off = (seq_id * n_tokens * H + head_id) * 128u + col;
+    uint q_base   = iq3 * sq3 + iq1 * sq1 + lane;
+    uint k_base   = iq3 * sk3 + iq1 * sk1 + lane;
+    uint v_base   = seq_id * sv3 + head_id * sv1 + col;
+    uint gb_base  = seq_id * sb3 + head_id * sb1;
+
+    [[dont_unroll]] for (uint t = 0u; t < n_tokens; ++t) {
+        const vec4 kv       = data_k[k_base + t * sk2];
+        const vec4 qv       = data_q[q_base + t * sq2];
+        const float v_val   = data_v[v_base + t * sv2];
+        const float g_exp   = exp(data_g[gb_base + t * sb2]);
+        const float b_val   = data_beta[gb_base + t * sb2];
+
+        const vec4 gs       = sv * g_exp;
+        const float kv_col  = subgroupAdd(dot(gs, kv));
+        const float delta   = (v_val - kv_col) * b_val;
+        sv                  = fma(kv, vec4(delta), gs);
+        const float out_col = subgroupAdd(dot(sv, qv));
+
+        if (lane == 0u) {
+            data_dst[attn_off] = out_col * scale;
+        }
+        attn_off += 128u * H;
+    }
+
+    data_state_out[s_vec_idx] = sv;
+}

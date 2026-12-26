@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_quad : require
+
+// G13S routed Q4_K experts (MUL_MAT_ID), eight slots a token, any number of tokens.
+// Aligned bindings, K positive and divisible by 256, N divisible by 8.
+// Standard Q4_K blocks: a 16-byte header followed by 32 uint payloads.
+// Zero-conversion binary16 subnormal decoding into FP32 FMAs, as q4k_v3_r8.comp.
+//
+// Workgroup (x, y): y is the routed pair token * 8 + slot, x a group of rows of that
+// pair's expert. One 32-thread subgroup handles one 256-weight block of eight rows per
+// loop pass. Without GATE_UP they are eight consecutive rows of one projection. With
+// GATE_UP they are four gate rows (binding 0) and the same four up rows (binding 3) and
+// the kernel stores silu(gate) * up, the whole routed half of the SwiGLU FFN.
+//
+// An ID outside [0, experts) stores zeros, as ggml's -1 does.
+layout(local_size_x = 32) in;
+#ifdef GATE_UP
+layout(std430, binding = 3) readonly buffer UpHeaders { uvec4 uh[]; };
+layout(std430, binding = 3) readonly buffer UpQuants { uint uq[]; };
+#define ROWS 4
+#else
+#define ROWS 8
+#endif
+layout(std430, binding = 0) readonly buffer Headers { uvec4 header[]; };
+layout(std430, binding = 0) readonly buffer Quants { uint qs[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(std430, binding = 5) readonly buffer Ids { uint ids[]; };
+layout(push_constant) uniform Shape {
+    uint k, sa, sb, n;
+    // Uniform loop constants: 0x000f000f, 0x00f000f0, 0x003f003f, 2^-24, 2^-20.
+    uint lo, hi, sm;
+    float xl, xh;
+    // xshift is 3 when the eight slots of a token share one input row, 0 when each
+    // slot has its own. experts and id_stride describe the ID tensor.
+    uint xshift, experts, id_stride;
+} p;
+#define LO p.lo
+#define HI p.hi
+#define SM p.sm
+#define X_SCALE vec2(p.xl, p.xh)
+
+vec4 nibbles(uint v, uint mask) {
+    return vec4(unpackHalf2x16(v & mask), unpackHalf2x16((v >> 8) & mask)).xzyw;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint pair = gl_WorkGroupID.y;
+    uint first = gl_WorkGroupID.x * ROWS;
+    uint out0 = pair * p.n + first;
+    uint expert = ids[(pair >> 3) * p.id_stride + (pair & 7)];
+    if (expert >= p.experts) {
+        if (lane < ROWS) y[out0 + lane] = 0.0;
+        return;
+    }
+    float acc[8];
+    [[unroll]] for (uint r = 0; r < 8; ++r) acc[r] = 0.0;
+
+    uint blocks = p.k / 256, t = lane / 2;
+    uint i = (pair >> p.xshift) * (p.k / 4);
+    uint end = i + p.k / 4;
+    i += lane + 8 * (lane / 8);
+    uint stride = blocks * 36;
+    uint hstride = blocks * 9;
+    uint row0 = expert * p.n + first;
+    uint qa = row0 * stride + 4 + lane;
+    uint ha0 = (row0 + (lane & 3)) * hstride;
+#ifndef GATE_UP
+    uint ha1 = ha0 + 4 * hstride;
+#endif
+
+    uint shift = (t & 4) * 4;
+    bool upper = t >= 8;
+    uint sh = shift + (upper ? 2 : 0);
+    uint keep = upper ? 0x30303030u : 0x3f3f3f3fu;
+    uint lmask = upper ? 0x0f0fu : 0u;
+    uint hmask = upper ? 0xf0f0u : 0u;
+
+    [[dont_unroll]] do {
+        uint q[8];
+#ifdef GATE_UP
+        uvec4 h[2] = uvec4[2](header[ha0], uh[ha0]);
+        [[unroll]] for (uint r = 0; r < 4; ++r) {
+            q[r] = qs[qa + stride * r];
+            q[r + 4] = uq[qa + stride * r];
+        }
+#else
+        uvec4 h[2] = uvec4[2](header[ha0], header[ha1]);
+        [[unroll]] for (uint r = 0; r < 8; ++r)
+            q[r] = qs[qa + stride * r];
+#endif
+        uint sm[2];
+        [[unroll]] for (uint j = 0; j < 2; ++j) {
+            uint s = h[j].y >> sh, m = h[j].z >> sh, e = h[j].w >> shift;
+            sm[j] = (((s & 0xffffu) | (m << 16)) & keep) | (e & lmask) | ((e & hmask) << 12);
+        }
+        vec4 x0 = x[i], x2 = x[i + 8];
+        vec2 sx = vec2(dot(x0, vec4(1)), dot(x2, vec4(1))) * X_SCALE;
+        [[unroll]] for (uint r = 0; r < 8; ++r) {
+            float low = dot(x0, nibbles(q[r], LO));
+            float high = dot(x2, nibbles(q[r], HI));
+            // q and sx use 2^-24 and 2^-20. Matching scale/min factors
+            // use 2^-20 and 2^-24, so BOTH products have exponent -44.
+            vec2 dm = unpackHalf2x16(subgroupQuadBroadcast(h[r / 4].x, r % 4));
+            vec2 a = unpackHalf2x16(subgroupQuadBroadcast((sm[r / 4] & SM) << 4, r % 4));
+            vec2 c = unpackHalf2x16(subgroupQuadBroadcast((sm[r / 4] >> 8) & SM, r % 4));
+            float sc = fma(a.x, low, c.x * high);
+            float mn = fma(a.y, sx.x, c.y * sx.y);
+            acc[r] = fma(dm.x, sc, fma(-dm.y, mn, acc[r]));
+        }
+        qa += 36;
+        ha0 += 9;
+#ifndef GATE_UP
+        ha1 += 9;
+#endif
+        i += 64;
+    } while (i < end);
+
+    [[unroll]] for (uint r = 0; r < 8; ++r)
+        acc[r] = subgroupAdd(acc[r]) * 17592186044416.0; // 2^44
+    if (subgroupElect()) {
+#ifdef GATE_UP
+        // Not precise, as in ffn_gate_up_glu_q4k_r4.comp: the qualifier would reach back
+        // through acc into the loop, where glslc -O keeps it on the first row only.
+        [[unroll]] for (uint r = 0; r < 4; ++r) {
+            float silu = acc[r] / (1.0 + exp(-acc[r]));
+            y[out0 + r] = silu * acc[r + 4];
+        }
+#else
+        [[unroll]] for (uint r = 0; r < 8; ++r)
+            y[out0 + r] = acc[r];
+#endif
+    }
+}

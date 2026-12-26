@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+// Vectorized 2048-wide residual/norm fusions for Qwen3.6 (b=1 decode and b>1 prefill).
+//   SHARED_GATE_RMS: shared_expert_gate (F32 2048x1) + sigmoid + mul + add(moe_out)
+//                    + add(residual) -> updated + rms_norm(2048) * gain -> norm_out.
+//   ADD_RMS_2048:    x + residual -> updated + rms_norm(2048) * gain -> norm_out.
+// Both keep all 8 floats/thread (2 vec4s) in registers with zero re-read of updated.
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Args { float eps; } p;
+
+#if defined(SHARED_GATE_RMS)
+layout(std430, binding = 0) readonly  buffer GateW   { vec4 wg[];       };
+layout(std430, binding = 1) readonly  buffer Input   { vec4 x[];        };
+layout(std430, binding = 2) readonly  buffer Shared  { vec4 sv[];       };
+layout(std430, binding = 3) readonly  buffer Routed  { vec4 rt[];       };
+layout(std430, binding = 4) readonly  buffer Resid   { vec4 res[];      };
+layout(std430, binding = 5) readonly  buffer Gain    { vec4 nw[];       };
+layout(std430, binding = 6) writeonly buffer Updated { vec4 updated[];  };
+layout(std430, binding = 7) writeonly buffer NormOut { vec4 norm_out[]; };
+
+shared float sh_gate[8];
+shared float sh_rms[8];
+
+void main() {
+    const uint lid  = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg   = gl_SubgroupID;
+    const uint base = gl_WorkGroupID.x * 512u;
+
+    const vec4 w0 = wg[lid],        x0 = x[base + lid];
+    const vec4 w1 = wg[lid + 256u], x1 = x[base + lid + 256u];
+    const float acc = dot(x0, w0) + dot(x1, w1);
+
+    const float s = subgroupAdd(acc);
+    if (lane == 0u) sh_gate[sg] = s;
+    barrier();
+
+    const float r = sh_gate[lane & 7u];
+    const float logit = subgroupAdd(lane < 8u ? r : 0.0);
+    precise const float gate = 1.0 / (1.0 + exp(-logit));
+
+    const vec4 s0 = sv[base + lid],        r0 = rt[base + lid],        k0 = res[base + lid];
+    const vec4 s1 = sv[base + lid + 256u], r1 = rt[base + lid + 256u], k1 = res[base + lid + 256u];
+
+    precise const vec4 f0 = r0 + gate * s0;
+    precise const vec4 f1 = r1 + gate * s1;
+    precise const vec4 v0 = f0 + k0;
+    precise const vec4 v1 = f1 + k1;
+
+    updated[base + lid]        = v0;
+    updated[base + lid + 256u] = v1;
+
+    const float ss = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    if (lane == 0u) sh_rms[sg] = ss;
+    barrier();
+
+    const float rs = sh_rms[lane & 7u];
+    const float total_ss = subgroupAdd(lane < 8u ? rs : 0.0);
+    precise const float scale = inversesqrt(total_ss / 2048.0 + p.eps);
+
+    const vec4 g0 = nw[lid], g1 = nw[lid + 256u];
+    precise const vec4 n0 = v0 * scale;
+    precise const vec4 n1 = v1 * scale;
+    norm_out[base + lid]        = n0 * g0;
+    norm_out[base + lid + 256u] = n1 * g1;
+}
+
+#elif defined(ADD_RMS_2048)
+layout(std430, binding = 0) readonly  buffer Delta   { vec4 x[];        };
+layout(std430, binding = 1) readonly  buffer Resid   { vec4 res[];      };
+layout(std430, binding = 2) readonly  buffer Gain    { vec4 nw[];       };
+layout(std430, binding = 3) writeonly buffer Updated { vec4 updated[];  };
+layout(std430, binding = 4) writeonly buffer NormOut { vec4 norm_out[]; };
+
+shared float sh_sum[8];
+
+void main() {
+    const uint lid  = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg   = gl_SubgroupID;
+    const uint base = gl_WorkGroupID.x * 512u;
+
+    const vec4 x0 = x[base + lid],        k0 = res[base + lid];
+    const vec4 x1 = x[base + lid + 256u], k1 = res[base + lid + 256u];
+    precise const vec4 v0 = x0 + k0;
+    precise const vec4 v1 = x1 + k1;
+
+    updated[base + lid]        = v0;
+    updated[base + lid + 256u] = v1;
+
+    const float ss = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    if (lane == 0u) sh_sum[sg] = ss;
+    barrier();
+
+    const float rs = sh_sum[lane & 7u];
+    const float total_ss = subgroupAdd(lane < 8u ? rs : 0.0);
+    precise const float scale = inversesqrt(total_ss / 2048.0 + p.eps);
+
+    const vec4 g0 = nw[lid], g1 = nw[lid + 256u];
+    precise const vec4 n0 = v0 * scale;
+    precise const vec4 n1 = v1 * scale;
+    norm_out[base + lid]        = n0 * g0;
+    norm_out[base + lid + 256u] = n1 * g1;
+}
+#endif

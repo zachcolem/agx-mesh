@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: MIT
+// Grouped register-fed 8x8x8 matrix-unit routed expert kernels for G13S medium batches (32..255 tokens).
+// Consumes prep8's BN=8 tile table in BA_SCRATCH_VA (binding 4). One 32-lane subgroup computes an
+// (8*MR) x 8 tile with zero threadgroup memory and zero barriers, reading each active expert once
+// across up to 8 routed (token, slot) pairs instead of once per pair.
+//
+// FMT=4: Q4_K (K % 256 == 0)   FMT=8: Q8_0 (K % 32 == 0)
+// FUSED_GU=0: single routed projection (down or unfused)
+// FUSED_GU=1: fused routed gate (binding 0) + up (binding 3) + SwiGLU
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#ifndef FMT
+#define FMT 4
+#endif
+#ifndef MR
+#define MR 2
+#endif
+#ifndef FUSED_GU
+#define FUSED_GU 0
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#if FMT == 4
+layout(std430, binding = 0) readonly buffer Headers  { uvec4 header[];   };
+layout(std430, binding = 0) readonly buffer Quants   { uvec2 q2[];       };
+#if FUSED_GU
+layout(std430, binding = 3) readonly buffer HeadersU { uvec4 header_u[]; };
+layout(std430, binding = 3) readonly buffer QuantsU  { uvec2 q2_u[];     };
+#endif
+#else
+struct Block { uint16_t d; i16vec4 q[4]; };
+layout(scalar, binding = 0) readonly buffer Weights  { Block w[];  };
+#if FUSED_GU
+layout(scalar, binding = 3) readonly buffer WeightsU { Block wu[]; };
+#endif
+#endif
+
+layout(std430, binding = 1) readonly  buffer Input   { vec4  x[];       };
+layout(std430, binding = 2) writeonly buffer Output  { float y[];       };
+layout(std430, binding = 4) readonly  buffer Scratch { uint  scratch[]; };
+
+layout(push_constant) uniform Shape {
+    uint k, n, slots, inputs;
+    uint ids_offset;
+    uint lo, low4, top2;
+    float xscale;
+} p;
+
+#define CMA coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define CMB coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define CMC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+#if FMT == 4
+#define MMR_X(v) ((v) * p.xscale)
+#else
+#define MMR_X(v) (v)
+#endif
+
+#define LOAD_B(mb, a, b) \
+    mb[0][0] = MMR_X(a.x); mb[0][1] = MMR_X(b.x); \
+    mb[1][0] = MMR_X(a.y); mb[1][1] = MMR_X(b.y); \
+    mb[2][0] = MMR_X(a.z); mb[2][1] = MMR_X(b.z); \
+    mb[3][0] = MMR_X(a.w); mb[3][1] = MMR_X(b.w)
+
+#define MUL_STEP(acc_m, mb, j, a0, a1) { \
+    CMA ma; \
+    ma[0] = a0; \
+    ma[1] = a1; \
+    acc_m = coopMatMulAdd(ma, mb[j], acc_m); }
+
+void main() {
+    const uint tile = gl_WorkGroupID.y;
+    if (tile >= scratch[0])
+        return;
+    const uint expert = scratch[1u + 2u * tile];
+    const uint valid  = scratch[2u + 2u * tile];
+    if (valid == 0u)
+        return;
+
+    const uint lane = gl_LocalInvocationID.x;
+    const uint lrow = ((lane >> 1) & 3u) | ((lane >> 2) & 4u);
+    const uint lcol = ((lane & 1u) << 1) | ((lane >> 1) & 4u);
+    const uint ks   = (lane & 1u) | ((lane >> 2) & 2u);
+
+    const uint id_base = p.ids_offset + tile * 8u;
+    const uint id0 = scratch[id_base + min(lcol, valid - 1u)];
+    const uint id1 = scratch[id_base + min(lcol + 1u, valid - 1u)];
+    const uint tok0 = id0 >> 16, sl0 = id0 & 0xffffu;
+    const uint tok1 = id1 >> 16, sl1 = id1 & 0xffffu;
+
+    const uint xs = p.k >> 2;
+    uint xi0 = (tok0 * p.inputs + (p.inputs == 1u ? 0u : sl0)) * xs + lrow;
+    uint xi1 = (tok1 * p.inputs + (p.inputs == 1u ? 0u : sl1)) * xs + lrow;
+
+    const uint out_row0 = tok0 * p.slots + sl0;
+    const uint out_row1 = tok1 * p.slots + sl1;
+    const uint row = gl_WorkGroupID.x * (8u * MR) + lrow;
+    const uint exp_row = expert * p.n + row;
+
+    CMC acc[MR];
+    [[unroll]] for (uint r = 0u; r < MR; ++r)
+        acc[r] = CMC(0.0);
+#if FUSED_GU
+    CMC uacc[MR];
+    [[unroll]] for (uint r = 0u; r < MR; ++r)
+        uacc[r] = CMC(0.0);
+#endif
+
+#if FMT == 4
+    const uint blocks = p.k >> 8;
+    const uint rstep  = blocks * 72u;
+    uint hi = exp_row * blocks * 9u;
+    uint qi = 2u * hi + 2u + ks;
+
+    [[dont_unroll]] for (uint b = 0u; b < blocks; ++b) {
+        [[unroll]] for (uint hf = 0u; hf < 2u; ++hf) {
+#if FUSED_GU
+            uint hd[MR], hs[MR], hm[MR], hdu[MR], hsu[MR], hmu[MR];
+            [[unroll]] for (uint r = 0u; r < MR; ++r) {
+                uvec4 h = header[hi + r * rstep];
+                hd[r] = h.x;
+                if (hf == 0u) {
+                    hs[r] = h.y;
+                    hm[r] = h.z;
+                } else {
+                    hs[r] = (h.w & p.low4) | ((h.y >> 2) & p.top2);
+                    hm[r] = ((h.w >> 4) & p.low4) | ((h.z >> 2) & p.top2);
+                }
+                uvec4 hu = header_u[hi + r * rstep];
+                hdu[r] = hu.x;
+                if (hf == 0u) {
+                    hsu[r] = hu.y;
+                    hmu[r] = hu.z;
+                } else {
+                    hsu[r] = (hu.w & p.low4) | ((hu.y >> 2) & p.top2);
+                    hmu[r] = ((hu.w >> 4) & p.low4) | ((hu.z >> 2) & p.top2);
+                }
+            }
+            [[unroll]] for (uint g = 0u; g < 2u; ++g) {
+                uvec2 q[MR], qu[MR];
+                [[unroll]] for (uint r = 0u; r < MR; ++r) {
+                    q[r]  = q2[qi + 4u * (2u * hf + g) + r * (2u * rstep)];
+                    qu[r] = q2_u[qi + 4u * (2u * hf + g) + r * (2u * rstep)];
+                }
+                [[unroll]] for (uint pl = 0u; pl < 2u; ++pl) {
+                    CMB mb[4];
+                    vec4 v0 = x[xi0], v1 = x[xi1];
+                    xi0 += 8u;
+                    xi1 += 8u;
+                    LOAD_B(mb, v0, v1);
+
+                    const uint sh = 8u * (2u * g + pl);
+                    [[unroll]] for (uint r = 0u; r < MR; ++r) {
+                        uint w0 = q[r].x >> (4u * pl), w1 = q[r].y >> (4u * pl);
+                        uint m0 = w0 & p.lo, m1 = (w0 >> 8) & p.lo, m2 = w1 & p.lo, m3 = (w1 >> 8) & p.lo;
+                        vec2 dd = unpackHalf2x16(hd[r]);
+                        float dm = dd.y * unpackHalf2x16((hm[r] >> sh) & 63u).x;
+                        float ds = (dd.x * unpackHalf2x16((hs[r] >> sh) & 63u).x) * p.xscale;
+                        vec2 a0 = unpackHalf2x16(m0), a1 = unpackHalf2x16(m1);
+                        vec2 a2 = unpackHalf2x16(m2), a3 = unpackHalf2x16(m3);
+                        MUL_STEP(acc[r], mb, 0u, fma(ds, a0.x, -dm), fma(ds, a2.x, -dm));
+                        MUL_STEP(acc[r], mb, 1u, fma(ds, a1.x, -dm), fma(ds, a3.x, -dm));
+                        MUL_STEP(acc[r], mb, 2u, fma(ds, a0.y, -dm), fma(ds, a2.y, -dm));
+                        MUL_STEP(acc[r], mb, 3u, fma(ds, a1.y, -dm), fma(ds, a3.y, -dm));
+                    }
+                    [[unroll]] for (uint r = 0u; r < MR; ++r) {
+                        uint w0 = qu[r].x >> (4u * pl), w1 = qu[r].y >> (4u * pl);
+                        uint m0 = w0 & p.lo, m1 = (w0 >> 8) & p.lo, m2 = w1 & p.lo, m3 = (w1 >> 8) & p.lo;
+                        vec2 dd = unpackHalf2x16(hdu[r]);
+                        float dm = dd.y * unpackHalf2x16((hmu[r] >> sh) & 63u).x;
+                        float ds = (dd.x * unpackHalf2x16((hsu[r] >> sh) & 63u).x) * p.xscale;
+                        vec2 a0 = unpackHalf2x16(m0), a1 = unpackHalf2x16(m1);
+                        vec2 a2 = unpackHalf2x16(m2), a3 = unpackHalf2x16(m3);
+                        MUL_STEP(uacc[r], mb, 0u, fma(ds, a0.x, -dm), fma(ds, a2.x, -dm));
+                        MUL_STEP(uacc[r], mb, 1u, fma(ds, a1.x, -dm), fma(ds, a3.x, -dm));
+                        MUL_STEP(uacc[r], mb, 2u, fma(ds, a0.y, -dm), fma(ds, a2.y, -dm));
+                        MUL_STEP(uacc[r], mb, 3u, fma(ds, a1.y, -dm), fma(ds, a3.y, -dm));
+                    }
+                }
+            }
+#else
+            uint hd[MR], hs[MR], hm[MR];
+            [[unroll]] for (uint r = 0u; r < MR; ++r) {
+                uvec4 h = header[hi + r * rstep];
+                hd[r] = h.x;
+                if (hf == 0u) {
+                    hs[r] = h.y;
+                    hm[r] = h.z;
+                } else {
+                    hs[r] = (h.w & p.low4) | ((h.y >> 2) & p.top2);
+                    hm[r] = ((h.w >> 4) & p.low4) | ((h.z >> 2) & p.top2);
+                }
+            }
+            [[unroll]] for (uint g = 0u; g < 2u; ++g) {
+                uvec2 q[MR];
+                [[unroll]] for (uint r = 0u; r < MR; ++r)
+                    q[r] = q2[qi + 4u * (2u * hf + g) + r * (2u * rstep)];
+                [[unroll]] for (uint pl = 0u; pl < 2u; ++pl) {
+                    CMB mb[4];
+                    vec4 v0 = x[xi0], v1 = x[xi1];
+                    xi0 += 8u;
+                    xi1 += 8u;
+                    LOAD_B(mb, v0, v1);
+
+                    const uint sh = 8u * (2u * g + pl);
+                    [[unroll]] for (uint r = 0u; r < MR; ++r) {
+                        uint w0 = q[r].x >> (4u * pl), w1 = q[r].y >> (4u * pl);
+                        uint m0 = w0 & p.lo, m1 = (w0 >> 8) & p.lo, m2 = w1 & p.lo, m3 = (w1 >> 8) & p.lo;
+                        vec2 dd = unpackHalf2x16(hd[r]);
+                        float dm = dd.y * unpackHalf2x16((hm[r] >> sh) & 63u).x;
+                        float ds = (dd.x * unpackHalf2x16((hs[r] >> sh) & 63u).x) * p.xscale;
+                        vec2 a0 = unpackHalf2x16(m0), a1 = unpackHalf2x16(m1);
+                        vec2 a2 = unpackHalf2x16(m2), a3 = unpackHalf2x16(m3);
+                        MUL_STEP(acc[r], mb, 0u, fma(ds, a0.x, -dm), fma(ds, a2.x, -dm));
+                        MUL_STEP(acc[r], mb, 1u, fma(ds, a1.x, -dm), fma(ds, a3.x, -dm));
+                        MUL_STEP(acc[r], mb, 2u, fma(ds, a0.y, -dm), fma(ds, a2.y, -dm));
+                        MUL_STEP(acc[r], mb, 3u, fma(ds, a1.y, -dm), fma(ds, a3.y, -dm));
+                    }
+                }
+            }
+#endif
+        }
+        hi += 9u;
+        qi += 18u;
+    }
+#else
+    const uint blocks = p.k >> 5;
+    const uint rstep  = blocks * 8u;
+    uint wb = exp_row * blocks;
+
+    [[dont_unroll]] for (uint b = 0u; b < blocks; ++b) {
+        CMB mb[4];
+        vec4 v0 = x[xi0], v1 = x[xi1];
+        xi0 += 8u;
+        xi1 += 8u;
+        LOAD_B(mb, v0, v1);
+
+        [[unroll]] for (uint r = 0u; r < MR; ++r) {
+            uint blk = wb + r * rstep;
+            float d = unpackHalf2x16(uint(w[blk].d)).x;
+            i16vec4 q = w[blk].q[ks];
+            vec4 lo = vec4(i8vec4(q)), up = vec4(i8vec4(q >> 8));
+            CMC t = CMC(0.0);
+            MUL_STEP(t, mb, 0u, lo.x, lo.z);
+            MUL_STEP(t, mb, 1u, up.x, up.z);
+            MUL_STEP(t, mb, 2u, lo.y, lo.w);
+            MUL_STEP(t, mb, 3u, up.y, up.w);
+            acc[r][0] = fma(d, t[0], acc[r][0]);
+            acc[r][1] = fma(d, t[1], acc[r][1]);
+        }
+#if FUSED_GU
+        [[unroll]] for (uint r = 0u; r < MR; ++r) {
+            uint blk = wb + r * rstep;
+            float d = unpackHalf2x16(uint(wu[blk].d)).x;
+            i16vec4 q = wu[blk].q[ks];
+            vec4 lo = vec4(i8vec4(q)), up = vec4(i8vec4(q >> 8));
+            CMC t = CMC(0.0);
+            MUL_STEP(t, mb, 0u, lo.x, lo.z);
+            MUL_STEP(t, mb, 1u, up.x, up.z);
+            MUL_STEP(t, mb, 2u, lo.y, lo.w);
+            MUL_STEP(t, mb, 3u, up.y, up.w);
+            uacc[r][0] = fma(d, t[0], uacc[r][0]);
+            uacc[r][1] = fma(d, t[1], uacc[r][1]);
+        }
+#endif
+        wb += 1u;
+    }
+#endif
+
+    [[unroll]] for (uint r = 0u; r < MR; ++r) {
+        const uint yr = row + r * 8u;
+#if FUSED_GU
+        if (lcol < valid) {
+            const float gv = acc[r][0], uv = uacc[r][0];
+            y[out_row0 * p.n + yr] = (gv / (1.0 + exp(-gv))) * uv;
+        }
+        if (lcol + 1u < valid) {
+            const float gv = acc[r][1], uv = uacc[r][1];
+            y[out_row1 * p.n + yr] = (gv / (1.0 + exp(-gv))) * uv;
+        }
+#else
+        if (lcol < valid)
+            y[out_row0 * p.n + yr] = acc[r][0];
+        if (lcol + 1u < valid)
+            y[out_row1 * p.n + yr] = acc[r][1];
+#endif
+    }
+}

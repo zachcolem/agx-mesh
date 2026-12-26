@@ -48,7 +48,7 @@ def build(root, out, compiler):
         subprocess.run(["glslc", "--target-env=vulkan1.2", "-O", *("-D"+d for d in defs.split()),
                         str(root / filename), "-o", str(spv)], check=True)
         flags = [] if name.startswith(("mv_", "tile_", "id_", "paired256", "mmr_", "attn128_batch", "split128_batch", "dqg_")) else ["--views"]
-        if name in ("ffn_gate_up_glu_q4k", "ffn_gate_up_glu_q4k_r4"):
+        if name in ("ffn_gate_up_glu_q4k", "ffn_gate_up_glu_q4k_r4", "gdn128_direct") or name.startswith("q36_"):
             flags = []
         # Doorbells must be coherent words. Generic half-aligned views
         # would turn control loads and stores into pairs of halfwords.
@@ -849,6 +849,12 @@ layout(binding = 7) """ + gdn[last:]
                     (40, 1, 1, 1), (40, 2, 1, 1), (40, 1, 2, 1)):
                 add(f"mmr_{ {4: 'q4k', 8: 'q8', 40: 'q40'}[fmt]}_f32_{'gate_up_glu_' if gu else ''}{8 * mr}x{8 * mc}",
                     "mmr.comp", f"FMT={fmt} MR={mr} MC={mc} PREC=0" + (" GU=1" if gu else ""))
+        # Routed Q4_K experts, selected at runtime by GGML_AGX_ID_Q4K_V3=1: eight rows of one expert per
+        # workgroup, and gate + up + SwiGLU in one launch.
+        if os.environ.get("GGML_AGX_ID_Q4K_V3") == "1":
+            shutil.copyfile(Path(__file__).with_name("id_q4k_v3.comp"), root / "id_q4k_v3.comp")
+            add("id_q4k_v3", "id_q4k_v3.comp")
+            add("id_gu_q4k_v3", "id_q4k_v3.comp", "GATE_UP=1")
         # Batched GQA head_dim=128 FlashAttention using register-fed 8x8x8 FP32 matrix-unit ops
         # (GGML_AGX_ATTN_BATCH=1 at runtime). Appended last so earlier packs stay an exact prefix.
         if os.environ.get("GGML_AGX_ATTN_BATCH") == "1":
@@ -860,6 +866,33 @@ layout(binding = 7) """ + gdn[last:]
             add("attn128_batch8", "attn_batch.comp", "BN=8")
             add("split128_batch8", "attn_batch.comp", "BN=8 SPLIT=1")
             add("attn128_batch8_g", "attn_batch.comp", "BN=8 GATE=1")
+        # Routed Q8_0 experts with the mv_q8_fast_r4 inner loop (GGML_AGX_ID_Q8_FAST=1|gu at runtime).
+        if os.environ.get("GGML_AGX_ID_Q8_FAST") == "1":
+            shutil.copyfile(Path(__file__).with_name("id_q8_fast.comp"), root / "id_q8_fast.comp")
+            add("id_q8_fast_r4", "id_q8_fast.comp", "ROWS=4")
+            add("id_gu_q8_fast_r2", "id_q8_fast.comp", "ROWS=4 GATE_UP=1")
+        # The four-column tile of the generic product for Q4_0, built like tile_q4_k and tile_q8_0
+        # (GGML_AGX_TILE_Q4_0=1 at runtime). DFlash drafts are Q4_0 and multiply n_max + 1 columns at once.
+        if os.environ.get("GGML_AGX_TILE_Q4_0") == "1":
+            add("tile_q4_0", "mul_mat_vec.comp", mv.replace("DENSE_COLS=1", "DENSE_COLS=4") + " DATA_A_Q4_0=1", (32, 1, 4))
+        # Qwen3.6-35B-A3B turbo kernels, selected at runtime by GGML_AGX_Q36_TURBO=1.
+        # Appended last so existing packs remain byte-exact prefixes.
+        if os.environ.get("GGML_AGX_Q36_TURBO") == "1":
+            for filename in ("q36_gdn.comp", "q36_gdn_conv_norm.comp", "q36_gdn_ba.comp",
+                             "q36_fused_ops.comp", "q36_id_mmr.comp"):
+                shutil.copyfile(Path(__file__).with_name(filename), root / filename)
+            add("gdn128_direct", "q36_gdn.comp")
+            add("q36_gdn_conv_norm", "q36_gdn_conv_norm.comp")
+            add("q36_gdn_ba_q8", "q36_gdn_ba.comp")
+            add("mv_q8_silumul", "q8_fast.comp", "ROWS=4 SILUMUL=1")
+            add("q36_shared_gate_add_rms_mul", "q36_fused_ops.comp", "SHARED_GATE_RMS=1")
+            add("q36_add_rms_mul_2048", "q36_fused_ops.comp", "ADD_RMS_2048=1")
+            add("attn256_gate", "attention.comp", "HEAD=256 STRIDED_GATE=1")
+            add("merge256_gate", "attention.comp", "HEAD=256 MERGE=1 STRIDED_GATE=1")
+            add("id_mmr_q4k_16x8", "q36_id_mmr.comp", "FMT=4 MR=2 FUSED_GU=0")
+            add("id_mmr_gu_q4k_8x8", "q36_id_mmr.comp", "FMT=4 MR=1 FUSED_GU=1")
+            add("id_mmr_q8_32x8", "q36_id_mmr.comp", "FMT=8 MR=4 FUSED_GU=0")
+            add("id_mmr_gu_q8_16x8", "q36_id_mmr.comp", "FMT=8 MR=2 FUSED_GU=1")
 
     # Decode-once dense matmul for wide batches: the weights of a 256-wide block become FP16 once and
     # a dense FP16 loop multiplies them with every column (dqg.comp). GGML_AGX_DEQUANT_GEMM selects

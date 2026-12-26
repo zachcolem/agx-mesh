@@ -60,6 +60,14 @@ test:
 	echo "== test_mmr_dispatch GGML_AGX_DEQUANT_GEMM=all GGML_AGX_FAST_PREFILL=1,gu --other-chip"; \
 	GGML_AGX_DEQUANT_GEMM=all GGML_AGX_FAST_PREFILL=1,gu LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" \
 		"$$tmp/test-mmr-dispatch" --other-chip; \
+	c++ $$flags -DBA_G13 -ffunction-sections -Wl,--gc-sections -isystem "$(LLAMA)/ggml/include" \
+		-isystem "$(LLAMA)/ggml/src" -I"$(AGX_RUNTIME)/include" ggml/test_q36_turbo.cpp \
+		-L"$(LLAMA_BUILD)/bin" -lggml-base -lm -lpthread -o "$$tmp/test-q36-turbo"; \
+	for setting in 0 1 "1 --other-chip"; do \
+		set -- $$setting; \
+		echo "== test_q36_turbo GGML_AGX_Q36_TURBO=$$setting"; \
+		GGML_AGX_Q36_TURBO=$$1 LD_LIBRARY_PATH="$(LLAMA_BUILD)/bin" "$$tmp/test-q36-turbo" $$2; \
+	done; \
 	c++ $$flags ggml/test_attn_batch.cpp -o "$$tmp/test-attn-batch"; \
 	"$$tmp/test-attn-batch"; \
 	c++ $$flags -DBA_G13 -ffunction-sections -Wl,--gc-sections -isystem "$(LLAMA)/ggml/include" \

@@ -107,6 +107,8 @@ static unsigned permitted_verify_mask(const ba_device *dev)
 
 static bool vf_tokens(int64_t n)
 {
+    if (q36_turbo_enabled())
+        return n >= 1 && n <= 1024;
     return n >= 1 && n <= VF_MAX_TOKENS;
 }
 

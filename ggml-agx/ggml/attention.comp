@@ -11,6 +11,9 @@ layout(push_constant) uniform Args {
     uvec4 qn, qs, kn, ks, vs, mn;
     float scale;
     uint masked, parts;
+#ifdef STRIDED_GATE
+    uint gate_sh, gate_st;
+#endif
 };
 layout(binding=0) readonly buffer Q { float q[]; };
 layout(binding=1) readonly buffer K { float16_t k[]; };
@@ -27,6 +30,8 @@ float gated(float y, float v) {
     precise float g = 1.0 / (1.0 + exp(-v));
     return y * g;
 }
+#elif defined(STRIDED_GATE)
+layout(binding=6) readonly buffer Gate { float gate[]; };
 #endif
 
 void main() {
@@ -91,11 +96,19 @@ void main() {
     [[unroll]] for (int j = 0; j < HEAD/32; j++)
         temp[base + lane + 32*j] = acc[j];
 #else
+#ifdef STRIDED_GATE
+    uint gi = h * gate_sh + t * gate_st + seq * qn.y * gate_st;
+    [[unroll]] for (int j = 0; j < HEAD/32; j++) {
+        float g = 1.0 / (1.0 + exp(-gate[gi + lane + 32*j]));
+        d[row * HEAD + lane + 32*j] = (sum > 0. ? acc[j] / sum : 0.) * g;
+    }
+#else
     [[unroll]] for (int j = 0; j < HEAD/32; j++)
 #ifdef GATE
         d[row * HEAD + lane + 32*j] = gated(sum > 0. ? acc[j] / sum : 0., gate[row * HEAD + lane + 32*j]);
 #else
         d[row * HEAD + lane + 32*j] = sum > 0. ? acc[j] / sum : 0.;
+#endif
 #endif
 #endif
 }

@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: MIT
+// Fused 1-token GDN alpha + beta Q8_0 projections with post-ops:
+//   gate[r] = softplus(dot(w_alpha[r], x) + dt_bias[r]) * ssm_a[r]
+//   beta[r] = sigmoid(dot(w_beta[r], x))
+// Replaces 2x generic mv_q8_0 + vf2_chain5 + linear_element (4 launches, 3 barriers -> 1 launch).
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+struct Block { uint16_t d; i16vec4 q[4]; };
+
+layout(scalar, binding = 0) readonly  buffer WAlpha  { Block wa[];       };
+layout(std430, binding = 1) readonly  buffer Input   { vec4  x[];        };
+layout(scalar, binding = 2) readonly  buffer WBeta   { Block wb[];       };
+layout(std430, binding = 3) readonly  buffer DtBias  { float dt[];       };
+layout(std430, binding = 4) readonly  buffer SsmA    { float ssm_a[];    };
+layout(std430, binding = 5) writeonly buffer GateOut { float gate_out[]; };
+layout(std430, binding = 6) writeonly buffer BetaOut { float beta_out[]; };
+
+layout(push_constant) uniform Shape { uint k; } p;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row  = gl_WorkGroupID.x;
+    const uint bpr  = p.k >> 5;
+    const uint row_blk = row * bpr + (lane >> 2);
+    const uint qi = lane & 3u;
+
+    float acc_a = 0.0;
+    float acc_b = 0.0;
+
+    [[dont_unroll]] for (uint t = 0u; t < p.k; t += 256u) {
+        const uint blk = row_blk + (t >> 5);
+        const uint ha = uint(wa[blk].d);
+        const i16vec4 qa = wa[blk].q[qi];
+        const uint hb = uint(wb[blk].d);
+        const i16vec4 qb = wb[blk].q[qi];
+
+        const uint j = (t >> 2) + 2u * lane;
+        const vec4 a = x[j], b = x[j + 1u];
+        const vec4 axz = vec4(a.xz, b.xz);
+        const vec4 ayw = vec4(a.yw, b.yw);
+
+        const float da = unpackHalf2x16(ha).x;
+        const vec4 loa = vec4(i8vec4(qa)), hia = vec4(i8vec4(qa >> 8));
+        acc_a = fma(da, dot(axz, loa) + dot(ayw, hia), acc_a);
+
+        const float db = unpackHalf2x16(hb).x;
+        const vec4 lob = vec4(i8vec4(qb)), hib = vec4(i8vec4(qb >> 8));
+        acc_b = fma(db, dot(axz, lob) + dot(ayw, hib), acc_b);
+    }
+
+    const float va = subgroupAdd(acc_a);
+    const float vb = subgroupAdd(acc_b);
+
+    if (lane == 0u) {
+        const float ab = va + dt[row];
+        const float u = exp(-abs(ab));
+        const float sp = max(ab, 0.0) + (u < 0.01 ? u * (1.0 + u * (-0.5 + u / 3.0)) : log(1.0 + u));
+        gate_out[row] = sp * ssm_a[row];
+        beta_out[row] = 1.0 / (1.0 + exp(-vb));
+    }
+}

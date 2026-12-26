@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// Routed Q8_0 experts (MUL_MAT_ID), eight slots per token. The inner loop is that of q8_fast.comp:
+// two independent 32-lane subgroups per workgroup, ROWS weight rows each, one i16x4 payload load per
+// row and one shared pair of input loads per 256 columns. Y selects the routed (token, slot) pair, so
+// one dispatch covers every selected expert and each of them is read exactly once.
+//
+// The argument block is the one of the generic id_q8_0 kernel (mul_mat_vec_base.glsl as rewritten by
+// pack.py), so the planner can switch kernels without rebuilding it. Like there, an ID outside the
+// expert count yields zeros.
+layout(local_size_x = 64) in;
+struct Block { uint16_t d; i16vec4 q[4]; };
+layout(scalar, binding = 0) readonly buffer Weights { Block w[]; };
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+#ifdef GATE_UP
+// Gate and up share the input and the routing. The SwiGLU of the two sums is stored instead.
+layout(scalar, binding = 3) readonly buffer UpWeights { Block uw[]; };
+#endif
+layout(std430, binding = 5) readonly buffer Ids { uint ids[]; };
+layout(push_constant) uniform Shape {
+    uint k, stride_a, stride_b, n;
+    uint batch_stride_a, batch_stride_b, batch_stride_d, fusion_flags;
+    uint slots, inputs, experts, id_stride;
+} p;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x % 32;
+    uint first = (gl_WorkGroupID.x * 2 + gl_LocalInvocationID.x / 32) * ROWS;
+#ifdef GATE_UP
+    // Half of the rows of a subgroup are gate rows, the other half the same rows of up.
+    first /= 2;
+#endif
+    // Eight slots per token: the planner selects this kernel for no other count.
+    uint pair = gl_WorkGroupID.y, token = pair / 8;
+    uint expert = ids[token * p.id_stride + pair % 8];
+    uint out0 = pair * p.n + first;
+    if (expert >= p.experts) {
+#ifdef GATE_UP
+        if (lane < ROWS / 2) y[out0 + lane] = 0.0;
+#else
+        if (lane < ROWS) y[out0 + lane] = 0.0;
+#endif
+        return;
+    }
+    // One input row per token when the slots share it, otherwise one per routed pair.
+    uint j0 = (p.inputs == 1 ? token : pair) * (p.k / 4) + 2 * lane;
+    uint row0 = expert * p.n + first;
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) acc[r] = 0.0;
+    [[dont_unroll]] for (uint t = 0; t < p.k; t += 256) {
+        uint h[ROWS];
+        i16vec4 q[ROWS];
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+#ifdef GATE_UP
+            uint block = (row0 + r % (ROWS / 2)) * (p.k / 32) + t / 32 + lane / 4;
+            h[r] = r < ROWS / 2 ? uint(w[block].d) : uint(uw[block].d);
+            q[r] = r < ROWS / 2 ? w[block].q[lane % 4] : uw[block].q[lane % 4];
+#else
+            uint block = (row0 + r) * (p.k / 32) + t / 32 + lane / 4;
+            h[r] = uint(w[block].d);
+            q[r] = w[block].q[lane % 4];
+#endif
+        }
+        uint j = j0 + t / 4;
+        vec4 a = x[j], b = x[j + 1];
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            float d = unpackHalf2x16(h[r]).x;
+            // Native signed byte conversion reads the low byte of each
+            // halfword. Only the four odd bytes need a shift.
+            vec4 lo = vec4(i8vec4(q[r])), hi = vec4(i8vec4(q[r] >> 8));
+            acc[r] = fma(d, dot(vec4(a.xz, b.xz), lo) + dot(vec4(a.yw, b.yw), hi), acc[r]);
+        }
+    }
+#ifdef GATE_UP
+    [[unroll]] for (uint r = 0; r < ROWS / 2; ++r) {
+        float g = subgroupAdd(acc[r]), u = subgroupAdd(acc[r + ROWS / 2]);
+        if (lane == r) {
+            // The expression of the element kernel that SWIGLU otherwise runs (tensor.comp, case 8).
+            precise float silu = g / (1.0 + exp(-g));
+            y[out0 + r] = silu * u;
+        }
+    }
+#else
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        float v = subgroupAdd(acc[r]);
+        if (lane == r) y[out0 + r] = v;
+    }
+#endif
+}

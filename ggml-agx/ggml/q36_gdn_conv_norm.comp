@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: MIT
+// Fused GDN conv-state update + 4-tap depthwise conv1d + SiLU + Q/K L2 norm (RMS + scale).
+// Replaces concat + copy_ff + vf2_conv_silu + vf_norm (4 launches at b=1, 8 launches at b>1)
+// with one launch per GDN layer. One 128-thread workgroup owns one 128-channel head (1 channel
+// per thread), keeping the 3-tap shift register and 4-tap kernel in registers across all tokens.
+// Safe in-place when state_out == state_in because each workgroup owns a disjoint 128-channel head.
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Args {
+    uint n_tokens;
+    uint H_k;
+    uint H_v;
+    uint conv_channels;
+    float eps_div_n;
+    float l2_scale;
+};
+
+layout(std430, binding = 0) readonly  buffer StateIn  { float state_in[];  };
+layout(std430, binding = 1) readonly  buffer QkvIn    { float qkv_in[];    };
+layout(std430, binding = 2) readonly  buffer Kernel   { vec4  kernel_w[];  };
+layout(std430, binding = 3) writeonly buffer StateOut { float state_out[]; };
+layout(std430, binding = 4) writeonly buffer QOut     { float q_out[];     };
+layout(std430, binding = 5) writeonly buffer KOut     { float k_out[];     };
+layout(std430, binding = 6) writeonly buffer VOut     { float v_out[];     };
+
+shared float sh_ss[4];
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint lid  = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg   = gl_SubgroupID;
+    const uint c    = head * 128u + lid;
+    const uint sb   = 3u * c;
+
+    float h0 = state_in[sb + 0u];
+    float h1 = state_in[sb + 1u];
+    float h2 = state_in[sb + 2u];
+    const vec4 w = kernel_w[c];
+
+    const bool is_q = head < H_k;
+    const bool is_k = !is_q && head < 2u * H_k;
+    const uint qk_head = is_q ? head : (head - H_k);
+    const uint qk_stride_t = H_k * 128u;
+
+    [[dont_unroll]] for (uint t = 0u; t < n_tokens; ++t) {
+        const uint qkv_idx = t * conv_channels + c;
+        const float x = qkv_in[qkv_idx];
+        const float s = fma(x, w.w, fma(h2, w.z, fma(h1, w.y, h0 * w.x)));
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+        const float val = s / (1.0 + exp(-s));
+
+        if (is_q || is_k) {
+            const float sg_ss = subgroupAdd(val * val);
+            if (lane == 0u) sh_ss[sg] = sg_ss;
+            barrier();
+            const float total_ss = sh_ss[0] + sh_ss[1] + sh_ss[2] + sh_ss[3];
+            const float inv = inversesqrt(total_ss / 128.0 + eps_div_n);
+            const float out_v = (val * inv) * l2_scale;
+            const uint dst_idx = t * qk_stride_t + qk_head * 128u + lid;
+            if (is_q)
+                q_out[dst_idx] = out_v;
+            else
+                k_out[dst_idx] = out_v;
+            barrier();
+        } else {
+            v_out[qkv_idx] = val;
+        }
+    }
+
+    state_out[sb + 0u] = h0;
+    state_out[sb + 1u] = h1;
+    state_out[sb + 2u] = h2;
+}
