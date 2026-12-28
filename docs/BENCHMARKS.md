@@ -1,5 +1,7 @@
 # Speed and accuracy on two M1 Pros
 
+For the separate single-Mac MLX experiment, see [MLX on one M1 Pro](MLX.md). The llama.cpp results below use different models and workloads.
+
 Two 32 GB M1 Pros with 16 GPU cores, running Omarchy 4.6.1 (Arch Linux ARM, `linux-aurora` kernel 7.3.0-11, Aurora DRM 1.0.0) with an 88% GPU memory limit, joined by one Thunderbolt cable. Every "release" number comes from one build, made on 22 December 2026 before `agx-runtime` and `ggml-agx` were moved into this repository. Its kernel pack has sha256 `d0e1318549aca1ee…` and its plugin `7c2c7d562012465e…`; [measurements/qwen4.json](../measurements/qwen4.json) holds both in full with the raw timings, and [measurements/macos.json](../measurements/macos.json) the rest. Since then this repository gained the M2 Pro and M2 Max target, one shared chip table and a launcher for more than two Macs. A build with the M2 change scored and ran the same where we checked it. The numbers have not been measured again on the merged layout. No other chip has been measured.
 
 "Stock" is llama.cpp's Vulkan backend on the same two Macs, with layers split between them over TCP. The build used for speed differs from upstream only by an extra transport that stayed switched off. The build used for accuracy also has RPC changes that the layer split does not use, and a small Vulkan memory-safety fix. Neither changes how anything is calculated.

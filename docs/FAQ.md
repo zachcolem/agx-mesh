@@ -36,7 +36,7 @@ The GPU programs are written in GLSL, a language Vulkan also uses. They are comp
 
 ## Does it work with MLX?
 
-Not today. `agx-runtime` and the Thunderbolt driver don't depend on llama.cpp, so an MLX backend could be built on them.
+Yes, on the [experimental MLX branch](https://github.com/zachcolem/agx-mesh/tree/6d9a84733a71419d3337cc9314be36983183e552/mlx-agx). The single-Mac tests use an M1 Pro on Linux with a patched Omarchy MLX backend. The [measurements](MLX.md) cover Qwen3-4B and Qwen3.6-35B-A3B. The main launcher and its chip policies apply to llama.cpp.
 
 ## Will I get the same replies as stock llama.cpp?
 
