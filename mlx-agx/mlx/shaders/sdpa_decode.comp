@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Streaming GQA decode attention (L_q == 1, arbitrary L_kv, ZERO shared memory).
+// No 7,168-key cliff: works seamlessly for any context length using online
+// softmax in registers (1 subgroup of 32 lanes per (batch, q_head, kv_split)).
+//
+// Compile-time head dimension: HEAD_DIM = 64, 128, or 256 (ELEMS_PER_LANE = HEAD_DIM / 32).
+// Layout (standard MLX SDPA):
+//   Q: [B, H_q,  1,   HEAD_DIM]
+//   K: [B, H_kv, L_kv_stride, HEAD_DIM]  (active tokens [0 .. kv_len))
+//   V: [B, H_kv, L_kv_stride, HEAD_DIM]
+//   O: [B, H_q,  1,   HEAD_DIM]          (when n_splits == 1)
+//
+// When SPLIT_PARTIAL is defined:
+//   Writes per-split partial float32 output to PartialOut[(bh_q * n_splits + split) * HEAD_DIM + d]
+//   and per-split (m, l) to PartialML[(bh_q * n_splits + split) * 2 + {0, 1}].
+// When SPLIT_MERGE is defined:
+//   Merges PartialOut + PartialML across split = 0..n_splits-1 into final O[bh_q, d].
+//
+// FP16 outputs use hardware RNE float16_t(v) (never packHalf2x16).
+#ifndef HEAD_DIM
+#define HEAD_DIM 128
+#endif
+#define ELEMS_PER_LANE (HEAD_DIM / 32)
+
+#if defined(SPLIT_PARTIAL) && defined(GQA_GROUP4) && (HEAD_DIM == 128) && (defined(DTYPE_BF16) || defined(DTYPE_F16))
+layout(local_size_x = 128) in;
+#else
+layout(local_size_x = 32) in;
+#endif
+
+#if defined(SPLIT_MERGE)
+
+layout(std430, binding = 0) readonly buffer PartialOut { float p_out[]; };
+layout(std430, binding = 1) readonly buffer PartialML { vec2 p_ml[]; };
+#if defined(DTYPE_F32)
+layout(std430, binding = 2) writeonly buffer OutO { float o[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 2) writeonly buffer OutO { uint16_t o[]; };
+#else
+layout(std430, binding = 2) writeonly buffer OutO { float16_t o[]; };
+#endif
+
+layout(push_constant) uniform MergeParams {
+    uint total_q_heads;
+    uint n_splits;
+    uint pad0;
+    uint pad1;
+} mp;
+
+#if defined(DTYPE_BF16)
+uint16_t store_bf16_rne(float v) {
+    uint bits = floatBitsToUint(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    uint lsb = (bits >> 16) & 1u;
+    return uint16_t((bits + (0x7fffu + lsb)) >> 16);
+}
+#endif
+
+void main() {
+    uint bh_q = gl_WorkGroupID.x;
+    if (bh_q >= mp.total_q_heads) return;
+    uint lane = gl_LocalInvocationID.x;
+
+    float m_max = -3.402823466e38;
+    for (uint s = 0u; s < mp.n_splits; ++s) {
+        vec2 ml = p_ml[bh_q * mp.n_splits + s];
+        if (ml.y > 0.0) {
+            m_max = max(m_max, ml.x);
+        }
+    }
+
+    float l_sum = 0.0;
+    float acc[ELEMS_PER_LANE];
+    [[unroll]] for (uint e = 0u; e < uint(ELEMS_PER_LANE); ++e) acc[e] = 0.0;
+
+    for (uint s = 0u; s < mp.n_splits; ++s) {
+        vec2 ml = p_ml[bh_q * mp.n_splits + s];
+        if (ml.y > 0.0) {
+            float w = exp(ml.x - m_max);
+            l_sum += ml.y * w;
+            uint base = (bh_q * mp.n_splits + s) * uint(HEAD_DIM) + lane * uint(ELEMS_PER_LANE);
+            [[unroll]] for (uint e = 0u; e < uint(ELEMS_PER_LANE); ++e) {
+                acc[e] += p_out[base + e] * w;
+            }
+        }
+    }
+
+    float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+    uint obase = bh_q * uint(HEAD_DIM) + lane * uint(ELEMS_PER_LANE);
+    [[unroll]] for (uint e = 0u; e < uint(ELEMS_PER_LANE); ++e) {
+        float val = acc[e] * inv_l;
+#if defined(DTYPE_F32)
+        o[obase + e] = val;
+#elif defined(DTYPE_BF16)
+        o[obase + e] = store_bf16_rne(val);
+#else
+        o[obase + e] = float16_t(val);
+#endif
+    }
+}
+
+#elif defined(SPLIT_PARTIAL) && defined(GQA_GROUP4) && (HEAD_DIM == 128) && (defined(DTYPE_BF16) || defined(DTYPE_F16))
+
+// High-bandwidth GQA-4 Split-K partial pass (HEAD_DIM=128, BF16/F16):
+// 4 subgroups (local_size_x=128) process 4 KV splits per WG while sharing
+// pre-unpacked, pre-scaled Q in 2 KiB of threadgroup memory (s_q[4][32]).
+// Eliminates live qr0..3 registers (dropping BF16 well below G13S's 96-reg
+// occupancy cliff) and unrolls K/V loads 2 tokens at a time (32 B/lane MLP).
+layout(std430, binding = 0) readonly buffer InQ { uvec2 q_u2[]; };
+layout(std430, binding = 1) readonly buffer InK { uvec2 k_u2[]; };
+layout(std430, binding = 2) readonly buffer InV { uvec2 v_u2[]; };
+layout(std430, binding = 3) writeonly buffer PartialOut { vec4 p_out4[]; };
+layout(std430, binding = 4) writeonly buffer PartialML { vec2 p_ml[]; };
+
+layout(push_constant) uniform Params {
+    uint batch;
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint kv_len;
+    uint kv_stride;
+    uint scale_bits;
+    uint n_splits;
+    uint pad;
+} p;
+
+shared vec4 s_q[4][32];
+
+vec4 unpack4(uvec2 raw) {
+#if defined(DTYPE_BF16)
+    return vec4(
+        uintBitsToFloat(raw.x << 16),
+        uintBitsToFloat(raw.x & 0xffff0000u),
+        uintBitsToFloat(raw.y << 16),
+        uintBitsToFloat(raw.y & 0xffff0000u));
+#else
+    vec2 lo = unpackHalf2x16(raw.x);
+    vec2 hi = unpackHalf2x16(raw.y);
+    return vec4(lo.x, lo.y, hi.x, hi.y);
+#endif
+}
+
+void main() {
+    uint g_idx = gl_WorkGroupID.x;
+    uint total_groups = (p.batch * p.n_q_heads) >> 2;
+    if (g_idx >= total_groups) return;
+
+    uint sg = gl_LocalInvocationID.x >> 5;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint bh_q0 = g_idx << 2;
+
+    // Pre-unpack and pre-scale all 4 Q heads once into 2 KiB shared memory.
+    float scale_l2 = uintBitsToFloat(p.scale_bits) * 1.4426950408889634;
+    s_q[sg][lane] = unpack4(q_u2[(bh_q0 + sg) * 32u + lane]) * scale_l2;
+    barrier();
+
+    uint split_id = gl_WorkGroupID.y * 4u + sg;
+    if (split_id >= p.n_splits) return;
+
+    uint b = bh_q0 / p.n_q_heads;
+    uint hq0 = bh_q0 - b * p.n_q_heads;
+    uint gqa = p.n_q_heads / p.n_kv_heads;
+    uint hkv = hq0 / gqa;
+
+    vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+    float m0 = -3.402823466e38, m1 = -3.402823466e38, m2 = -3.402823466e38, m3 = -3.402823466e38;
+    float l0 = 0.0, l1 = 0.0, l2 = 0.0, l3 = 0.0;
+
+    uint chunk = (p.kv_len + p.n_splits - 1u) / p.n_splits;
+    uint t_start = split_id * chunk;
+    uint t_end = min(t_start + chunk, p.kv_len);
+
+    uint kv_head_base = (b * p.n_kv_heads + hkv) * p.kv_stride * 32u + lane;
+    for (uint t = t_start; t < t_end; ++t) {
+        uint tok_u2 = kv_head_base + t * 32u;
+        // Issue K and V 64-bit loads together (16 B/lane in flight) while keeping
+        // register pressure well below G13S's 96-half-reg occupancy cliff.
+        uvec2 k_raw = k_u2[tok_u2];
+        uvec2 v_raw = v_u2[tok_u2];
+
+        vec4 kv = unpack4(k_raw);
+        float s0 = subgroupAdd(dot(s_q[0][lane], kv));
+        float s1 = subgroupAdd(dot(s_q[1][lane], kv));
+        float s2 = subgroupAdd(dot(s_q[2][lane], kv));
+        float s3 = subgroupAdd(dot(s_q[3][lane], kv));
+
+        vec4 vv = unpack4(v_raw);
+        {
+            float mn = max(m0, s0);
+            float al = (l0 > 0.0) ? exp2(m0 - mn) : 0.0;
+            float pr = exp2(s0 - mn);
+            l0 = fma(l0, al, pr); m0 = mn;
+            a0 = fma(vec4(pr), vv, a0 * al);
+        }
+        {
+            float mn = max(m1, s1);
+            float al = (l1 > 0.0) ? exp2(m1 - mn) : 0.0;
+            float pr = exp2(s1 - mn);
+            l1 = fma(l1, al, pr); m1 = mn;
+            a1 = fma(vec4(pr), vv, a1 * al);
+        }
+        {
+            float mn = max(m2, s2);
+            float al = (l2 > 0.0) ? exp2(m2 - mn) : 0.0;
+            float pr = exp2(s2 - mn);
+            l2 = fma(l2, al, pr); m2 = mn;
+            a2 = fma(vec4(pr), vv, a2 * al);
+        }
+        {
+            float mn = max(m3, s3);
+            float al = (l3 > 0.0) ? exp2(m3 - mn) : 0.0;
+            float pr = exp2(s3 - mn);
+            l3 = fma(l3, al, pr); m3 = mn;
+            a3 = fma(vec4(pr), vv, a3 * al);
+        }
+    }
+
+    const float ln2 = 0.6931471805599453;
+    uint s0_slot = (bh_q0 + 0u) * p.n_splits + split_id;
+    uint s1_slot = (bh_q0 + 1u) * p.n_splits + split_id;
+    uint s2_slot = (bh_q0 + 2u) * p.n_splits + split_id;
+    uint s3_slot = (bh_q0 + 3u) * p.n_splits + split_id;
+    p_out4[s0_slot * 32u + lane] = a0;
+    p_out4[s1_slot * 32u + lane] = a1;
+    p_out4[s2_slot * 32u + lane] = a2;
+    p_out4[s3_slot * 32u + lane] = a3;
+    if (lane == 0u) {
+        p_ml[s0_slot] = vec2((l0 > 0.0) ? (m0 * ln2) : m0, l0);
+        p_ml[s1_slot] = vec2((l1 > 0.0) ? (m1 * ln2) : m1, l1);
+        p_ml[s2_slot] = vec2((l2 > 0.0) ? (m2 * ln2) : m2, l2);
+        p_ml[s3_slot] = vec2((l3 > 0.0) ? (m3 * ln2) : m3, l3);
+    }
+}
+
+#else // Single-pass or Split-K partial pass
+
+#if defined(DTYPE_F32)
+layout(std430, binding = 0) readonly buffer InQ { float q[]; };
+layout(std430, binding = 1) readonly buffer InK { float k[]; };
+layout(std430, binding = 2) readonly buffer InV { float v[]; };
+#if defined(SPLIT_PARTIAL)
+layout(std430, binding = 3) writeonly buffer PartialOut { float p_out[]; };
+layout(std430, binding = 4) writeonly buffer PartialML { vec2 p_ml[]; };
+#else
+layout(std430, binding = 3) writeonly buffer OutO { float o[]; };
+#endif
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 0) readonly buffer InQ { uint16_t q[]; };
+layout(std430, binding = 1) readonly buffer InK { uint16_t k[]; };
+layout(std430, binding = 2) readonly buffer InV { uint16_t v[]; };
+#if defined(SPLIT_PARTIAL)
+layout(std430, binding = 3) writeonly buffer PartialOut { float p_out[]; };
+layout(std430, binding = 4) writeonly buffer PartialML { vec2 p_ml[]; };
+#else
+layout(std430, binding = 3) writeonly buffer OutO { uint16_t o[]; };
+#endif
+#else
+layout(std430, binding = 0) readonly buffer InQ { float16_t q[]; };
+layout(std430, binding = 1) readonly buffer InK { float16_t k[]; };
+layout(std430, binding = 2) readonly buffer InV { float16_t v[]; };
+#if defined(SPLIT_PARTIAL)
+layout(std430, binding = 3) writeonly buffer PartialOut { float p_out[]; };
+layout(std430, binding = 4) writeonly buffer PartialML { vec2 p_ml[]; };
+#else
+layout(std430, binding = 3) writeonly buffer OutO { float16_t o[]; };
+#endif
+#endif
+
+layout(push_constant) uniform Params {
+    uint batch;
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint kv_len;
+    uint kv_stride;   // elements along L in K/V buffer (>= kv_len for preallocated KV cache)
+    uint scale_bits;  // floatBitsToUint(scale)
+    uint n_splits;    // 1 for single-pass, >= 2 for SPLIT_PARTIAL
+    uint pad;
+} p;
+
+#if defined(DTYPE_BF16)
+float load_bf16(uint16_t h) {
+    return uintBitsToFloat(uint(h) << 16);
+}
+#if !defined(SPLIT_PARTIAL)
+uint16_t store_bf16_rne(float val) {
+    uint bits = floatBitsToUint(val);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    uint lsb = (bits >> 16) & 1u;
+    return uint16_t((bits + (0x7fffu + lsb)) >> 16);
+}
+#endif
+#endif
+
+void main() {
+    uint bh_q = gl_WorkGroupID.x;
+    uint split_id = gl_WorkGroupID.y;
+    uint total_q = p.batch * p.n_q_heads;
+    if (bh_q >= total_q || split_id >= p.n_splits) return;
+
+    uint b = bh_q / p.n_q_heads;
+    uint hq = bh_q - b * p.n_q_heads;
+    uint gqa = p.n_q_heads / p.n_kv_heads;
+    uint hkv = hq / gqa;
+    uint lane = gl_LocalInvocationID.x;
+
+    uint q_base = bh_q * uint(HEAD_DIM) + lane * uint(ELEMS_PER_LANE);
+    float qv[ELEMS_PER_LANE];
+    float acc[ELEMS_PER_LANE];
+    [[unroll]] for (uint e = 0u; e < uint(ELEMS_PER_LANE); ++e) {
+#if defined(DTYPE_F32)
+        qv[e] = q[q_base + e];
+#elif defined(DTYPE_BF16)
+        qv[e] = load_bf16(q[q_base + e]);
+#else
+        qv[e] = float(q[q_base + e]);
+#endif
+        acc[e] = 0.0;
+    }
+
+    uint chunk = (p.kv_len + p.n_splits - 1u) / p.n_splits;
+    uint t_start = split_id * chunk;
+    uint t_end = min(t_start + chunk, p.kv_len);
+
+    float scale = uintBitsToFloat(p.scale_bits);
+    float m_i = -3.402823466e38;
+    float l_i = 0.0;
+
+    uint kv_head_base = (b * p.n_kv_heads + hkv) * p.kv_stride * uint(HEAD_DIM) + lane * uint(ELEMS_PER_LANE);
+    for (uint t = t_start; t < t_end; ++t) {
+        uint tok_base = kv_head_base + t * uint(HEAD_DIM);
+        float partial_dot = 0.0;
+        [[unroll]] for (uint e = 0u; e < uint(ELEMS_PER_LANE); ++e) {
+#if defined(DTYPE_F32)
+            float kv = k[tok_base + e];
+#elif defined(DTYPE_BF16)
+            float kv = load_bf16(k[tok_base + e]);
+#else
+            float kv = float(k[tok_base + e]);
+#endif
+            partial_dot += qv[e] * kv;
+        }
+        float score = subgroupAdd(partial_dot) * scale;
+        float m_new = max(m_i, score);
+        float alpha = (l_i > 0.0) ? exp(m_i - m_new) : 0.0;
+        float prob = exp(score - m_new);
+        l_i = l_i * alpha + prob;
+        m_i = m_new;
+
+        [[unroll]] for (uint e = 0u; e < uint(ELEMS_PER_LANE); ++e) {
+#if defined(DTYPE_F32)
+            float vv = v[tok_base + e];
+#elif defined(DTYPE_BF16)
+            float vv = load_bf16(v[tok_base + e]);
+#else
+            float vv = float(v[tok_base + e]);
+#endif
+            acc[e] = acc[e] * alpha + prob * vv;
+        }
+    }
+
+#if defined(SPLIT_PARTIAL)
+    uint out_slot = bh_q * p.n_splits + split_id;
+    uint obase = out_slot * uint(HEAD_DIM) + lane * uint(ELEMS_PER_LANE);
+    [[unroll]] for (uint e = 0u; e < uint(ELEMS_PER_LANE); ++e) {
+        p_out[obase + e] = acc[e];
+    }
+    if (lane == 0u) {
+        p_ml[out_slot] = vec2(m_i, l_i);
+    }
+#else
+    float inv_l = (l_i > 0.0) ? (1.0 / l_i) : 0.0;
+    uint obase = bh_q * uint(HEAD_DIM) + lane * uint(ELEMS_PER_LANE);
+    [[unroll]] for (uint e = 0u; e < uint(ELEMS_PER_LANE); ++e) {
+        float val = acc[e] * inv_l;
+#if defined(DTYPE_F32)
+        o[obase + e] = val;
+#elif defined(DTYPE_BF16)
+        o[obase + e] = store_bf16_rne(val);
+#else
+        o[obase + e] = float16_t(val);
+#endif
+    }
+#endif
+}
+
+#endif

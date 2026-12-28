@@ -182,6 +182,19 @@ static int execute_mock(int fd, struct drm_asahi_submit *sub)
     return 0;
 }
 
+static int interop;
+int interop_ioctl(int fd, unsigned long req, void *arg);
+void test_interop(void);
+
+int __wrap_open(const char *path, int flags, ...)
+{
+    (void)path;
+    (void)flags;
+    int fd = memfd_create("mock-drm", MFD_CLOEXEC);
+    assert(fd >= 0 && !ftruncate(fd, 1 << 20));
+    return fd;
+}
+
 int __wrap_ioctl(int fd, unsigned long req, ...)
 {
     va_list args;
@@ -189,6 +202,8 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
     void *arg = va_arg(args, void *);
     va_end(args);
 
+    if (interop)
+        return interop_ioctl(fd, req, arg);
     switch (req) {
     case DRM_IOCTL_VERSION:
         ((struct drm_version *)arg)->version_major = 1;
@@ -197,6 +212,8 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
         return 0;
     case DRM_IOCTL_ASAHI_GET_PARAMS: {
         struct drm_asahi_get_params *get = arg;
+        if (get->param_group == DRM_ASAHI_PARAM_GROUP_VM_STATUS)
+            return 0;
         assert(get->param_group == 0 && get->size == sizeof(mock.params));
         memcpy((void *)(uintptr_t)get->pointer, &mock.params, sizeof(mock.params));
         return 0;
@@ -274,19 +291,37 @@ static void verify_m4_helper_page(int expect_fill_returns)
     }
 }
 
+struct ba_device *open_mock_device(uint64_t features)
+{
+    interop = 0;
+#ifdef BA_G13
+    reset_mock(0x6000, 13, 'S', 2, DRM_ASAHI_GPU_HAL_LEGACY, 2, 8, FAULT_NONE);
+#elif defined(BA_G14X)
+    reset_mock(0x6020, 14, 'S', 2, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, FAULT_NONE);
+#elif defined(BA_G15S)
+    reset_g15(0, FAULT_NONE);
+#else
+    reset_mock(0x6040, 16, 'S', 3, DRM_ASAHI_GPU_HAL_200, 2, 10, FAULT_NONE);
+#endif
+    mock.params.features |= features;
+    struct ba_device *dev = ba_open(PAGE_BYTES, 8);
+    assert(dev);
+    interop = 1;
+    return dev;
+}
+
 int main(void)
 {
-    char path[] = "/tmp/agx-chip-test-XXXXXX";
-    int fd = mkstemp(path);
-    assert(fd >= 0);
-    assert(ftruncate(fd, 1 << 20) == 0);
-    close(fd);
+    const char *path = "mock-drm";
     assert(setenv("GGML_AGX_NO_STOP_GUARD", "1", 1) == 0);
     assert(unsetenv("AGX_ALLOW_UNVALIDATED") == 0);
 
     /* 1. Tested chips open without AGX_ALLOW_UNVALIDATED and skip self-check. */
     reset_mock(0x6000, 13, 'S', 2, DRM_ASAHI_GPU_HAL_LEGACY, 2, 8, FAULT_NONE);
+    mock.params.core_masks[0] = 0x7f;
+    mock.params.core_masks[1] = 0xff;
     struct agx *ctx = agx_open(path);
+    assert(ctx && ctx->enabled_cores == 15 && !strcmp(ctx->target, "g13s") && !strcmp(ctx->name, "M1 Pro"));
     assert(ctx && !ctx->chip_unvalidated && mock.submits == 0);
     agx_close(ctx);
 
@@ -409,6 +444,8 @@ int main(void)
         uint32_t chip_id, gen, var, usc, hal, clusters, cores;
         const char *expect_hint;
     } refused[] = {
+        {0x6050, 17, 'S', 3, DRM_ASAHI_GPU_HAL_300, 2, 10, "M5+ family"},
+        {0x8152, 18, 'G', 3, DRM_ASAHI_GPU_HAL_300, 1, 10, "M5+ family"},
         {0x6000, 13, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 8, "expected usc=2"},
         {0x6040, 16, 'S', 3, DRM_ASAHI_GPU_HAL_LEGACY, 2, 10, "incompatible Aurora ABI"},
         {0x6022, 14, 'D', 2, DRM_ASAHI_GPU_HAL_LEGACY, 8, 10, "M2 Ultra"},
@@ -438,7 +475,7 @@ int main(void)
                    refused[i].usc, refused[i].hal,
                    refused[i].clusters, refused[i].cores, FAULT_NONE);
         if (refused[i].expect_hint) {
-            FILE *cap = tmpfile();
+            FILE *cap = fdopen(memfd_create("diagnostic", 0), "w+");
             assert(cap);
             fflush(stderr);
             int saved = dup(STDERR_FILENO);
@@ -457,7 +494,8 @@ int main(void)
         }
     }
 
-    unlink(path);
+    assert(!setenv("AGX_ALLOW_UNVALIDATED", "1", 1));
+    test_interop();
     puts("PASS chip gating, AGX_ALLOW_UNVALIDATED opt-in, M4 Max helper page and GPU-vs-CPU self-check");
     return 0;
 }

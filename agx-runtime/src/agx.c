@@ -29,6 +29,7 @@
 
 #define EVIDENCE(...)
 #define CAP(...)
+#define TUNE(...)
 #define CHIP(...)
 #define TARGET(name, magic, header) enum { name##_magic = magic };
 #include "../chips.def"
@@ -93,14 +94,16 @@ static const struct chip {
     uint32_t chip_id, generation, variant, clusters;
     const struct backend *backend;
     int access;
+    const char *name, *target;
 } chips[] = {
 #define TARGET(...)
 #define CHIP(id, generation, variant, clusters, target, access, name, evidence) \
-    {id, generation, variant, clusters, &target, access},
+    {id, generation, variant, clusters, &target, access, name, #target},
 #include "../chips.def"
 #undef CHIP
 #undef TARGET
 #undef CAP
+#undef TUNE
 #undef EVIDENCE
 };
 
@@ -168,14 +171,11 @@ static const struct unsupported_chip_stub unsupported_chip_stubs[] = {
         .todo = "only T6030 with two clusters has an opt-in G15S target",
     },
 
-    /* M5 / M6 and newer (gpu_generation >= 17, HAL >= 300):
-     * No open-source Aurora DRM kernel driver or Mesa Asahi compiler backend yet.
-     * To contribute: requires upstream Linux/Aurora DRM + Mesa compute backend
-     * first, followed by a new target/pack and hardware validation. */
+    /* Mesa can compile M5/M6 shaders. We have no HAL300 launcher. */
     {
         .min_generation = 17,
         .name = "M5+ family (gen >= 17)",
-        .todo = "needs upstream Aurora DRM + Mesa compiler backend support before a target/pack can be added",
+        .todo = "needs a matching loader, command stream and validated target pack (docs/CHIPS.md)",
     },
 };
 
@@ -339,6 +339,14 @@ static void limit(const char *name, uint64_t value)
         printf("%s=%llu bytes (%.2f GiB)\n", name, (unsigned long long)value, value / 1073741824.0);
 }
 
+static unsigned enabled_cores(const struct drm_asahi_params_global *p)
+{
+    unsigned cores = 0;
+    for (unsigned i = 0; i < p->num_clusters_total && i < DRM_ASAHI_MAX_CLUSTERS; ++i)
+        cores += __builtin_popcountll(p->core_masks[i]);
+    return cores;
+}
+
 /* Check the DRM driver before sending any driver-specific ioctl. */
 static int identify(const char *node, struct drm_asahi_params_global *p, int q4)
 {
@@ -371,11 +379,8 @@ static int identify(const char *node, struct drm_asahi_params_global *p, int q4)
         perror("ASAHI_GET_PARAMS");
         goto fail;
     }
-    unsigned cores = 0;
-    for (unsigned i = 0; i < p->num_clusters_total && i < DRM_ASAHI_MAX_CLUSTERS; ++i)
-        cores += __builtin_popcountll(p->core_masks[i]);
     printf("driver=%s chip=0x%x gpu=G%u%c cores=%u usc=%u hal=%u page=%ld\n",
-           name, p->chip_id, p->gpu_generation, (char)p->gpu_variant, cores,
+           name, p->chip_id, p->gpu_generation, (char)p->gpu_variant, enabled_cores(p),
            p->usc_generation, p->gpu_hal_generation, sysconf(_SC_PAGESIZE));
     printf("drm_version=%d.%d.%d features=0x%016llx\n",
            version.version_major, version.version_minor, version.version_patchlevel,
@@ -567,6 +572,8 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
         return NULL;
     }
     struct drm_asahi_params_global p;
+    for (unsigned i = 0; i < AGX_FENCE_SLOTS; ++i)
+        ctx->external[i].in_fd = ctx->external[i].out_fd = -1;
     ctx->data_bytes = data_bytes;
     ctx->fd = identify(node, &p, purpose == COMPUTE_Q4);
     if (ctx->fd < 0)
@@ -625,6 +632,9 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
         fprintf(stderr, "AGX G15S untested, %s compute launch (kernel feature bit 47 %s)\n",
                 b->g15_hal200_launch ? "HAL200" : "legacy",
                 b->g15_hal200_launch ? "set" : "clear");
+    ctx->name = chip->name;
+    ctx->target = chip->target;
+    ctx->enabled_cores = enabled_cores(&p);
     ctx->chip_id = p.chip_id;
     ctx->gpu_generation = p.gpu_generation;
     ctx->gpu_variant = p.gpu_variant;
@@ -639,6 +649,8 @@ static struct agx *open_buffers(const char *node, enum purpose purpose,
         goto fail;
     }
     ctx->vm = vm.vm_id;
+    ctx->vm_start = p.vm_start;
+    ctx->per_command_syncs = !!(p.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
     ctx->has_vm_status = !!(p.features & DRM_ASAHI_FEATURE_VM_STATUS);
     /* These streams never access query pools. Both constants are enums. */
     if (p.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
@@ -1384,10 +1396,69 @@ int agx_enqueue(struct agx *ctx, unsigned slot, size_t offset, size_t length)
     return 0;
 }
 
+// Like drmIoctl. Interrupted DRM calls are safe to repeat.
+static int retry_ioctl(int fd, unsigned long request, void *arg)
+{
+    int rc;
+    do {
+        rc = ioctl(fd, request, arg);
+    } while (rc && (errno == EINTR || errno == EAGAIN));
+    return rc;
+}
+
+// Return 0 for pending, 1 for success and a negative errno on error.
+static int sync_status(int fd)
+{
+    struct sync_file_info info = {0};
+    while (ioctl(fd, SYNC_IOC_FILE_INFO, &info))
+        if (errno != EINTR)
+            return -errno;
+    return info.status;
+}
+
+static int export_fence(struct agx *ctx, unsigned slot)
+{
+    struct drm_syncobj_handle sync = {
+        .handle = ctx->fence[slot], .fd = -1,
+        .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+    };
+    if (retry_ioctl(ctx->fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sync))
+        return -1;
+    errno = 0; // A no-op shim may succeed without returning a descriptor.
+    return sync.fd;
+}
+
+static int import_fence(struct agx *ctx, unsigned slot, int fd)
+{
+    struct external_sync *ext = &ctx->external[slot];
+    int status = sync_status(fd);
+    if (status < 0) {
+        fprintf(stderr, "AGX input SYNC_FD already failed: %s (%d)\n", strerror(-status), status);
+        return -1;
+    }
+    if (!ext->input) {
+        struct drm_syncobj_create obj = {0};
+        if (retry_ioctl(ctx->fd, DRM_IOCTL_SYNCOBJ_CREATE, &obj) || !obj.handle) {
+            perror("DRM_SYNCOBJ_CREATE for input");
+            return -1;
+        }
+        ext->input = obj.handle;
+    }
+    struct drm_syncobj_handle sync = {
+        .handle = ext->input, .fd = fd,
+        .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+    };
+    if (retry_ioctl(ctx->fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &sync)) {
+        perror("DRM_SYNCOBJ_FD_TO_HANDLE");
+        return -1;
+    }
+    return 0;
+}
+
 /* Several commands in one submission. They run back to back with no host
  * round trip, and memory written by one is flushed before the next starts. */
 int agx_enqueue_many(struct agx *ctx, unsigned slot, const size_t *offsets,
-                     const size_t *lengths, unsigned count)
+                     const size_t *lengths, unsigned count, int in_fd, int *out_fd)
 {
     struct command cmds[AGX_MAX_COMMANDS];
     if (slot >= AGX_FENCE_SLOTS || !count || count > AGX_MAX_COMMANDS)
@@ -1396,8 +1467,12 @@ int agx_enqueue_many(struct agx *ctx, unsigned slot, const size_t *offsets,
         fprintf(stderr, "Submission of %u commands, kernel takes %u\n", count, ctx->max_commands);
         return -1;
     }
-    if (guard_claim(ctx, slot))
+    if (ctx->vm_error || (in_fd >= 0 && count > 1 && !ctx->per_command_syncs) ||
+        guard_claim(ctx, slot)) {
+        fprintf(stderr, "Submission refused: VM error %d, %u commands, slot %u %s\n",
+                ctx->vm_error, count, slot, live_load(ctx, slot) ? "live" : "free");
         return -1;
+    }
     if (!ctx->fence[slot]) {
         struct drm_syncobj_create fence = {0};
         if (ioctl(ctx->fd, DRM_IOCTL_SYNCOBJ_CREATE, &fence)) {
@@ -1424,10 +1499,18 @@ int agx_enqueue_many(struct agx *ctx, unsigned slot, const size_t *offsets,
         };
         memcpy(packed + k * COMMAND_BYTES, &cmds[k], COMMAND_BYTES);
     }
-    struct drm_asahi_sync done = { .sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = ctx->fence[slot] };
+    struct external_sync *ext = &ctx->external[slot];
+    if (in_fd >= 0 && import_fence(ctx, slot, in_fd)) {
+        live_store(ctx, slot, 0);
+        return -1;
+    }
+    struct drm_asahi_sync syncs[] = {
+        { .sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = ext->input },
+        { .sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = ctx->fence[slot] },
+    };
     struct drm_asahi_submit sub = {
         .queue_id = ctx->queue, .cmdbuf = (uintptr_t)packed, .cmdbuf_size = count * COMMAND_BYTES,
-        .syncs = (uintptr_t)&done, .out_sync_count = 1,
+        .syncs = (uintptr_t)&syncs[in_fd < 0], .in_sync_count = in_fd >= 0, .out_sync_count = 1,
     };
     atomic_thread_fence(memory_order_release);
     if (ioctl(ctx->fd, DRM_IOCTL_ASAHI_SUBMIT, &sub)) {
@@ -1438,6 +1521,24 @@ int agx_enqueue_many(struct agx *ctx, unsigned slot, const size_t *offsets,
         return -1;
     }
     live_store(ctx, slot, LIVE_SUBMITTED);
+    ext->in_fd = in_fd;
+    if (out_fd) {
+        int fd = export_fence(ctx, slot);
+        if (fd < 0) {
+            perror("DRM_SYNCOBJ_HANDLE_TO_FD");
+            return -1;
+        }
+        if (!ctx->has_vm_status) {
+            // Retain the same fence for the legacy execution status check.
+            ext->out_fd = fd;
+            fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+            if (fd < 0) {
+                perror("dup output SYNC_FD");
+                return -1;
+            }
+        }
+        *out_fd = fd;
+    }
     return 0;
 }
 
@@ -1463,30 +1564,19 @@ static int vm_status(struct agx *ctx)
  * slot can be reused. A zero-length info request returns aggregate status. */
 static int fence_status(struct agx *ctx, unsigned slot)
 {
-    struct drm_syncobj_handle sync = {
-        .handle = ctx->fence[slot], .fd = -1,
-        .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
-    };
-    while (ioctl(ctx->fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sync)) {
-        if (errno != EINTR)
-            return errno;
-    }
-    if (sync.fd < 0) {
+    int fd = ctx->external[slot].out_fd;
+    if (fd < 0)
+        fd = export_fence(ctx, slot);
+    if (fd < 0) {
         /* Mesa's no-op shim stubs export. Keep testing stale GPU output. */
-        if (getenv("ASAHI_SHIM_CHIP"))
+        if (!errno && getenv("ASAHI_SHIM_CHIP"))
             return 0;
-        return EIO;
+        return errno ? errno : EIO;
     }
-    struct sync_file_info info = {0};
-    int rc;
-    do {
-        rc = ioctl(sync.fd, SYNC_IOC_FILE_INFO, &info);
-    } while (rc && errno == EINTR);
-    int err = errno;
-    close(sync.fd);
-    if (rc || !info.status)
-        return rc ? err : EIO;
-    return info.status < 0 ? info.status : 0;
+    int status = sync_status(fd);
+    if (ctx->external[slot].out_fd < 0)
+        close(fd);
+    return status == 1 ? 0 : status ? status : EIO;
 }
 
 static int check_execution(struct agx *ctx, unsigned slot)
@@ -1509,40 +1599,74 @@ static int check_execution(struct agx *ctx, unsigned slot)
     return 0;
 }
 
-int agx_retire(struct agx *ctx, unsigned slot)
+static void close_external(struct external_sync *ext)
 {
-    if (slot >= AGX_FENCE_SLOTS)
-        return -1;
-    if (!ctx->live[slot])
-        return 0;
+    if (ext->in_fd >= 0)
+        close(ext->in_fd);
+    if (ext->out_fd >= 0)
+        close(ext->out_fd);
+    ext->in_fd = ext->out_fd = -1;
+}
+
+static int wait_sync(struct agx *ctx, uint32_t *handle, unsigned seconds)
+{
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now)) {
         perror("clock_gettime");
         return -1;
     }
     struct drm_syncobj_wait wait = {
-        .handles = (uintptr_t)&ctx->fence[slot], .count_handles = 1,
-        .timeout_nsec = (now.tv_sec + 2) * 1000000000LL + now.tv_nsec,
+        .handles = (uintptr_t)handle, .count_handles = 1,
+        .timeout_nsec = (now.tv_sec + seconds) * 1000000000LL + now.tv_nsec,
     };
-    while (ioctl(ctx->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait)) {
-        if (errno != EINTR) {
-            int err = errno;
-            if (!ctx->has_vm_status || !check_execution(ctx, slot))
-                fprintf(stderr, "DRM_SYNCOBJ_WAIT: %s\n", strerror(err));
+    while (ioctl(ctx->fd, DRM_IOCTL_SYNCOBJ_WAIT, &wait))
+        if (errno != EINTR)
             return -1;
-        }
+    return 0;
+}
+
+int agx_retire(struct agx *ctx, unsigned slot)
+{
+    if (slot >= AGX_FENCE_SLOTS)
+        return -1;
+    if (!ctx->live[slot])
+        return 0;
+    struct external_sync *ext = &ctx->external[slot];
+    // Budget producer latency separately, only at retirement. Never free
+    // a live slot on timeout, even if its dependency has already failed.
+    if ((ext->in_fd >= 0 && wait_sync(ctx, &ext->input, 30)) ||
+        wait_sync(ctx, &ctx->fence[slot], 2)) {
+        int err = errno;
+        if (!ctx->has_vm_status || !check_execution(ctx, slot))
+            fprintf(stderr, "DRM_SYNCOBJ_WAIT: %s\n", strerror(err));
+        return -1;
     }
     atomic_thread_fence(memory_order_acquire);
     live_store(ctx, slot, 0);
-    return check_execution(ctx, slot);
+    int rc = check_execution(ctx, slot);
+    // Older queues may signal their output successfully on producer error.
+    if (ext->in_fd >= 0 && sync_status(ext->in_fd) != 1) {
+        fprintf(stderr, "AGX input sync_file failed or still pending\n");
+        ctx->vm_error = -EIO;
+        rc = -1;
+    }
+    close_external(ext);
+    return rc;
 }
 
 int agx_drain(struct agx *ctx)
 {
     int rc = 0;
-    for (unsigned slot = 0; slot < AGX_FENCE_SLOTS; ++slot)
-        if (ctx->live[slot] && agx_retire(ctx, slot))
+    // After ring wrap, a low-numbered job may be behind a slow input
+    // in a higher slot. Retire in submission order for interop queues.
+    for (unsigned i = 0; i < AGX_FENCE_SLOTS; ++i) {
+        unsigned slot = (ctx->drain_start + i) % AGX_FENCE_SLOTS;
+        if (ctx->live[slot] && agx_retire(ctx, slot)) {
+            if (ctx->external[slot].in_fd >= 0)
+                return -1;
             rc = -1;
+        }
+    }
     return rc;
 }
 
@@ -1562,6 +1686,8 @@ void agx_close(struct agx *ctx)
         guard_wait_ctx(ctx, guard_now_ns() + (int64_t)guard_wait_ms * 1000000LL))
         fprintf(stderr, "agx_close: GPU work still running after %u ms, closing anyway\n", guard_wait_ms);
     guard_remove(ctx);
+    for (unsigned i = 0; i < AGX_FENCE_SLOTS; ++i)
+        close_external(&ctx->external[i]);
     while (ctx->matrices) {
         struct agx_q4_matrix *m = ctx->matrices;
         ctx->matrices = m->next;

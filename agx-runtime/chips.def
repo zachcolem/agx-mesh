@@ -5,6 +5,7 @@
  * EVIDENCE(key, extent of testing, pointer)
  * CHIP(chip id, generation, variant, clusters, target, access, name, evidence)
  * CAP(chip id, feature, policy, evidence, ...)
+ * TUNE(chip id, setting, value, SEED or TESTED, source)
  *
  * 0x6000 is apple,t6000 in the device tree. Zero clusters accepts any count.
  * Only list single-die parts matching the pack's launch and shader encoding.
@@ -71,3 +72,40 @@ CAP(0x6040, PREFILL_HC, AUTO, M4_PROFILE, M4_FIXTURES)
 CAP(0x6040, PREFILL_SHARED, AUTO, M4_PROFILE, M4_FIXTURES)
 CAP(0x6040, FAST_SEL, AUTO, M4_PROFILE, M4_FIXTURES)
 CAP(0x6040, SHARED_GATE, EXPERIMENTAL, M4_PROFILE, M4_FIXTURES)
+
+/* Vulkan measurements, opt-in only. Copyright © 2026 Joshua Warren and
+ * mlx-omarchy contributors. MIT, see docs/omarchy-mlx-LICENSE.
+ * Omit upstream zeros (fallback) and parts without an explicit calibration.
+ * The 64-row prefill choices are for a specific shape, not universal tiles. */
+TUNE(0x6000, WORK, 10000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x8103, WORK, 35000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x8103, PREFILL_WORK, 20000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x8103, MOE_Q4_WORK, 60000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x8103, QMM_ROWS, 64, SEED, "omarchy-mlx v0.7.58 qmm_prefill_select.h")
+TUNE(0x8103, QMM_STEP_K, 32, SEED, "omarchy-mlx v0.7.58 qmm_prefill_select.h")
+TUNE(0x6001, WORK, 80000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6001, PREFILL_WORK, 15000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6001, MOE_WORK, 40000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6001, MOE_Q4_WORK, 20000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6001, QMM_ROWS, 64, SEED, "omarchy-mlx v0.7.58 qmm_prefill_select.h")
+TUNE(0x6001, QMM_STEP_K, 64, SEED, "omarchy-mlx v0.7.58 qmm_prefill_select.h")
+TUNE(0x8112, WORK, 8000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x8112, PREFILL_WORK, 30000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6021, WORK, 200000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6021, PREFILL_WORK, 50000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6021, MOE_WORK, 80000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6021, QMM_ROWS, 64, SEED, "omarchy-mlx v0.7.58 qmm_prefill_select.h")
+TUNE(0x6021, QMM_STEP_K, 64, SEED, "omarchy-mlx v0.7.58 qmm_prefill_select.h")
+TUNE(0x6030, WORK, 15000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6030, MOE_Q4_WORK, 30000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6040, WORK, 15000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6040, MOE_WORK, 60000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6040, MOE_Q4_WORK, 30000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6040, QMM_ROWS, 64, SEED, "omarchy-mlx v0.7.58 qmm_prefill_select.h")
+TUNE(0x6040, QMM_STEP_K, 32, SEED, "omarchy-mlx v0.7.58 qmm_prefill_select.h")
+TUNE(0x8132, WORK, 60000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x8132, PREFILL_WORK, 15000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x8132, MOE_Q4_WORK, 40000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6041, WORK, 5000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6041, MOE_WORK, 80000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")
+TUNE(0x6041, MOE_Q4_WORK, 40000, SEED, "omarchy-mlx v0.7.58 encoder.h#kBatchWorkCalibration")

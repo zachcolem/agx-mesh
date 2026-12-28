@@ -3,11 +3,24 @@
 #include "agx_internal.h"
 #include <asahi_drm.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
+struct mapping {
+    struct mapping *next;
+    uint64_t va;
+    size_t bytes;
+    uint32_t handle;
+    int unbound;
+};
+
 struct ba_device {
+    struct mapping *imports;
+    uint32_t staging_handle;
     struct agx *ctx;
     enum ba_policy policy[BA_FEATURE_COUNT];
     unsigned capacity, code_size, code_cursor, count, words, first, next_fence;
@@ -16,6 +29,7 @@ struct ba_device {
     uint8_t *arena, *usc, *args;
     uint32_t *stream;
     void *scratch;
+    struct ba_extra *extra;
 };
 
 static size_t pages(size_t n)
@@ -33,6 +47,41 @@ int ba_unvalidated(const struct ba_device *dev)
     return dev->ctx->chip_unvalidated;
 }
 
+struct ba_chip_info ba_get_chip(const struct ba_device *dev)
+{
+    const struct agx *c = dev->ctx;
+    return (struct ba_chip_info){c->name, c->target, c->chip_id, c->gpu_generation, c->gpu_variant,
+                                c->num_clusters, c->num_cores_per_cluster, c->enabled_cores};
+}
+
+const struct ba_tuning *ba_get_tuning(const struct ba_device *dev, enum ba_setting setting,
+                                      int allow_seed)
+{
+    enum { SEED, TESTED };
+    static const struct {
+        unsigned id;
+        enum ba_setting setting;
+        struct ba_tuning tuning;
+    } entries[] = {
+#define TARGET(...)
+#define CHIP(...)
+#define EVIDENCE(...)
+#define CAP(...)
+#define TUNE(id, key, value, state, source) {id, BA_##key, {value, state, source}},
+#include "../chips.def"
+#undef TUNE
+#undef CAP
+#undef EVIDENCE
+#undef CHIP
+#undef TARGET
+    };
+    for (size_t i = 0; i < sizeof(entries) / sizeof(*entries); ++i)
+        if (dev && entries[i].id == dev->ctx->chip_id && entries[i].setting == setting &&
+            (allow_seed || entries[i].tuning.tested))
+            return &entries[i].tuning;
+    return NULL;
+}
+
 static void load_policies(struct ba_device *dev)
 {
     // calloc leaves every feature off. Trust only the chip ID returned by
@@ -40,9 +89,11 @@ static void load_policies(struct ba_device *dev)
 #define TARGET(...)
 #define CHIP(...)
 #define EVIDENCE(...)
+#define TUNE(...)
 #define CAP(id, feature, mode, ...) \
     if (dev->ctx->chip_id == (id)) dev->policy[BA_##feature] = BA_##mode;
 #include "../chips.def"
+#undef TUNE
 #undef CAP
 #undef EVIDENCE
 #undef CHIP
@@ -66,6 +117,8 @@ void ba_close(struct ba_device *dev)
         return;
     if (dev->ctx)
         agx_drain(dev->ctx);
+    if (dev->extra)
+        munmap(dev->extra, pages(dev->capacity * sizeof(*dev->extra)));
     if (dev->scratch)
         munmap(dev->scratch, BA_SCRATCH_BYTES);
     if (dev->arena)
@@ -76,6 +129,12 @@ void ba_close(struct ba_device *dev)
         munmap(dev->args, pages(dev->capacity * 256));
     if (dev->stream)
         munmap(dev->stream, dev->stream_size);
+    // The private DRM file also owns any bindings left after a failed wait.
+    while (dev->imports) {
+        struct mapping *m = dev->imports;
+        dev->imports = m->next;
+        free(m);
+    }
     agx_close(dev->ctx);
     free(dev);
 }
@@ -161,7 +220,92 @@ void *ba_alloc_shared(struct ba_device *dev, size_t bytes, uint32_t *handle)
 {
     if (!bytes || bytes % PAGE_BYTES || bytes > BA_BUFFERS_VA - BA_STAGING_VA || !handle)
         return NULL;
-    return agx_map_exportable(dev->ctx, BA_STAGING_VA, bytes, handle);
+    void *ptr = agx_map_exportable(dev->ctx, BA_STAGING_VA, bytes, handle);
+    if (ptr)
+        dev->staging_handle = *handle;
+    return ptr;
+}
+
+static int bind_one(struct agx *ctx, struct drm_asahi_gem_bind_op op)
+{
+    struct drm_asahi_vm_bind bind = {
+        .vm_id = ctx->vm, .num_binds = 1, .stride = sizeof(op), .userptr = (uintptr_t)&op,
+    };
+    return ioctl(ctx->fd, DRM_IOCTL_ASAHI_VM_BIND, &bind);
+}
+
+// PRIME returns the existing GEM handle without taking a second reference.
+static int drop_handle(struct ba_device *dev, struct mapping *m)
+{
+    for (struct mapping *p = dev->imports; p; p = p->next)
+        if (p != m && p->handle == m->handle)
+            return 0;
+    struct drm_gem_close gem = { .handle = m->handle };
+    return ioctl(dev->ctx->fd, DRM_IOCTL_GEM_CLOSE, &gem);
+}
+
+int ba_import_dmabuf(struct ba_device *dev, int fd, uint64_t offset, size_t bytes,
+                     uint64_t *va, uint32_t *handle)
+{
+    struct stat st;
+    if (!dev || !va || !handle || fd < 0 || !bytes || bytes % PAGE_BYTES ||
+        offset % PAGE_BYTES || fstat(fd, &st) || st.st_size <= 0 ||
+        offset > (uint64_t)st.st_size || bytes > (uint64_t)st.st_size - offset)
+        return -1;
+
+    // First fit below USC. open_buffers verified vm_start <= BA_BASE and
+    // placed the kernel window above data. All ba_alloc VAs are higher.
+    uint64_t addr = pages(dev->ctx->vm_start ? dev->ctx->vm_start : PAGE_BYTES);
+    struct mapping **link = &dev->imports;
+    while (*link && bytes > (*link)->va - addr) {
+        addr = (*link)->va + (*link)->bytes;
+        link = &(*link)->next;
+    }
+    if (addr > BA_BASE || bytes > BA_BASE - addr)
+        return -1;
+    struct mapping *m = calloc(1, sizeof(*m));
+    if (!m)
+        return -1;
+    struct drm_prime_handle prime = { .fd = fd };
+    // An export of our own staging BO still belongs to ba_free.
+    if (ioctl(dev->ctx->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime) ||
+        !prime.handle || prime.handle == dev->staging_handle) {
+        free(m);
+        return -1;
+    }
+    *m = (struct mapping){ *link, addr, bytes, prime.handle, 0 };
+    if (bind_one(dev->ctx, (struct drm_asahi_gem_bind_op){
+            .addr = addr, .offset = offset, .range = bytes, .handle = prime.handle,
+            .flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE })) {
+        drop_handle(dev, m);
+        free(m);
+        return -1;
+    }
+    *link = m;
+    *va = addr;
+    *handle = prime.handle;
+    return 0;
+}
+
+int ba_release_dmabuf(struct ba_device *dev, uint64_t va, uint32_t handle)
+{
+    if (!dev || ba_busy(dev))
+        return -1;
+    struct mapping **link = &dev->imports;
+    while (*link && (*link)->va != va)
+        link = &(*link)->next;
+    struct mapping *m = *link;
+    if (!m || m->handle != handle)
+        return -1;
+    if (!m->unbound && bind_one(dev->ctx, (struct drm_asahi_gem_bind_op){
+            .addr = va, .range = m->bytes, .flags = DRM_ASAHI_BIND_UNBIND }))
+        return -1;
+    m->unbound = 1; // Retry only GEM_CLOSE if it failed.
+    if (drop_handle(dev, m))
+        return -1;
+    *link = m->next;
+    free(m);
+    return 0;
 }
 
 int ba_busy(const struct ba_device *dev)
@@ -182,15 +326,25 @@ int ba_free(struct ba_device *dev, void *ptr, uint64_t va, size_t bytes, uint32_
     munmap(ptr, pages(bytes));
     if (ba_busy(dev))
         return -1;
-    return agx_release_bo(dev->ctx, va, pages(bytes), handle);
+    int rc = agx_release_bo(dev->ctx, va, pages(bytes), handle);
+    if (!rc && handle == dev->staging_handle)
+        dev->staging_handle = 0;
+    return rc;
 }
 
 int ba_upload(struct ba_device *dev, struct ba_kernel *k, const void *code)
 {
-    if (!code || k->magic != BA_MAGIC || k->mask >> BA_MAX_BINDINGS || k->code_size == 0 ||
+    if (!code || k->magic != BA_MAGIC || !k->code_size ||
+        ((k->mask & BA_EXTRA_MASK) && !(k->mask & BA_EXTENDED)) ||
         k->code_size > BA_CODE_LIMIT || k->launch_words != BA_DISPATCH_WORDS ||
         k->code_size > dev->code_size - dev->code_cursor)
         return -1;
+    if ((k->mask & BA_EXTRA_MASK) && !dev->extra) {
+        dev->extra = agx_map_bo(dev->ctx, BA_EXTRA_VA, pages(dev->capacity * sizeof(*dev->extra)),
+                                DRM_ASAHI_BIND_READ);
+        if (!dev->extra)
+            return -1;
+    }
 #ifdef BA_AGX3
     if (k->code_patch != dev->code_cursor || k->arg_offset > BA_USC_BYTES - 8 ||
         k->launch[2] != (uint32_t)(BA_GRID_VA >> 6))
@@ -262,22 +416,33 @@ unsigned ba_batch_limit(const struct ba_device *dev)
 
 int ba_queue_many(struct ba_device *dev, const struct ba_span *streams, unsigned n)
 {
-    if (!streams || !n || n > ba_batch_limit(dev))
-        return -1;
+    return ba_queue_many_sync(dev, streams, n, -1, NULL);
+}
+
+int ba_queue_many_sync(struct ba_device *dev, const struct ba_span *streams, unsigned n,
+                       int in_fd, int *out_fd)
+{
+    if (out_fd)
+        *out_fd = -1;
+    if (!dev || in_fd < -1 || !streams || !n || n > ba_batch_limit(dev))
+        goto fail;
     size_t offsets[BA_BATCH_MAX], lengths[BA_BATCH_MAX];
     for (unsigned i = 0; i < n; ++i) {
         const unsigned first = streams[i].first, count = streams[i].count;
         const unsigned max_words = count * BA_DISPATCH_WORDS;
         const unsigned words = streams[i].words ? streams[i].words : max_words;
-        if (!count || first >= dev->capacity || count > dev->capacity - first || words > max_words)
-            return -1;
+        if (!count || first >= dev->capacity || count > dev->capacity - first || words > max_words) {
+            fprintf(stderr, "Invalid span: first %u, count %u, words %u of %u, capacity %u\n",
+                    first, count, words, max_words, dev->capacity);
+            goto fail;
+        }
         offsets[i] = BA_STREAM_VA - BA_TEXT_VA + first * BA_LAUNCH_WORDS * 4u;
         lengths[i] = (words + BA_END_WORDS) * 4u;
     }
     unsigned slot = dev->next_fence;
     // Never overwrite an unretired fence, even for an identical replay.
     if (agx_retire(dev->ctx, slot))
-        return -1;
+        goto fail;
 #ifdef BA_G13
     if (dev->join_offset && n > 1) {
         // Join only the spans of this cut. In particular, outgoing mark
@@ -302,11 +467,20 @@ int ba_queue_many(struct ba_device *dev, const struct ba_span *streams, unsigned
         }
     }
 #endif
-    if (n == 1 ? agx_enqueue(dev->ctx, slot, offsets[0], lengths[0])
-               : agx_enqueue_many(dev->ctx, slot, offsets, lengths, n))
-        return -1;
+    int rc = n == 1 && in_fd < 0 && !out_fd
+           ? agx_enqueue(dev->ctx, slot, offsets[0], lengths[0])
+           : agx_enqueue_many(dev->ctx, slot, offsets, lengths, n, in_fd, out_fd);
+    // Export failure still occupies the slot and transfers the input fd.
+    if (rc && !dev->ctx->live[slot])
+        goto fail;
     dev->next_fence = (slot + 1) % AGX_FENCE_SLOTS;
-    return 0;
+    if (in_fd >= 0 || dev->ctx->drain_start)
+        dev->ctx->drain_start = slot + 1;
+    return rc;
+fail:
+    if (in_fd >= 0)
+        close(in_fd);
+    return -1;
 }
 
 int ba_queue(struct ba_device *dev, unsigned first, unsigned count)
@@ -325,7 +499,8 @@ int ba_drain(struct ba_device *dev)
     return agx_drain(dev->ctx);
 }
 
-int ba_record_ex(struct ba_device *dev, const struct ba_kernel *k, const struct ba_args *a, int keep_barrier)
+int ba_record_extra(struct ba_device *dev, const struct ba_kernel *k, const struct ba_args *a,
+                    const struct ba_extra *extra, int keep_barrier)
 {
     if (dev->count >= dev->capacity || k->launch_words != BA_DISPATCH_WORDS)
         return -1;
@@ -340,6 +515,13 @@ int ba_record_ex(struct ba_device *dev, const struct ba_kernel *k, const struct 
     for (unsigned i = 0; i < BA_MAX_BINDINGS; ++i)
         if ((k->mask & (1u << i)) && !a->buffers[i])
             return -1;
+    if (k->mask & BA_EXTRA_MASK) {
+        if (!(k->mask & BA_EXTENDED) || !extra || !dev->extra)
+            return -1;
+        for (unsigned i = 0; i < BA_EXTRA_BINDINGS; ++i)
+            if ((k->mask & (1u << (i + BA_MAX_BINDINGS))) && !extra->buffers[i])
+                return -1;
+    }
     const unsigned nwords = (keep_barrier || dev->control) ? k->launch_words : k->launch_words - 1;
     unsigned slot = dev->count;
     uint32_t *d = dev->stream + dev->words;
@@ -386,11 +568,29 @@ int ba_record_ex(struct ba_device *dev, const struct ba_kernel *k, const struct 
         memcpy(usc + 8 * j, &desc, 8);
     }
 #endif
-    memcpy(dev->args + slot * 256, a, sizeof(*a));
+    uint8_t *dst = dev->args + slot * 256;
+    if (k->mask & BA_EXTENDED) {
+        struct ba_extended_slot ext = {
+            .args = *a,
+            .push_va = BA_ARGS_VA + slot * 256 + offsetof(struct ba_args, push),
+        };
+        if (k->mask & BA_EXTRA_MASK) {
+            dev->extra[slot] = *extra;
+            ext.extra_va = BA_EXTRA_VA + slot * sizeof(*extra);
+        }
+        memcpy(dst, &ext, sizeof(ext));
+    } else {
+        memcpy(dst, a, sizeof(*a));
+    }
     memcpy(d + nwords, k->end_words, BA_END_WORDS * 4);
     ++dev->count;
     dev->words += nwords;
     return 0;
+}
+
+int ba_record_ex(struct ba_device *dev, const struct ba_kernel *k, const struct ba_args *a, int keep_barrier)
+{
+    return ba_record_extra(dev, k, a, NULL, keep_barrier);
 }
 
 int ba_record(struct ba_device *dev, const struct ba_kernel *k, const struct ba_args *a)

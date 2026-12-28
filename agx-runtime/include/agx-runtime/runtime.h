@@ -14,6 +14,24 @@ struct ba_device;
 struct ba_device *ba_open(unsigned code_bytes, unsigned capacity);
 int ba_drm_fd(const struct ba_device *dev);
 int ba_unvalidated(const struct ba_device *dev);
+struct ba_chip_info {
+    const char *name, *target;
+    uint32_t id, generation, variant, clusters, cores_per_cluster, enabled_cores;
+};
+struct ba_chip_info ba_get_chip(const struct ba_device *dev);
+
+enum ba_setting {
+    BA_WORK, BA_PREFILL_WORK, BA_MOE_WORK, BA_MOE_Q4_WORK, BA_QMM_ROWS, BA_QMM_STEP_K
+};
+struct ba_tuning {
+    unsigned value;
+    int tested;
+    const char *source;
+};
+// NULL means no applicable value. A seed always requires explicit consent.
+const struct ba_tuning *ba_get_tuning(const struct ba_device *dev, enum ba_setting setting,
+                                      int allow_seed);
+
 // Eligibility on the opened device. An explicit request is still required
 // for an experimental feature. Protocol and graph checks always apply.
 enum ba_feature {
@@ -29,11 +47,21 @@ enum ba_policy ba_feature_policy(const struct ba_device *dev, enum ba_feature fe
 void ba_close(struct ba_device *dev);
 void *ba_alloc(struct ba_device *dev, uint64_t va, size_t bytes, uint32_t *handle);
 void *ba_alloc_shared(struct ba_device *dev, size_t bytes, uint32_t *handle);
+// Borrow fd on every path. Offset and size are whole 16 KiB pages.
+// Each successful binding owns one (va, handle) pair, even for aliases.
+// Release after drain and before discarding the pair. Retry a failed release.
+int ba_import_dmabuf(struct ba_device *dev, int fd, uint64_t offset, size_t bytes,
+                     uint64_t *va, uint32_t *handle);
+int ba_release_dmabuf(struct ba_device *dev, uint64_t va, uint32_t handle);
 int ba_free(struct ba_device *dev, void *ptr, uint64_t va, size_t bytes, uint32_t handle);
 int ba_upload(struct ba_device *dev, struct ba_kernel *kernel, const void *code);
 int ba_record(struct ba_device *dev, const struct ba_kernel *kernel, const struct ba_args *args);
 int ba_record_ex(struct ba_device *dev, const struct ba_kernel *kernel, const struct ba_args *args,
                  int keep_barrier);
+// Only required when kernel->mask & BA_EXTRA_MASK. Missing bindings fail
+// before any stream is changed. Like ba_args, extra is copied at record time.
+int ba_record_extra(struct ba_device *dev, const struct ba_kernel *kernel, const struct ba_args *args,
+                    const struct ba_extra *extra, int keep_barrier);
 unsigned ba_stream_words(const struct ba_device *dev);
 int ba_prepare_scratch(struct ba_device *dev);
 int ba_run(struct ba_device *dev);
@@ -48,6 +76,11 @@ struct ba_span {
 #define BA_BATCH_MAX 3u
 unsigned ba_batch_limit(const struct ba_device *dev);
 int ba_queue_many(struct ba_device *dev, const struct ba_span *streams, unsigned n);
+// Consumes any nonnegative input fd, even on failure (-1 means none).
+// Optional output receives a caller-owned SYNC_FD or -1 on failure.
+// Export can fail after submission. Drain before reuse, never blindly replay.
+int ba_queue_many_sync(struct ba_device *dev, const struct ba_span *streams, unsigned n,
+                       int in_fd, int *out_fd);
 int ba_queue(struct ba_device *dev, unsigned first, unsigned count);
 int ba_drain(struct ba_device *dev);
 // A failed fence status and an unretired command are distinct conditions.

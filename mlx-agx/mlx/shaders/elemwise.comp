@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Elementwise decode operations for whole-layer AGX residency:
+//   op == 0: out[i] = a[i] + b[i]          (residual add)
+//   op == 1: out[i] = a[i] * b[i]          (elementwise mul)
+//   op == 2: out[i] = silu(a[i]) * b[i]    (fused SwiGLU gate * up)
+//   op == 3: out[i] = silu(a[i])           (standalone SiLU)
+//   op == 4: out[i] = sigmoid(a[i])        (standalone sigmoid for unfused SiLU)
+//   op == 5: out[i] = a[i] / b[i]          (elementwise / broadcast div)
+//
+// Dispatch:
+//   - VEC4 (BF16/F16, count % 4 == 0): groups = ((count/4 + 63) / 64, 1, 1), uvec2 loads/stores.
+//   - Scalar default: groups = ((count + 63) / 64, 1, 1), local_size_x = 64.
+// FP16 outputs use hardware RNE float16_t(v) (never packHalf2x16).
+layout(local_size_x = 64) in;
+
+#if defined(VEC4) && (defined(DTYPE_BF16) || defined(DTYPE_F16))
+
+layout(std430, binding = 0) readonly buffer InA { uvec2 a_u2[]; };
+layout(std430, binding = 1) readonly buffer InB { uvec2 b_u2[]; };
+layout(std430, binding = 2) writeonly buffer OutY { uvec2 y_u2[]; };
+
+layout(push_constant) uniform Params {
+    uint count;
+    uint op;
+    uint a_mode;    // 0=idx, 1=0 (scalar), 2=idx/inner_dim, 3=idx%inner_dim
+    uint b_mode;    // 0=idx, 1=0 (scalar), 2=idx/inner_dim, 3=idx%inner_dim
+    uint inner_dim; // used when a_mode or b_mode >= 2
+} p;
+
+vec4 unpack4(uvec2 raw) {
+#if defined(DTYPE_BF16)
+    return vec4(
+        uintBitsToFloat(raw.x << 16),
+        uintBitsToFloat(raw.x & 0xffff0000u),
+        uintBitsToFloat(raw.y << 16),
+        uintBitsToFloat(raw.y & 0xffff0000u));
+#else
+    vec2 lo = unpackHalf2x16(raw.x);
+    vec2 hi = unpackHalf2x16(raw.y);
+    return vec4(lo.x, lo.y, hi.x, hi.y);
+#endif
+}
+
+uvec2 pack4(vec4 v) {
+#if defined(DTYPE_BF16)
+    uvec4 b = floatBitsToUint(v);
+    uvec4 lsb = (b >> 16) & 1u;
+    uvec4 h = (b + (0x7fffu + lsb)) >> 16;
+    if ((b.x & 0x7fffffffu) > 0x7f800000u) h.x = (b.x >> 16) | 0x0040u;
+    if ((b.y & 0x7fffffffu) > 0x7f800000u) h.y = (b.y >> 16) | 0x0040u;
+    if ((b.z & 0x7fffffffu) > 0x7f800000u) h.z = (b.z >> 16) | 0x0040u;
+    if ((b.w & 0x7fffffffu) > 0x7f800000u) h.w = (b.w >> 16) | 0x0040u;
+    return uvec2(h.x | (h.y << 16), h.z | (h.w << 16));
+#else
+    uint h0 = uint(float16BitsToUint16(float16_t(v.x)));
+    uint h1 = uint(float16BitsToUint16(float16_t(v.y)));
+    uint h2 = uint(float16BitsToUint16(float16_t(v.z)));
+    uint h3 = uint(float16BitsToUint16(float16_t(v.w)));
+    return uvec2(h0 | (h1 << 16), h2 | (h3 << 16));
+#endif
+}
+
+#if defined(DTYPE_BF16)
+vec4 round4_bf16(vec4 v) {
+    uvec4 b = floatBitsToUint(v);
+    uvec4 lsb = (b >> 16) & 1u;
+    uvec4 h = (b + (0x7fffu + lsb)) >> 16;
+    if ((b.x & 0x7fffffffu) > 0x7f800000u) h.x = (b.x >> 16) | 0x0040u;
+    if ((b.y & 0x7fffffffu) > 0x7f800000u) h.y = (b.y >> 16) | 0x0040u;
+    if ((b.z & 0x7fffffffu) > 0x7f800000u) h.z = (b.z >> 16) | 0x0040u;
+    if ((b.w & 0x7fffffffu) > 0x7f800000u) h.w = (b.w >> 16) | 0x0040u;
+    return uintBitsToFloat(h << 16);
+}
+#elif defined(DTYPE_F16)
+// Integer IEEE-754 F32 -> F16 RNE conversion so Mesa NIR algebraic passes
+// cannot fold away an in-register float16_t round trip (§14).
+uint f32_to_f16_bits_rne(float value) {
+    uint x = floatBitsToUint(value);
+    uint sign = (x >> 16u) & 0x8000u;
+    uint ax = x & 0x7fffffffu;
+    if (ax >= 0x7f800000u) {
+        return sign | (ax > 0x7f800000u ? (0x7e00u | ((ax >> 13u) & 0x3ffu)) : 0x7c00u);
+    }
+    if (ax >= 0x47800000u) {
+        return sign | 0x7c00u;
+    }
+    if (ax >= 0x38800000u) {
+        uint r = ax - 0x38000000u;
+        return sign | ((r + 0xfffu + ((r >> 13u) & 1u)) >> 13u);
+    }
+    if (ax < 0x33000000u) {
+        return sign;
+    }
+    uint mant = (ax & 0x7fffffu) | 0x800000u;
+    uint shift = 126u - (ax >> 23u);
+    uint q = mant >> shift;
+    uint rem = mant & ((1u << shift) - 1u);
+    uint half_way = 1u << (shift - 1u);
+    if (rem > half_way || (rem == half_way && (q & 1u) != 0u)) {
+        q += 1u;
+    }
+    return sign | q;
+}
+vec4 round4_f16(vec4 v) {
+    uint h0 = f32_to_f16_bits_rne(v.x);
+    uint h1 = f32_to_f16_bits_rne(v.y);
+    uint h2 = f32_to_f16_bits_rne(v.z);
+    uint h3 = f32_to_f16_bits_rne(v.w);
+    return vec4(unpackHalf2x16(h0 | (h1 << 16u)), unpackHalf2x16(h2 | (h3 << 16u)));
+}
+#endif
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= (p.count >> 2)) return;
+
+    vec4 va = unpack4(a_u2[idx]);
+    vec4 vb = (p.op < 3u || p.op == 5u) ? unpack4(b_u2[idx]) : vec4(0.0);
+    vec4 out_v;
+    if (p.op == 0u) {
+        out_v = va + vb;
+    } else if (p.op == 1u) {
+        out_v = va * vb;
+    } else if (p.op == 2u) {
+#if defined(DTYPE_BF16)
+        vec4 sig = round4_bf16(vec4(1.0) / (vec4(1.0) + exp(-va)));
+        out_v = round4_bf16(va * sig) * vb;
+#elif defined(DTYPE_F16)
+        vec4 sig = round4_f16(vec4(1.0) / (vec4(1.0) + exp(-va)));
+        out_v = round4_f16(va * sig) * vb;
+#else
+        out_v = (va / (vec4(1.0) + exp(-va))) * vb;
+#endif
+    } else if (p.op == 3u) {
+#if defined(DTYPE_BF16)
+        vec4 sig = round4_bf16(vec4(1.0) / (vec4(1.0) + exp(-va)));
+        out_v = va * sig;
+#elif defined(DTYPE_F16)
+        vec4 sig = round4_f16(vec4(1.0) / (vec4(1.0) + exp(-va)));
+        out_v = va * sig;
+#else
+        out_v = va / (vec4(1.0) + exp(-va));
+#endif
+    } else if (p.op == 4u) {
+        out_v = vec4(1.0) / (vec4(1.0) + exp(-va));
+    } else {
+        out_v = va / vb;
+    }
+    y_u2[idx] = pack4(out_v);
+}
+
+#else
+
+#if defined(DTYPE_F32)
+layout(std430, binding = 0) readonly buffer InA { float a[]; };
+layout(std430, binding = 1) readonly buffer InB { float b[]; };
+layout(std430, binding = 2) writeonly buffer OutY { float y[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 0) readonly buffer InA { uint16_t a[]; };
+layout(std430, binding = 1) readonly buffer InB { uint16_t b[]; };
+layout(std430, binding = 2) writeonly buffer OutY { uint16_t y[]; };
+#else
+layout(std430, binding = 0) readonly buffer InA { float16_t a[]; };
+layout(std430, binding = 1) readonly buffer InB { float16_t b[]; };
+layout(std430, binding = 2) writeonly buffer OutY { float16_t y[]; };
+#endif
+
+layout(push_constant) uniform Params {
+    uint count;
+    uint op;
+    uint a_mode;    // 0=idx, 1=0 (scalar), 2=idx/inner_dim, 3=idx%inner_dim
+    uint b_mode;    // 0=idx, 1=0 (scalar), 2=idx/inner_dim, 3=idx%inner_dim
+    uint inner_dim; // used when a_mode or b_mode >= 2
+} p;
+
+#if defined(DTYPE_BF16)
+float load_bf16(uint16_t h) {
+    return uintBitsToFloat(uint(h) << 16);
+}
+uint16_t store_bf16_rne(float v) {
+    uint bits = floatBitsToUint(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    uint lsb = (bits >> 16) & 1u;
+    return uint16_t((bits + (0x7fffu + lsb)) >> 16);
+}
+#elif defined(DTYPE_F16)
+uint f32_to_f16_bits_rne(float value) {
+    uint x = floatBitsToUint(value);
+    uint sign = (x >> 16u) & 0x8000u;
+    uint ax = x & 0x7fffffffu;
+    if (ax >= 0x7f800000u) {
+        return sign | (ax > 0x7f800000u ? (0x7e00u | ((ax >> 13u) & 0x3ffu)) : 0x7c00u);
+    }
+    if (ax >= 0x47800000u) {
+        return sign | 0x7c00u;
+    }
+    if (ax >= 0x38800000u) {
+        uint r = ax - 0x38000000u;
+        return sign | ((r + 0xfffu + ((r >> 13u) & 1u)) >> 13u);
+    }
+    if (ax < 0x33000000u) {
+        return sign;
+    }
+    uint mant = (ax & 0x7fffffu) | 0x800000u;
+    uint shift = 126u - (ax >> 23u);
+    uint q = mant >> shift;
+    uint rem = mant & ((1u << shift) - 1u);
+    uint half_way = 1u << (shift - 1u);
+    if (rem > half_way || (rem == half_way && (q & 1u) != 0u)) {
+        q += 1u;
+    }
+    return sign | q;
+}
+float round1_f16(float v) {
+    return unpackHalf2x16(f32_to_f16_bits_rne(v)).x;
+}
+#endif
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.count) return;
+
+    uint ia = idx;
+    if (p.a_mode == 1u) ia = 0u;
+    else if (p.a_mode == 2u) ia = idx / p.inner_dim;
+    else if (p.a_mode == 3u) ia = idx % p.inner_dim;
+
+    uint ib = idx;
+    if (p.b_mode == 1u) ib = 0u;
+    else if (p.b_mode == 2u) ib = idx / p.inner_dim;
+    else if (p.b_mode == 3u) ib = idx % p.inner_dim;
+
+    bool has_b = (p.op < 3u || p.op == 5u);
+#if defined(DTYPE_F32)
+    float va = a[ia];
+    float vb = has_b ? b[ib] : 0.0;
+#elif defined(DTYPE_BF16)
+    float va = load_bf16(a[ia]);
+    float vb = has_b ? load_bf16(b[ib]) : 0.0;
+#else
+    float va = float(a[ia]);
+    float vb = has_b ? float(b[ib]) : 0.0;
+#endif
+
+    float out_v;
+    if (p.op == 0u) {
+        out_v = va + vb;
+    } else if (p.op == 1u) {
+        out_v = va * vb;
+    } else if (p.op == 2u) {
+#if defined(DTYPE_BF16)
+        float sig = load_bf16(store_bf16_rne(1.0 / (1.0 + exp(-va))));
+        out_v = load_bf16(store_bf16_rne(va * sig)) * vb;
+#elif defined(DTYPE_F16)
+        float sig = round1_f16(1.0 / (1.0 + exp(-va)));
+        out_v = round1_f16(va * sig) * vb;
+#else
+        out_v = (va / (1.0 + exp(-va))) * vb;
+#endif
+    } else if (p.op == 3u) {
+#if defined(DTYPE_BF16)
+        float sig = load_bf16(store_bf16_rne(1.0 / (1.0 + exp(-va))));
+        out_v = va * sig;
+#elif defined(DTYPE_F16)
+        float sig = round1_f16(1.0 / (1.0 + exp(-va)));
+        out_v = va * sig;
+#else
+        out_v = va / (1.0 + exp(-va));
+#endif
+    } else if (p.op == 4u) {
+        out_v = 1.0 / (1.0 + exp(-va));
+    } else {
+        out_v = va / vb;
+    }
+
+#if defined(DTYPE_F32)
+    y[idx] = out_v;
+#elif defined(DTYPE_BF16)
+    y[idx] = store_bf16_rne(out_v);
+#else
+    y[idx] = float16_t(out_v);
+#endif
+}
+
+#endif

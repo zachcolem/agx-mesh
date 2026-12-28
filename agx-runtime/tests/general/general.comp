@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+layout(local_size_x = LANES) in;
+layout(binding = 0, std430) readonly buffer Input { float x[]; };
+layout(binding = 1, std430) readonly buffer Packed { uint q[]; };
+layout(binding = 27, std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params {
+    uint first;
+    uint step_k;
+    uint stride[4];
+} p;
+// packHalf2x16 may truncate, and does with the pinned Mesa. A float16_t conversion rounds to
+// nearest, but Mesa removes a plain round trip. step_k is even, so the XOR only hides the bits.
+#define HALF_ROUND(a) unpackHalf2x16(uint(float16BitsToUint16(float16_t(a))) ^ (p.step_k & 1u)).x
+#include "general.glsl"
+void main() {
+    uint i = p.first + gl_GlobalInvocationID.x;
+    y[i] = evaluate(OP, i);
+}

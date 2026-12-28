@@ -114,6 +114,42 @@ The [mock tests](tests/test-runtime.c) exercise both command formats, queued
 replay, and failure handling. Their kernel bytes are test fixtures and must
 never be submitted to hardware.
 
+### Sharing a buffer between queues
+
+`ba_import_dmabuf(dev, fd, offset, bytes, &va, &handle)` borrows the fd.
+The caller may close it immediately after the call. Import a nonempty
+16 KiB-aligned range from another DRM file. The runtime chooses a free
+address below the executable window. Use that address in the recorded
+arguments. Keep each returned pair, even when handles match. After the
+last use, drain and call `ba_release_dmabuf(dev, va, handle)` for each pair.
+Release refuses while any job is live. Retry a failed release before
+discarding the pair. Leave PRIME imports and GEM closes on the device's
+private DRM file to the runtime.
+
+`ba_queue_many_sync(dev, spans, n, in_fd, &out_fd)` consumes a nonnegative
+input SYNC_FD on **every** path. Use -1 for no input and NULL for no output.
+On success the caller owns the output SYNC_FD. Transfer it to the next
+queue or close it. Failure sets the output to -1. Export can fail after
+submission, so drain before cleanup and never replay on error. Multiple
+hardware commands with an input require `PER_COMMAND_INPUT_SYNCS`.
+
+Submission does not wait for the input on the CPU. Ring reuse and drain
+retire jobs, allowing 30 seconds for the producer and then two seconds for
+GPU execution. A timeout leaves the slot busy. Reset only rewinds recording.
+Check drain even after handing off an output fence. Older drivers can miss
+a producer error on that fence, so retirement also checks the input.
+
+On an M1 Pro with pinned headers in `build/uapi`, run from this directory:
+
+```sh
+make TARGET=g13s build/g13s/interop-m1 && ./build/g13s/interop-m1
+```
+
+The [hardware test](tests/interop-m1.c) exports a runtime staging page to
+a second device and uses the checked-in add kernel. The unfenced control
+forces the reader to run first and must see stale data. All 64 fenced reads
+must match, with at least one producer fence observed pending.
+
 ## Provenance
 
 This library was extracted from a larger research tree. The driver, command

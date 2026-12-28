@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// GPU-direct BoltLink all_sum shaders for MLX (FP32, BF16, FP16).
+// Protocol mirrors agx-mesh's proven ordered GPU-direct exchange:
+//   1. comm_copy_*  copy tensor payload into TX staging slot (sentinel-safe)
+//   2. comm_mark    publish sequence number on control page
+//   3. comm_wait    poll fresh 128-byte doorbell lines with host heartbeat
+//   4. comm_add_*   accumulate RX staging slot into destination tensor
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform Args {
+    uint count;  // elements (for copy/add)
+    uint flags;  // bit 0: zero-contribution rank; bit 1: check header mode
+    uint seq;    // 1-based sequence number
+    uint lines;  // doorbell lines to poll (<= 128)
+    uvec4 pause; // initial idle, growth shift, max idle, dead-host idle limit
+};
+
+#define C_OUT_SEQ 0
+#define C_FAIL 32
+#define C_FAIL_SEQ 33
+#define C_STALE_FAIL 34
+#define C_STALE_SEQ 35
+#define C_SPINS 64
+#define C_SCRATCH 96
+#define C_HOT 128
+#define C_ZERO 129
+
+#define FAIL_WAIT 1u
+#define FAIL_STALE 2u
+#define FAIL_ABORT 4u
+#define FAIL_DEAD 8u
+#define EMPTY 0x7fc0deadu
+#define KEEP ((flags & 1u) - 1u)
+
+#if defined(DTYPE_BF16)
+float bf16_to_f32(uint h) {
+    return uintBitsToFloat(h << 16);
+}
+uint16_t f32_to_bf16_rne(float v) {
+    uint bits = floatBitsToUint(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    uint lsb = (bits >> 16) & 1u;
+    return uint16_t((bits + (0x7fffu + lsb)) >> 16);
+}
+#endif
+
+#if defined(COMM_COPY)
+// Legacy 32-bit word copy (retained for standalone AgxBoltComm unit tests).
+layout(binding = 0) readonly buffer Src { uint a[]; };
+layout(binding = 1) writeonly buffer Tx { uint d[]; };
+layout(binding = 2) volatile buffer Ctrl { uint w[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    if ((w[C_FAIL] | w[C_STALE_FAIL]) != 0u) return;
+    uint v = a[i] & KEEP;
+    d[i] = (v == EMPTY) ? 0x7fc00000u : v;
+}
+
+#elif defined(COMM_COPY_TX)
+// Bit-exact TX staging copy over 16-bit elements (count == payload_bytes / 2).
+// Exact upper-half zero-padding on odd 16-bit counts (never reads outside view)
+// and per-workgroup escape bitmask in Esc[] so host restores exact 0x7fc0dead
+// words after the BD_EMPTY landing scan (§9).
+layout(binding = 0) readonly buffer Src { uint16_t a[]; };
+layout(binding = 1) writeonly buffer Tx { uint d[]; };
+layout(binding = 2) volatile buffer Ctrl { uint w[]; };
+layout(binding = 3) volatile buffer Esc { uint esc[]; };
+void main() {
+    if ((w[C_FAIL] | w[C_STALE_FAIL]) != 0u) return;
+    uint i = gl_GlobalInvocationID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint word_count = (count + 1u) >> 1;
+    bool is_empty = false;
+    if (i < word_count) {
+        uint lo = uint(a[2u * i]);
+        uint hi = (2u * i + 1u < count) ? uint(a[2u * i + 1u]) : 0u;
+        uint v = (lo | (hi << 16)) & KEEP;
+        is_empty = (v == EMPTY);
+        d[i] = is_empty ? 0x7fc00000u : v;
+    }
+    uint mask = subgroupAdd(is_empty ? (1u << lane) : 0u);
+    if (lane == 0u) {
+        esc[wg * 2u] = mask;
+        memoryBarrierBuffer();
+        esc[wg * 2u + 1u] = seq;
+    }
+}
+
+#elif defined(COMM_COPY_RAW)
+// Verbatim 16-bit copy for all_gather local/peer outputs (count == payload_bytes / 2).
+// Preserves all 2^32 bit patterns unchanged; when (flags & 2u) != 0u, verifies
+// the RX header sequence number before any lane writes Dst (§4, §9).
+layout(binding = 0) readonly buffer Src { uint16_t a[]; };
+layout(binding = 1) writeonly buffer Dst { uint16_t d[]; };
+layout(binding = 2) volatile buffer Ctrl { uint w[]; };
+layout(binding = 3) readonly buffer Head { uint h[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    // Read ONLY w[C_FAIL] (written exclusively by prior comm_wait dispatch) and
+    // immutable RX header h[1]; never read/write the same failure word within
+    // one dispatch (B.8). Stale header status publishes to disjoint C_STALE_FAIL.
+    if (w[C_FAIL] != 0u) return;
+    if ((flags & 2u) != 0u && h[1] != seq) {
+        if (i == 0u) {
+            w[C_STALE_SEQ] = seq;
+            w[C_STALE_FAIL] = FAIL_STALE;
+        }
+        return;
+    }
+    if (i >= count) return;
+    d[i] = a[i];
+}
+
+#elif defined(COMM_MARK)
+layout(binding = 0) volatile buffer Ctrl { uint w[]; };
+void main() {
+    if (gl_GlobalInvocationID.x == 0u) {
+        w[C_OUT_SEQ] = seq;
+    }
+}
+
+#elif defined(COMM_WAIT)
+layout(binding = 0) volatile buffer Ctrl { uint w[]; };
+layout(binding = 1) volatile buffer Bell { uint bell[]; };
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    if ((w[C_FAIL] | w[C_STALE_FAIL]) != 0u) return;
+    uint k = 0u, v = 0u, n = pause.x, beat = 0u, still = 0u;
+    bool dead = false;
+    for (; k < lines; ++k) {
+        uint at = k * 32u + w[C_ZERO];
+        v = bell[at];
+        if (v - seq < 0x40000000u) break;
+        uint h = bell[at + 1u];
+        if (k == 0u || h != beat) {
+            beat = h;
+            still = 0u;
+        } else if (pause.w != 0u && still >= pause.w) {
+            dead = true;
+            break;
+        }
+        uint acc = 0u;
+        for (uint j = 0u; j < n; ++j) acc += w[C_HOT];
+        w[C_SCRATCH] = acc;
+        still += n;
+        n = min(n + (n >> pause.y), pause.z);
+    }
+    w[C_SPINS] = k;
+    if (dead) {
+        w[C_FAIL_SEQ] = seq;
+        w[C_FAIL] = FAIL_DEAD;
+    } else if (k >= lines) {
+        w[C_FAIL_SEQ] = seq;
+        w[C_FAIL] = FAIL_WAIT;
+    } else if (v != seq) {
+        w[C_FAIL_SEQ] = seq;
+        w[C_FAIL] = FAIL_ABORT;
+    }
+}
+
+#elif defined(COMM_ADD)
+#if defined(DTYPE_F32)
+layout(binding = 0) readonly buffer Rx { float r[]; };
+layout(binding = 1) readonly buffer In { uint a[]; };
+layout(binding = 2) writeonly buffer Dst { uint d[]; };
+layout(binding = 3) volatile buffer Ctrl { uint w[]; };
+layout(binding = 4) readonly buffer Head { uint h[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (w[C_FAIL] != 0u) return;
+    if ((flags & 2u) != 0u && h[1] != seq) {
+        if (i == 0u) {
+            w[C_STALE_SEQ] = seq;
+            w[C_STALE_FAIL] = FAIL_STALE;
+        }
+        return;
+    }
+    if (i >= count) return;
+    d[i] = floatBitsToUint(uintBitsToFloat(a[i] & KEEP) + r[i]);
+}
+#elif defined(DTYPE_BF16)
+layout(binding = 0) readonly buffer Rx { uint16_t r[]; };
+layout(binding = 1) readonly buffer In { uint16_t a[]; };
+layout(binding = 2) writeonly buffer Dst { uint16_t d[]; };
+layout(binding = 3) volatile buffer Ctrl { uint w[]; };
+layout(binding = 4) readonly buffer Head { uint h[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (w[C_FAIL] != 0u) return;
+    if ((flags & 2u) != 0u && h[1] != seq) {
+        if (i == 0u) {
+            w[C_STALE_SEQ] = seq;
+            w[C_STALE_FAIL] = FAIL_STALE;
+        }
+        return;
+    }
+    if (i >= count) return;
+    float lv = ((flags & 1u) != 0u) ? 0.0 : bf16_to_f32(uint(a[i]));
+    float rv = bf16_to_f32(uint(r[i]));
+    d[i] = f32_to_bf16_rne(lv + rv);
+}
+#else
+layout(binding = 0) readonly buffer Rx { float16_t r[]; };
+layout(binding = 1) readonly buffer In { float16_t a[]; };
+layout(binding = 2) writeonly buffer Dst { float16_t d[]; };
+layout(binding = 3) volatile buffer Ctrl { uint w[]; };
+layout(binding = 4) readonly buffer Head { uint h[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (w[C_FAIL] != 0u) return;
+    if ((flags & 2u) != 0u && h[1] != seq) {
+        if (i == 0u) {
+            w[C_STALE_SEQ] = seq;
+            w[C_STALE_FAIL] = FAIL_STALE;
+        }
+        return;
+    }
+    if (i >= count) return;
+    float lv = ((flags & 1u) != 0u) ? 0.0 : float(a[i]);
+    float rv = float(r[i]);
+    d[i] = float16_t(lv + rv);
+}
+#endif
+#endif

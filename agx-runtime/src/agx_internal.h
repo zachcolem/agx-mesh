@@ -34,10 +34,19 @@ struct agx_q4_matrix {
 struct agx {
     int fd;
     uint32_t vm, queue, fence[AGX_FENCE_SLOTS], cmd_flags; /* private DRM fd owns syncobjs */
+    uint64_t vm_start;
     int has_vm_status, vm_error;
     int chip_unvalidated;
+    const char *name, *target;
+    unsigned enabled_cores;
     uint32_t chip_id, gpu_generation, gpu_variant, num_clusters, num_cores_per_cluster;
     unsigned live[AGX_FENCE_SLOTS];
+    struct external_sync {
+        uint32_t input; // Lazily allocated binary syncobj, reused with the slot.
+        int in_fd, out_fd;
+    } external[AGX_FENCE_SLOTS];
+    unsigned drain_start;
+    int per_command_syncs;
     void *data;
     size_t data_bytes;
     unsigned max_commands; /* per submission, from the kernel */
@@ -65,4 +74,4 @@ int agx_drain(struct agx *ctx);
 int agx_enqueue(struct agx *ctx, unsigned slot, size_t offset, size_t length);
 #define AGX_MAX_COMMANDS 32u
 int agx_enqueue_many(struct agx *ctx, unsigned slot, const size_t *offsets,
-                     const size_t *lengths, unsigned count);
+                     const size_t *lengths, unsigned count, int in_fd, int *out_fd);

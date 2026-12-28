@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Generic dtype cast (AsType) and 2D strided copy (non-contiguous Reshape,
+// Contiguous, and outer-axis Concatenate slices).
+// FP16 outputs always use hardware RNE float16_t(v) (never packHalf2x16).
+layout(local_size_x = 64) in;
+
+#if defined(COPY_STRIDED_U16)
+
+layout(std430, binding = 0) readonly buffer Src { uint16_t src[]; };
+layout(std430, binding = 1) writeonly buffer Dst { uint16_t dst[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint src_stride;
+    uint dst_stride;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = p.rows * p.cols;
+    if (idx >= total) return;
+    uint r = idx / p.cols;
+    uint c = idx - r * p.cols;
+    dst[r * p.dst_stride + c] = src[r * p.src_stride + c];
+}
+
+#elif defined(COPY_STRIDED_U32)
+
+layout(std430, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, binding = 1) writeonly buffer Dst { uint dst[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint src_stride;
+    uint dst_stride;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = p.rows * p.cols;
+    if (idx >= total) return;
+    uint r = idx / p.cols;
+    uint c = idx - r * p.cols;
+    dst[r * p.dst_stride + c] = src[r * p.src_stride + c];
+}
+
+#else // CAST mode (SRC_F32/BF16/F16 -> DST_F32/BF16/F16)
+
+#if defined(SRC_F32)
+layout(std430, binding = 0) readonly buffer Src { float src[]; };
+#elif defined(SRC_BF16)
+layout(std430, binding = 0) readonly buffer Src { uint16_t src[]; };
+#else
+layout(std430, binding = 0) readonly buffer Src { float16_t src[]; };
+#endif
+
+#if defined(DST_F32)
+layout(std430, binding = 1) writeonly buffer Dst { float dst[]; };
+#elif defined(DST_BF16)
+layout(std430, binding = 1) writeonly buffer Dst { uint16_t dst[]; };
+#else
+layout(std430, binding = 1) writeonly buffer Dst { float16_t dst[]; };
+#endif
+
+layout(push_constant) uniform Params {
+    uint count;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} p;
+
+#if defined(DST_BF16)
+uint16_t store_bf16_rne(float v) {
+    uint bits = floatBitsToUint(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    uint lsb = (bits >> 16) & 1u;
+    return uint16_t((bits + (0x7fffu + lsb)) >> 16);
+}
+#endif
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.count) return;
+
+#if defined(SRC_F32)
+    float v = src[idx];
+#elif defined(SRC_BF16)
+    float v = uintBitsToFloat(uint(src[idx]) << 16);
+#else
+    float v = float(src[idx]);
+#endif
+
+#if defined(DST_F32)
+    dst[idx] = v;
+#elif defined(DST_BF16)
+    dst[idx] = store_bf16_rne(v);
+#else
+    dst[idx] = float16_t(v);
+#endif
+}
+
+#endif

@@ -63,6 +63,11 @@ check-headers:
 	$(CC) $(CPPFLAGS) -Iinclude $(target_macro) -std=c11 -Wall -Wextra -Werror -fsyntax-only tests/headers.c
 	$(CXX) $(CPPFLAGS) -Iinclude $(target_macro) -std=c++17 -Wall -Wextra -Werror -x c++ -fsyntax-only tests/headers.c
 
+ifeq ($(TARGET),g13s)
+$(builddir)/interop-m1: tests/interop-m1.c src/native.h $(archive)
+	$(CC) $(compile_flags) -Isrc "$<" "$(archive)" $(LDFLAGS) -o "$@"
+endif
+
 $(builddir)/smoke: tests/smoke.c $(archive)
 	$(CC) $(compile_flags) "$<" "$(archive)" $(LDFLAGS) -o "$@"
 
@@ -72,8 +77,8 @@ $(builddir)/test-runtime-archive: tests/test-runtime.c $(archive)
 $(builddir)/test-runtime-mock: tests/test-runtime.c $(builddir)/runtime.o
 	$(CC) $(compile_flags) -UNDEBUG -Isrc "$<" "$(builddir)/runtime.o" $(LDFLAGS) -o "$@"
 
-$(builddir)/test-chips: tests/test-chips.c $(archive)
-	$(CC) $(compile_flags) -UNDEBUG -Isrc "$<" "$(archive)" -Wl,--wrap=ioctl $(LDFLAGS) -o "$@"
+$(builddir)/test-chips: tests/test-chips.c tests/test-interop.c $(archive)
+	$(CC) $(compile_flags) -UNDEBUG -Isrc "$<" tests/test-interop.c "$(archive)" -Wl,--wrap=ioctl,--wrap=open,--wrap=clock_gettime $(LDFLAGS) -o "$@"
 
 check: check-headers $(builddir)/smoke $(builddir)/test-runtime-archive $(builddir)/test-chips
 	"$(builddir)/smoke"
@@ -92,6 +97,6 @@ check-native:
 	cmp "$(OUT)/native/native_m4.h" src/native_m4.h
 
 clean:
-	rm -f "$(archive)" $(objects) $(objects:.o=.d) "$(builddir)/config" "$(builddir)/config.tmp" "$(builddir)/smoke" "$(builddir)/test-runtime-archive" "$(builddir)/test-runtime-mock" "$(builddir)/test-chips"
+	rm -f "$(archive)" $(objects) $(objects:.o=.d) "$(builddir)/config" "$(builddir)/config.tmp" "$(builddir)/interop-m1" "$(builddir)/smoke" "$(builddir)/test-runtime-archive" "$(builddir)/test-runtime-mock" "$(builddir)/test-chips"
 
 -include $(objects:.o=.d)

@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// MLX 8-bit affine quantized matmul (group_size = 64, transpose = true).
+//   weights: uvec2[N, K/8] (packed uint32[N, K/4], 4 unsigned bytes/word)
+//   scales:  T[N, K/64], row-major
+//   biases:  T[N, K/64], row-major
+//   x:       T[M, K], row-major
+//   y:       T[M, N], row-major
+//
+// Each lane processes one uvec2 = 8 consecutive 8-bit weights per row per
+// iteration, so 8 lanes cover one complete 64-weight group (g = j >> 3) and
+// a 32-lane subgroup advances K by 256 elements per loop.
+// FP16 output uses hardware round-to-nearest-even float16_t(v).
+#ifndef ROWS
+#define ROWS 4
+#endif
+
+layout(local_size_x = 64) in;
+#define SUBGROUPS_PER_WG 2u
+
+layout(std430, binding = 0) readonly buffer Weights { uvec2 w[]; };
+#if defined(DTYPE_F32)
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(std430, binding = 3) readonly buffer Scale { float scale[]; };
+layout(std430, binding = 4) readonly buffer Bias { float bias[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 1) readonly buffer Input { uvec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { uint16_t y[]; };
+layout(std430, binding = 3) readonly buffer Scale { uint16_t scale[]; };
+layout(std430, binding = 4) readonly buffer Bias { uint16_t bias[]; };
+#else
+layout(std430, binding = 1) readonly buffer Input { uvec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float16_t y[]; };
+layout(std430, binding = 3) readonly buffer Scale { uint16_t scale[]; };
+layout(std430, binding = 4) readonly buffer Bias { uint16_t bias[]; };
+#endif
+
+layout(push_constant) uniform Shape {
+    uint k;
+    uint n;
+    uint m;
+    uint flags;
+} p;
+
+vec4 decode_bytes(uint v) {
+    return vec4(
+        float(v & 0xffu),
+        float((v >> 8) & 0xffu),
+        float((v >> 16) & 0xffu),
+        float(v >> 24));
+}
+
+#if defined(DTYPE_BF16)
+float bf16_to_f32(uint h) {
+    return uintBitsToFloat(h << 16);
+}
+
+uint16_t f32_to_bf16_rne(float v) {
+    uint bits = floatBitsToUint(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    uint lsb = (bits >> 16) & 1u;
+    return uint16_t((bits + (0x7fffu + lsb)) >> 16);
+}
+#endif
+
+void main() {
+    uint row_m = gl_WorkGroupID.y;
+    if (row_m >= p.m) return;
+
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint sg = gl_LocalInvocationID.x >> 5;
+    uint first = (gl_WorkGroupID.x * SUBGROUPS_PER_WG + sg) * uint(ROWS);
+    uint pairs = p.k >> 3;   // K / 8 (uvec2 count per row)
+    uint groups = p.k >> 6;  // K / 64 (scale/bias count per row)
+    uint n_last = p.n - 1u;
+
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) acc[r] = 0.0;
+
+#if defined(DTYPE_F32)
+    uint x_base = row_m * (p.k >> 2);
+#else
+    uint x_base = row_m * (p.k >> 3);
+#endif
+
+    [[dont_unroll]] for (uint j = lane; j < pairs; j += 32u) {
+        uint g = j >> 3;
+
+        uvec2 q[ROWS];
+        float sc[ROWS];
+        float bi[ROWS];
+        [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) {
+            uint row_n = min(first + r, n_last);
+            q[r] = w[row_n * pairs + j];
+            uint sb_idx = row_n * groups + g;
+#if defined(DTYPE_F32)
+            sc[r] = scale[sb_idx];
+            bi[r] = bias[sb_idx];
+#elif defined(DTYPE_BF16)
+            sc[r] = bf16_to_f32(uint(scale[sb_idx]));
+            bi[r] = bf16_to_f32(uint(bias[sb_idx]));
+#else
+            sc[r] = float(uint16BitsToFloat16(scale[sb_idx]));
+            bi[r] = float(uint16BitsToFloat16(bias[sb_idx]));
+#endif
+        }
+
+#if defined(DTYPE_F32)
+        uint xi = x_base + (j << 1);
+        vec4 x0 = x[xi + 0u];
+        vec4 x1 = x[xi + 1u];
+#elif defined(DTYPE_BF16)
+        uvec4 xv = x[x_base + j];
+        vec4 x0 = vec4(
+            uintBitsToFloat(xv.x << 16),
+            uintBitsToFloat(xv.x & 0xffff0000u),
+            uintBitsToFloat(xv.y << 16),
+            uintBitsToFloat(xv.y & 0xffff0000u));
+        vec4 x1 = vec4(
+            uintBitsToFloat(xv.z << 16),
+            uintBitsToFloat(xv.z & 0xffff0000u),
+            uintBitsToFloat(xv.w << 16),
+            uintBitsToFloat(xv.w & 0xffff0000u));
+#else
+        uvec4 xv = x[x_base + j];
+        vec2 h0 = unpackHalf2x16(xv.x);
+        vec2 h1 = unpackHalf2x16(xv.y);
+        vec2 h2 = unpackHalf2x16(xv.z);
+        vec2 h3 = unpackHalf2x16(xv.w);
+        vec4 x0 = vec4(h0.x, h0.y, h1.x, h1.y);
+        vec4 x1 = vec4(h2.x, h2.y, h3.x, h3.y);
+#endif
+
+        float xsum = (x0.x + x0.y) + (x0.z + x0.w) + (x1.x + x1.y) + (x1.z + x1.w);
+        [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) {
+            float d = dot(decode_bytes(q[r].x), x0) + dot(decode_bytes(q[r].y), x1);
+            acc[r] = fma(d, sc[r], fma(xsum, bi[r], acc[r]));
+        }
+    }
+
+    uint out_base = row_m * p.n;
+    [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) {
+        float sum = subgroupAdd(acc[r]);
+        if (lane == 0u && first + r < p.n) {
+#if defined(DTYPE_F32)
+            y[out_base + first + r] = sum;
+#elif defined(DTYPE_BF16)
+            y[out_base + first + r] = f32_to_bf16_rne(sum);
+#else
+            y[out_base + first + r] = float16_t(sum);
+#endif
+        }
+    }
+}

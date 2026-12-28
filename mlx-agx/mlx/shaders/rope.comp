@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// MLX fast::rope (forward, contiguous [B*H, L, head_dim]):
+//   traditional == 0 (NeoX half-split): pair (i, i + dims/2)
+//   traditional == 1 (interleaved):     pair (2*i, 2*i + 1)
+//   Trailing elements [dims .. head_dim) are copied unchanged.
+//
+// Dispatch: groups = ((half_head + 63) / 64, seq_len, batch_heads), local_size_x = 64.
+// FP16 outputs use hardware RNE float16_t(v) (never packHalf2x16).
+layout(local_size_x = 64) in;
+
+#if defined(DTYPE_F32)
+layout(std430, binding = 0) readonly buffer InX { float x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float y[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 0) readonly buffer InX { uint16_t x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { uint16_t y[]; };
+#else
+layout(std430, binding = 0) readonly buffer InX { float16_t x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float16_t y[]; };
+#endif
+
+layout(push_constant) uniform Params {
+    uint batch_heads;
+    uint seq_len;
+    uint head_dim;
+    uint rope_dims;
+    uint offset;
+    uint traditional;
+    uint inv_log2_base_bits; // floatBitsToUint(-2.0 / float(rope_dims) * log2(base))
+    uint scale_bits;         // floatBitsToUint(scale)
+} p;
+
+#if defined(DTYPE_BF16)
+float load_bf16(uint16_t h) {
+    return uintBitsToFloat(uint(h) << 16);
+}
+uint16_t store_bf16_rne(float v) {
+    uint bits = floatBitsToUint(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    uint lsb = (bits >> 16) & 1u;
+    return uint16_t((bits + (0x7fffu + lsb)) >> 16);
+}
+float round_bf16(float v) {
+    return load_bf16(store_bf16_rne(v));
+}
+#endif
+
+// Cody-Waite 2*pi range reduction (MIT, matching mlx-omarchy omarchy_trig.h)
+// so large RoPE offsets stay accurate on Apple AGX hardware trig units.
+precise float cw_reduce_2pi(float x) {
+    const float C1 = 6.28125;
+    const float C2HI = 0.001953125;
+    const float C2LO = -1.781781975296326e-05;
+    const float C3 = -6.608047442568932e-13;
+    const float INV_2PI = 0.15915494309189535;
+    float k = floor(x * INV_2PI);
+    float r = x - k * C1;
+    r -= k * C2HI;
+    r -= k * C2LO;
+    r -= k * C3;
+    return r;
+}
+
+void main() {
+    uint pair_idx = gl_GlobalInvocationID.x;
+    uint pos_idx = gl_WorkGroupID.y;
+    uint bh = gl_WorkGroupID.z;
+    if (bh >= p.batch_heads || pos_idx >= p.seq_len) return;
+
+    uint half_head = p.head_dim >> 1;
+    if (pair_idx >= half_head) return;
+
+    uint row_base = (bh * p.seq_len + pos_idx) * p.head_dim;
+    uint half_rope = p.rope_dims >> 1;
+
+    if (pair_idx >= half_rope) {
+        uint i0 = pair_idx * 2u;
+        y[row_base + i0] = x[row_base + i0];
+        if (i0 + 1u < p.head_dim) {
+            y[row_base + i0 + 1u] = x[row_base + i0 + 1u];
+        }
+        return;
+    }
+
+    uint i0 = (p.traditional != 0u) ? (pair_idx * 2u) : pair_idx;
+    uint i1 = (p.traditional != 0u) ? (pair_idx * 2u + 1u) : (pair_idx + half_rope);
+
+    float pos = float(p.offset + pos_idx) * uintBitsToFloat(p.scale_bits);
+    float inv_freq = exp2(float(pair_idx) * uintBitsToFloat(p.inv_log2_base_bits));
+    float theta = pos * inv_freq;
+    float tr = (abs(theta) > 10000.0) ? cw_reduce_2pi(theta) : theta;
+    float c = cos(tr);
+    float s = sin(tr);
+
+#if defined(DTYPE_F32)
+    float x0 = x[row_base + i0];
+    float x1 = x[row_base + i1];
+    y[row_base + i0] = x0 * c - x1 * s;
+    y[row_base + i1] = x0 * s + x1 * c;
+#elif defined(DTYPE_BF16)
+    float x0 = load_bf16(x[row_base + i0]);
+    float x1 = load_bf16(x[row_base + i1]);
+    float cb = round_bf16(c);
+    float sb = round_bf16(s);
+    y[row_base + i0] = store_bf16_rne(round_bf16(x0 * cb) - round_bf16(x1 * sb));
+    y[row_base + i1] = store_bf16_rne(round_bf16(x0 * sb) + round_bf16(x1 * cb));
+#else
+    float x0 = float(x[row_base + i0]);
+    float x1 = float(x[row_base + i1]);
+    float ch = float(float16_t(c));
+    float sh = float(float16_t(s));
+    y[row_base + i0] = float16_t(float(float16_t(x0 * ch)) - float(float16_t(x1 * sh)));
+    y[row_base + i1] = float16_t(float(float16_t(x0 * sh)) + float(float16_t(x1 * ch)));
+#endif
+}

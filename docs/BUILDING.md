@@ -30,7 +30,7 @@ two checkouts manually as listed above.
 )
 ```
 
-Use Linux arm64 for the integrated build. To run the result you need Linux on the Macs first: see [the hardware guide](HARDWARE.md#install-linux-on-each-mac). Git, Bash, GNU Make, binutils, C++17, Python 3.10 or newer, CMake, Ninja and the shader toolchain are required. The [`ggml-agx` README](../ggml-agx/README.md) lists the Debian 13 package names. Omarchy is Arch-based, so install the equivalents with `pacman`; we have only written the Debian names down. The kernel module needs the `linux-aurora-headers` package there. Install Git and CA certificates too. The initial build requires internet access to fetch pinned Mesa sources and DRM headers (verified by SHA-256) unless cached. The server is built for API use without downloading a web UI.
+Use Linux arm64 for the integrated build. To run the result you need Linux on the Macs first: see [the hardware guide](HARDWARE.md#install-linux-on-each-mac). Git, Bash, GNU Make, binutils, C++17, Python 3.10 or newer, CMake, Ninja and the shader toolchain are required. The [`ggml-agx` README](../ggml-agx/README.md) lists the Debian 13 package names. Omarchy is Arch-based: its package names are [below](#shader-tools-on-omarchy). The kernel module needs the `linux-aurora-headers` package there. Install Git and CA certificates too. The initial build requires internet access to fetch pinned Mesa sources and DRM headers (verified by SHA-256) unless cached. The server is built for API use without downloading a web UI.
 
 ```sh
 ./build.sh verify
@@ -56,6 +56,17 @@ For **M3 Pro only**, `JOBS=2 ./build.sh all g15s` builds the untested target
 and runs offline tests. Both launch formats are in one pack. No firmware
 option is needed. Read [the M3 notes](TESTING-YOUR-MAC.md#m3) before deciding
 whether to run the GPU check. GPU fusion tests are disabled on this chip.
+
+### Shader tools on Omarchy
+
+```sh
+sudo pacman -S --needed base-devel ninja cmake meson curl shaderc python \
+  python-mako python-yaml python-packaging libdrm expat libelf zstd zlib \
+  llvm clang libclc spirv-llvm-translator spirv-tools
+```
+
+An M1 Pro on Omarchy built the shader compiler with these tools in under two
+minutes. In that run Meson, Ninja, Mako and PyYAML came from PyPI.
 
 ## Checking a fusion
 

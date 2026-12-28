@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// MLX fast::rms_norm:
+//   y[r, i] = (x[r, i] * rsqrt(mean(x[r, :]^2) + eps)) * (has_weight ? w[i] : 1)
+//
+// Specializations:
+//   - DIM128_VEC4 (BF16/F16): 1 subgroup (32 lanes), 0 shared mem, 0 barrier(),
+//     1 x 64-bit uvec2 load + store per lane (covers Q/K head norms).
+//   - VEC4 (BF16/F16, dim % 4 == 0): 4 subgroups (128 lanes), 64-bit uvec2 loads/stores.
+//   - Default scalar: arbitrary dim, F32/BF16/F16.
+//
+// FP16 outputs use hardware RNE float16_t(v) (never packHalf2x16).
+#if defined(DIM128_VEC4) && (defined(DTYPE_BF16) || defined(DTYPE_F16))
+
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer InX { uvec2 x_u2[]; };
+layout(std430, binding = 1) readonly buffer Weight { uvec2 w_u2[]; };
+layout(std430, binding = 2) writeonly buffer OutY { uvec2 y_u2[]; };
+
+layout(push_constant) uniform Params {
+    uint num_rows;
+    uint dim;
+    uint eps_bits;
+    uint has_weight;
+    uint x_row_stride; // 0 -> default p.dim
+} p;
+
+vec4 unpack4(uvec2 raw) {
+#if defined(DTYPE_BF16)
+    return vec4(
+        uintBitsToFloat(raw.x << 16),
+        uintBitsToFloat(raw.x & 0xffff0000u),
+        uintBitsToFloat(raw.y << 16),
+        uintBitsToFloat(raw.y & 0xffff0000u));
+#else
+    vec2 lo = unpackHalf2x16(raw.x);
+    vec2 hi = unpackHalf2x16(raw.y);
+    return vec4(lo.x, lo.y, hi.x, hi.y);
+#endif
+}
+
+uvec2 pack4(vec4 v) {
+#if defined(DTYPE_BF16)
+    uvec4 b = floatBitsToUint(v);
+    uvec4 lsb = (b >> 16) & 1u;
+    uvec4 h = (b + (0x7fffu + lsb)) >> 16;
+    if ((b.x & 0x7fffffffu) > 0x7f800000u) h.x = (b.x >> 16) | 0x0040u;
+    if ((b.y & 0x7fffffffu) > 0x7f800000u) h.y = (b.y >> 16) | 0x0040u;
+    if ((b.z & 0x7fffffffu) > 0x7f800000u) h.z = (b.z >> 16) | 0x0040u;
+    if ((b.w & 0x7fffffffu) > 0x7f800000u) h.w = (b.w >> 16) | 0x0040u;
+    return uvec2(h.x | (h.y << 16), h.z | (h.w << 16));
+#else
+    uint h0 = uint(float16BitsToUint16(float16_t(v.x)));
+    uint h1 = uint(float16BitsToUint16(float16_t(v.y)));
+    uint h2 = uint(float16BitsToUint16(float16_t(v.z)));
+    uint h3 = uint(float16BitsToUint16(float16_t(v.w)));
+    return uvec2(h0 | (h1 << 16), h2 | (h3 << 16));
+#endif
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.num_rows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint x_stride4 = (p.x_row_stride != 0u ? p.x_row_stride : 128u) >> 2;
+    uint x_idx = row * x_stride4 + lane;
+    uint y_idx = row * 32u + lane;
+    vec4 xv = unpack4(x_u2[x_idx]);
+    float total_sq = subgroupAdd(dot(xv, xv));
+    float inv_rms = inversesqrt(total_sq * (1.0 / 128.0) + uintBitsToFloat(p.eps_bits));
+    vec4 yv = (p.has_weight != 0u) ? (xv * (unpack4(w_u2[lane]) * inv_rms)) : (xv * inv_rms);
+    y_u2[y_idx] = pack4(yv);
+}
+
+#elif defined(VEC4) && (defined(DTYPE_BF16) || defined(DTYPE_F16))
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer InX { uvec2 x_u2[]; };
+layout(std430, binding = 1) readonly buffer Weight { uvec2 w_u2[]; };
+layout(std430, binding = 2) writeonly buffer OutY { uvec2 y_u2[]; };
+
+layout(push_constant) uniform Params {
+    uint num_rows;
+    uint dim;
+    uint eps_bits;
+    uint has_weight;
+    uint x_row_stride; // 0 -> default p.dim
+} p;
+
+shared float sg_sums[4];
+
+vec4 unpack4(uvec2 raw) {
+#if defined(DTYPE_BF16)
+    return vec4(
+        uintBitsToFloat(raw.x << 16),
+        uintBitsToFloat(raw.x & 0xffff0000u),
+        uintBitsToFloat(raw.y << 16),
+        uintBitsToFloat(raw.y & 0xffff0000u));
+#else
+    vec2 lo = unpackHalf2x16(raw.x);
+    vec2 hi = unpackHalf2x16(raw.y);
+    return vec4(lo.x, lo.y, hi.x, hi.y);
+#endif
+}
+
+uvec2 pack4(vec4 v) {
+#if defined(DTYPE_BF16)
+    uvec4 b = floatBitsToUint(v);
+    uvec4 lsb = (b >> 16) & 1u;
+    uvec4 h = (b + (0x7fffu + lsb)) >> 16;
+    if ((b.x & 0x7fffffffu) > 0x7f800000u) h.x = (b.x >> 16) | 0x0040u;
+    if ((b.y & 0x7fffffffu) > 0x7f800000u) h.y = (b.y >> 16) | 0x0040u;
+    if ((b.z & 0x7fffffffu) > 0x7f800000u) h.z = (b.z >> 16) | 0x0040u;
+    if ((b.w & 0x7fffffffu) > 0x7f800000u) h.w = (b.w >> 16) | 0x0040u;
+    return uvec2(h.x | (h.y << 16), h.z | (h.w << 16));
+#else
+    uint h0 = uint(float16BitsToUint16(float16_t(v.x)));
+    uint h1 = uint(float16BitsToUint16(float16_t(v.y)));
+    uint h2 = uint(float16BitsToUint16(float16_t(v.z)));
+    uint h3 = uint(float16BitsToUint16(float16_t(v.w)));
+    return uvec2(h0 | (h1 << 16), h2 | (h3 << 16));
+#endif
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.num_rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    uint dim4 = p.dim >> 2;
+    uint x_stride4 = (p.x_row_stride != 0u ? p.x_row_stride : p.dim) >> 2;
+    uint x_base = row * x_stride4;
+    uint y_base = row * dim4;
+
+    float sum_sq = 0.0;
+    for (uint i = tid; i < dim4; i += 128u) {
+        vec4 xv = unpack4(x_u2[x_base + i]);
+        sum_sq += dot(xv, xv);
+    }
+    float sg_total = subgroupAdd(sum_sq);
+    if (lane == 0u) sg_sums[sg] = sg_total;
+    barrier();
+
+    float total_sq = sg_sums[0] + sg_sums[1] + sg_sums[2] + sg_sums[3];
+    float inv_rms = inversesqrt(total_sq / float(p.dim) + uintBitsToFloat(p.eps_bits));
+
+    for (uint i = tid; i < dim4; i += 128u) {
+        vec4 xv = unpack4(x_u2[x_base + i]);
+        vec4 yv = (p.has_weight != 0u) ? (xv * (unpack4(w_u2[i]) * inv_rms)) : (xv * inv_rms);
+        y_u2[y_base + i] = pack4(yv);
+    }
+}
+
+#else
+
+layout(local_size_x = 128) in;
+
+#if defined(DTYPE_F32)
+layout(std430, binding = 0) readonly buffer InX { float x[]; };
+layout(std430, binding = 1) readonly buffer Weight { float w[]; };
+layout(std430, binding = 2) writeonly buffer OutY { float y[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 0) readonly buffer InX { uint16_t x[]; };
+layout(std430, binding = 1) readonly buffer Weight { uint16_t w[]; };
+layout(std430, binding = 2) writeonly buffer OutY { uint16_t y[]; };
+#else
+layout(std430, binding = 0) readonly buffer InX { float16_t x[]; };
+layout(std430, binding = 1) readonly buffer Weight { float16_t w[]; };
+layout(std430, binding = 2) writeonly buffer OutY { float16_t y[]; };
+#endif
+
+layout(push_constant) uniform Params {
+    uint num_rows;
+    uint dim;
+    uint eps_bits;
+    uint has_weight;
+    uint x_row_stride; // 0 -> default p.dim
+} p;
+
+shared float sg_sums[4];
+
+#if defined(DTYPE_BF16)
+float load_val(uint16_t h) {
+    return uintBitsToFloat(uint(h) << 16);
+}
+uint16_t store_bf16_rne(float v) {
+    uint bits = floatBitsToUint(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    uint lsb = (bits >> 16) & 1u;
+    return uint16_t((bits + (0x7fffu + lsb)) >> 16);
+}
+#endif
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.num_rows) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    uint x_stride = (p.x_row_stride != 0u) ? p.x_row_stride : p.dim;
+    uint x_base = row * x_stride;
+    uint y_base = row * p.dim;
+
+    float sum_sq = 0.0;
+    for (uint i = tid; i < p.dim; i += 128u) {
+#if defined(DTYPE_F32)
+        float v = x[x_base + i];
+#elif defined(DTYPE_BF16)
+        float v = load_val(x[x_base + i]);
+#else
+        float v = float(x[x_base + i]);
+#endif
+        sum_sq += v * v;
+    }
+
+    float sg_total = subgroupAdd(sum_sq);
+    if (lane == 0u) {
+        sg_sums[sg] = sg_total;
+    }
+    barrier();
+
+    float total_sq = sg_sums[0] + sg_sums[1] + sg_sums[2] + sg_sums[3];
+    float eps = uintBitsToFloat(p.eps_bits);
+    float inv_rms = inversesqrt(total_sq / float(p.dim) + eps);
+
+    for (uint i = tid; i < p.dim; i += 128u) {
+#if defined(DTYPE_F32)
+        float xv = x[x_base + i];
+        float v = (p.has_weight == 1u) ? (xv * (w[i] * inv_rms))
+                : (p.has_weight == 2u) ? (xv * (w[0] * inv_rms))
+                                       : (xv * inv_rms);
+        y[y_base + i] = v;
+#elif defined(DTYPE_BF16)
+        float xv = load_val(x[x_base + i]);
+        float v = (p.has_weight == 1u) ? (xv * (load_val(w[i]) * inv_rms))
+                : (p.has_weight == 2u) ? (xv * (load_val(w[0]) * inv_rms))
+                                       : (xv * inv_rms);
+        y[y_base + i] = store_bf16_rne(v);
+#else
+        float xv = float(x[x_base + i]);
+        float v = (p.has_weight == 1u) ? (xv * (float(w[i]) * inv_rms))
+                : (p.has_weight == 2u) ? (xv * (float(w[0]) * inv_rms))
+                                       : (xv * inv_rms);
+        y[y_base + i] = float16_t(v);
+#endif
+    }
+}
+
+#endif

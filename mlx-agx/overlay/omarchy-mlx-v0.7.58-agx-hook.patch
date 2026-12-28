@@ -1,0 +1,1609 @@
+diff --git a/overlay/mlx/backend/omarchy/CMakeLists.txt b/overlay/mlx/backend/omarchy/CMakeLists.txt
+index b70640e..97a0457 100644
+--- a/overlay/mlx/backend/omarchy/CMakeLists.txt
++++ b/overlay/mlx/backend/omarchy/CMakeLists.txt
+@@ -2085,7 +2085,8 @@ install(
+ 
+ target_sources(
+   mlx
+-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/allocator.cpp
++  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/agx_bridge_hook.cpp
++          ${CMAKE_CURRENT_SOURCE_DIR}/allocator.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/compiled.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/compute.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/custom_kernel.cpp
+diff --git a/overlay/mlx/backend/omarchy/allocator.cpp b/overlay/mlx/backend/omarchy/allocator.cpp
+index 648d263..b7f3a0d 100644
+--- a/overlay/mlx/backend/omarchy/allocator.cpp
++++ b/overlay/mlx/backend/omarchy/allocator.cpp
+@@ -15,9 +15,11 @@
+ #include <string>
+ #include <thread>
+ 
++#include <sys/resource.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ 
++#include "mlx/backend/omarchy/agx_bridge_hook.h"
+ #include "mlx/backend/omarchy/device.h"
+ #include "mlx/backend/omarchy/device_local_activations.h"
+ #include "mlx/backend/omarchy/encoder.h"
+@@ -30,6 +32,57 @@ namespace mlx::core {
+ 
+ namespace omarchy {
+ 
++namespace {
++
++struct AgxFdThresholds {
++  size_t join_thresh;
++  size_t cache_cap;
++  size_t wait_thresh;
++  size_t clear_thresh;
++};
++
++AgxFdThresholds compute_agx_fd_thresholds() {
++  struct rlimit rl {};
++  size_t soft = 4096;
++  if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
++    if (rl.rlim_cur < rl.rlim_max) {
++      const rlim_t target = (rl.rlim_max == RLIM_INFINITY)
++          ? 65536u
++          : std::min<rlim_t>(rl.rlim_max, 65536u);
++      if (target > rl.rlim_cur) {
++        rl.rlim_cur = target;
++        (void)::setrlimit(RLIMIT_NOFILE, &rl);
++        (void)::getrlimit(RLIMIT_NOFILE, &rl);
++      }
++    }
++    if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > 65536u) {
++      soft = 65536;
++    } else if (rl.rlim_cur > 1024u) {
++      soft = static_cast<size_t>(rl.rlim_cur);
++    } else {
++      soft = 1024;
++    }
++  }
++  const size_t reserve = std::clamp<size_t>(soft / 16, 256, 1024);
++  const size_t clear_thresh = soft > reserve ? (soft - reserve) : 512;
++  const size_t wait_thresh = clear_thresh > 128 ? (clear_thresh - 128) : clear_thresh;
++  const size_t cache_cap = clear_thresh > 256 ? (clear_thresh - 256) : clear_thresh;
++  const size_t join_thresh = clear_thresh > 512 ? (clear_thresh - 512) : clear_thresh;
++  return AgxFdThresholds{join_thresh, cache_cap, wait_thresh, clear_thresh};
++}
++
++const AgxFdThresholds& agx_fd_thresholds(size_t live_exported) {
++  // Fast path: cache once, and refresh if exported count nears join_thresh
++  // (e.g. if the caller raised or lowered RLIMIT_NOFILE after first alloc).
++  static thread_local AgxFdThresholds cached = compute_agx_fd_thresholds();
++  if (live_exported >= cached.join_thresh) {
++    cached = compute_agx_fd_thresholds();
++  }
++  return cached;
++}
++
++} // namespace
++
+ constexpr size_t kPageSize = 4096;
+ // Requests above kBinThreshold round up to one of kSubBinsPerOctave sizes
+ // per power of two, so a buffer wastes at most 1/kSubBinsPerOctave of its
+@@ -177,7 +230,13 @@ VulkanBuffer make_weight_buffer(
+   VulkanBuffer buf{};
+   buf.size = size;
+   buf.inference_weight = !staging;
++  const bool agx_exportable =
++      !staging && agx_bridge::requested() && dt.GetMemoryFdKHR != nullptr;
++  VkExternalMemoryBufferCreateInfo ext_create{
++      VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
++  ext_create.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++  create.pNext = agx_exportable ? &ext_create : nullptr;
+   create.size = size;
+   create.usage = staging ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                          : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+@@ -201,7 +260,11 @@ VulkanBuffer make_weight_buffer(
+           ? "[omarchy] no compatible host memory for weight staging"
+           : "[omarchy] no compatible device-local memory for inference weights");
+     }
++    VkExportMemoryAllocateInfo export_alloc{
++        VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
++    export_alloc.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+     VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    allocation.pNext = agx_exportable ? &export_alloc : nullptr;
+     allocation.allocationSize = requirements.size;
+     allocation.memoryTypeIndex = type;
+     if (staging && allocation.allocationSize > kWeightStagingBytes) {
+@@ -806,6 +869,8 @@ Buffer VulkanAllocator::malloc(size_t size) {
+     if (cached != nullptr) {
+       auto* buf = static_cast<VulkanBuffer*>(cached);
+       buf->recycled = true;
++      buf->discard_on_release = false;
++      buf->agx_write_pending.store(0u, std::memory_order_release);
+       buf->sync_state.on_recycle();
+       live_by_handle_[buf->buffer] = buf;
+       active_memory_ += buf->size;
+@@ -867,6 +932,57 @@ Buffer VulkanAllocator::malloc(size_t size) {
+       }
+     }
+   }
++  // Opt-in (MLX_AGX=1): Mesa lazily retains one internal /dmabuf: fd per
++  // VkDeviceMemory that has had vkGetMemoryFdKHR called on it. Derive the
++  // pressure thresholds dynamically from the process's live RLIMIT_NOFILE so
++  // large models (e.g. Qwen3.6's ~2,600 weights) keep full buffer-cache reuse
++  // without thrashing, while still preventing EMFILE under async_eval.
++  if (agx_bridge::requested() && runtime_alive()) {
++    const auto& fd_t = agx_fd_thresholds(exported_dmabuf_count_);
++    if (exported_dmabuf_count_ >= fd_t.join_thresh) {
++      const bool need_wait = exported_dmabuf_count_ >= fd_t.wait_thresh;
++      lk.unlock();
++      dev.join_completed_handlers();
++      if (need_wait) {
++        auto& comps = dev.completions();
++        const uint64_t drained = comps.drained_value();
++        const uint64_t reserved = comps.last_reserved();
++        if (reserved > drained) {
++          comps.wait(drained + 1);
++        }
++      }
++      lk.lock();
++      if (!tape_no_reuse() && !buffer_cache_disabled()) {
++        void* cached = cache.reuse_from_cache(size);
++        if (cached == nullptr && !cache_wide_disabled()) {
++          cached = cache.reuse_from_cache_large(size);
++        }
++        if (cached != nullptr) {
++          auto* buf = static_cast<VulkanBuffer*>(cached);
++          buf->recycled = true;
++          buf->discard_on_release = false;
++          buf->agx_write_pending.store(0u, std::memory_order_release);
++          buf->sync_state.on_recycle();
++          live_by_handle_[buf->buffer] = buf;
++          active_memory_ += buf->size;
++          if (buf->device_local) {
++            device_local_active_memory_ += buf->size;
++          }
++          peak_memory_ = std::max(active_memory_ + weight_memory_, peak_memory_);
++          lk.unlock();
++          return Buffer{buf};
++        }
++      }
++      if (exported_dmabuf_count_ >= fd_t.clear_thresh) {
++        if (buffer_cache_.cache_size() > 0) {
++          buffer_cache_.clear();
++        }
++        if (device_local_cache_.cache_size() > 0) {
++          device_local_cache_.clear();
++        }
++      }
++    }
++  }
+   // Fail-fast on a discrete card before the driver silently migrates the
+   // working set into host memory (see discrete_working_set_blocks): on an
+   // eGPU behind USB4/TB the resulting GTT faulting drops the link and the
+@@ -913,7 +1029,13 @@ Buffer VulkanAllocator::malloc(size_t size) {
+     }
+   } unpublished{this, lk, buf};
+ 
++  const bool agx_exportable =
++      agx_bridge::requested() && dt.GetMemoryFdKHR != nullptr;
++  VkExternalMemoryBufferCreateInfo ext_bci{
++      VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
++  ext_bci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++  bci.pNext = agx_exportable ? &ext_bci : nullptr;
+   bci.size = size;
+   bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+@@ -954,7 +1076,11 @@ Buffer VulkanAllocator::malloc(size_t size) {
+     }
+   }
+ 
++  VkExportMemoryAllocateInfo export_mai{
++      VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
++  export_mai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++  mai.pNext = agx_exportable ? &export_mai : nullptr;
+   mai.allocationSize = reqs.size;
+   mai.memoryTypeIndex = type_index;
+   VkResult alloc_result = VK_SUCCESS;
+@@ -1101,6 +1227,13 @@ void VulkanAllocator::destroy_buffer(VulkanBuffer* buf) {
+   // memory dies; later flush/invalidate must never see it.
+   std::erase(noncoherent_, buf);
+   auto& dt = vk::device_table();
++  if (buf->buffer != VK_NULL_HANDLE) {
++    agx_bridge::on_destroy_buffer(buf->buffer);
++  }
++  if (buf->dmabuf_exported && exported_dmabuf_count_ > 0) {
++    --exported_dmabuf_count_;
++    buf->dmabuf_exported = false;
++  }
+   live_by_handle_.erase(buf->buffer);
+   if (buf->host_shadow) {
+     std::free(buf->host_shadow);
+@@ -1137,8 +1270,11 @@ void VulkanAllocator::free(Buffer buffer) {
+   // buffer whose generation drained at least one generation ago (a later
+   // generation is observable) needs no wait; without this an idle
+   // process parks every freed buffer until the next submission.
+-  if (buf->transfer_in_flight || buf->completion != 0) {
+-    if (buf->transfer_in_flight ||
++  if (buf->transfer_in_flight || buf->agx_pin_count > 0 ||
++      buf->agx_write_pending.load(std::memory_order_acquire) > 0 ||
++      buf->completion != 0) {
++    if (buf->transfer_in_flight || buf->agx_pin_count > 0 ||
++        buf->agx_write_pending.load(std::memory_order_acquire) > 0 ||
+         buf->completion == kPendingCompletion || !runtime_alive() ||
+         buf->completion >= device().completions().drained_value()) {
+       if (buf->completion == kPendingCompletion) {
+@@ -1158,13 +1294,18 @@ void VulkanAllocator::free(Buffer buffer) {
+   auto& cache = buf->device_local ? device_local_cache_ : buffer_cache_;
+   const size_t limit =
+       buf->device_local ? device_local_cache_limit_ : cache_limit_;
+-  if (!buf->inference_weight && sz > 0 && !tape_no_reuse() &&
++  const bool agx_fd_cap =
++      agx_bridge::requested() && buf->dmabuf_exported &&
++      exported_dmabuf_count_ >= agx_fd_thresholds(exported_dmabuf_count_).cache_cap;
++  if (!buf->inference_weight && sz > 0 && !tape_no_reuse() && !agx_fd_cap &&
+       !buffer_cache_disabled() && cache.cache_size() + sz <= limit) {
+     if (buf->host_shadow) {
+       std::free(buf->host_shadow);
+       buf->host_shadow = nullptr;
+     }
+     buf->sync_state.on_recycle();
++    buf->discard_on_release = false;
++    buf->agx_write_pending.store(0u, std::memory_order_release);
+     // Buffers stay mapped for their whole lifetime (malloc maps at
+     // creation and only destroy_buffer unmaps), so the poison is a
+     // plain host memset. Non-coherent buffers are flushed at the next
+@@ -1176,6 +1317,10 @@ void VulkanAllocator::free(Buffer buffer) {
+     return;
+   }
+   // The cache is full, so release this block instead of retaining it.
++  // For DMA-BUF-exported inference weights, destroying the Vulkan handle
++  // triggers on_destroy_buffer() -> bridge defers ba_release_dmabuf() until
++  // !ba_busy && !any_stream_recording, while the kernel DRM PRIME GEM refcount
++  // keeps physical pages pinned for any in-flight AGX job.
+   destroy_buffer(buf);
+ }
+ 
+@@ -1196,7 +1341,8 @@ void VulkanAllocator::release_quarantine(uint64_t cleanup_done_through) {
+   }
+   std::vector<VulkanBuffer*> still_quarantined;
+   for (auto* buf : quarantine_) {
+-    if (buf->transfer_in_flight ||
++    if (buf->transfer_in_flight || buf->agx_pin_count > 0 ||
++        buf->agx_write_pending.load(std::memory_order_acquire) > 0 ||
+         buf->completion > cleanup_done_through ||
+         buf->completion == kPendingCompletion) {
+       still_quarantined.push_back(buf);
+@@ -1213,13 +1359,19 @@ void VulkanAllocator::release_quarantine(uint64_t cleanup_done_through) {
+     auto& cache = buf->device_local ? device_local_cache_ : buffer_cache_;
+     const size_t limit =
+         buf->device_local ? device_local_cache_limit_ : cache_limit_;
+-    if (!buf->inference_weight && sz > 0 && !tape_no_reuse() &&
+-        !buffer_cache_disabled() && cache.cache_size() + sz <= limit) {
++    const bool agx_fd_cap =
++        agx_bridge::requested() && buf->dmabuf_exported &&
++        exported_dmabuf_count_ >= agx_fd_thresholds(exported_dmabuf_count_).cache_cap;
++    if (!buf->inference_weight && !buf->discard_on_release && sz > 0 &&
++        !tape_no_reuse() && !agx_fd_cap && !buffer_cache_disabled() &&
++        cache.cache_size() + sz <= limit) {
+       if (buf->host_shadow) {
+         std::free(buf->host_shadow);
+         buf->host_shadow = nullptr;
+       }
+       buf->sync_state.on_recycle();
++      buf->discard_on_release = false;
++      buf->agx_write_pending.store(0u, std::memory_order_release);
+       if (poison_freed() && buf->data != nullptr) {
+         poison_freed_buffer(buf->data, sz);
+       }
+@@ -1281,6 +1433,21 @@ uint64_t VulkanAllocator::buffer_completion(const VulkanBuffer* buf) const {
+   return buf ? buf->completion : 0;
+ }
+ 
++BufferStampSnapshot VulkanAllocator::buffer_stamp_snapshot(
++    const VulkanBuffer* buf) const {
++  if (!buf) {
++    return {};
++  }
++  std::unique_lock lk(mutex_);
++  BufferStampSnapshot snap{};
++  snap.completion = buf->completion;
++  snap.transfer_in_flight = buf->transfer_in_flight;
++  snap.host_dirty = buf->sync_state.host_dirty;
++  snap.agx_write_pending =
++      buf->agx_write_pending.load(std::memory_order_acquire);
++  return snap;
++}
++
+ void VulkanAllocator::mark_transfer_in_flight(
+     VkBuffer handle,
+     bool in_flight) {
+@@ -1301,30 +1468,278 @@ void VulkanAllocator::mark_transfer_in_flight(
+   }
+ }
+ 
++void VulkanAllocator::agx_pin_buffers(std::span<const VkBuffer> handles) {
++  if (handles.empty()) {
++    return;
++  }
++  std::unique_lock lk(mutex_);
++  for (VkBuffer handle : handles) {
++    if (handle == VK_NULL_HANDLE) continue;
++    auto it = live_by_handle_.find(handle);
++    if (it != live_by_handle_.end() && it->second != nullptr &&
++        !it->second->inference_weight) {
++      ++it->second->agx_pin_count;
++    }
++  }
++}
++
++void VulkanAllocator::mark_dmabuf_exported(VkBuffer handle) {
++  if (handle == VK_NULL_HANDLE) {
++    return;
++  }
++  std::unique_lock lk(mutex_);
++  auto it = live_by_handle_.find(handle);
++  if (it != live_by_handle_.end() && it->second != nullptr &&
++      !it->second->dmabuf_exported) {
++    it->second->dmabuf_exported = true;
++    ++exported_dmabuf_count_;
++  }
++}
++
++size_t VulkanAllocator::exported_dmabuf_count() const {
++  std::unique_lock lk(mutex_);
++  return exported_dmabuf_count_;
++}
++
++void VulkanAllocator::agx_unpin_buffers(std::span<const VkBuffer> handles) {
++  if (handles.empty()) {
++    return;
++  }
++  bool any_zero = false;
++  {
++    std::unique_lock lk(mutex_);
++    for (VkBuffer handle : handles) {
++      if (handle == VK_NULL_HANDLE) continue;
++      auto it = live_by_handle_.find(handle);
++      if (it != live_by_handle_.end() && it->second != nullptr &&
++          it->second->agx_pin_count > 0) {
++        if (--it->second->agx_pin_count == 0) {
++          any_zero = true;
++        }
++      }
++    }
++  }
++  if (any_zero && has_quarantined()) {
++    // Preserve omarchy-mlx's one-generation quarantine invariant for Vulkan
++    // buffers (completion == N) while immediately releasing pure-AGX (0).
++    const uint64_t drained =
++        runtime_alive() ? device().completions().drained_value() : 0;
++    release_quarantine(drained > 0 ? drained - 1 : 0);
++  }
++}
++
++void VulkanAllocator::agx_mark_written_buffers(std::span<const VkBuffer> handles) {
++  if (handles.empty()) {
++    return;
++  }
++  std::unique_lock lk(mutex_);
++  for (VkBuffer handle : handles) {
++    if (handle == VK_NULL_HANDLE) continue;
++    auto it = live_by_handle_.find(handle);
++    if (it != live_by_handle_.end() && it->second != nullptr) {
++      it->second->agx_write_pending.fetch_add(1u, std::memory_order_acq_rel);
++    }
++  }
++}
++
++void VulkanAllocator::agx_clear_write_pending_buffers(
++    std::span<const VkBuffer> handles) {
++  if (handles.empty()) {
++    return;
++  }
++  bool any_zero = false;
++  {
++    std::unique_lock lk(mutex_);
++    for (VkBuffer handle : handles) {
++      if (handle == VK_NULL_HANDLE) continue;
++      auto it = live_by_handle_.find(handle);
++      if (it != live_by_handle_.end() && it->second != nullptr) {
++        // Under mutex_, decrement safely without underflow.
++        const uint32_t cur =
++            it->second->agx_write_pending.load(std::memory_order_acquire);
++        if (cur > 0u) {
++          it->second->agx_write_pending.store(cur - 1u, std::memory_order_release);
++          if (cur == 1u) {
++            any_zero = true;
++          }
++        }
++      }
++    }
++  }
++  if (any_zero && has_quarantined()) {
++    const uint64_t drained =
++        runtime_alive() ? device().completions().drained_value() : 0;
++    release_quarantine(drained > 0 ? drained - 1 : 0);
++  }
++}
++
+ size_t VulkanAllocator::size(Buffer buffer) const {
+   auto* buf = static_cast<VulkanBuffer*>(buffer.ptr());
+   return buf ? buf->size : 0;
+ }
+ 
+ size_t VulkanAllocator::set_cache_limit(size_t limit) {
+-  std::unique_lock lk(mutex_);
+-  std::swap(cache_limit_, limit);
+-  device_local_cache_limit_ = cache_limit_;
+-  if (buffer_cache_.cache_size() > cache_limit_) {
+-    buffer_cache_.release_cached_buffers(
+-        buffer_cache_.cache_size() - cache_limit_);
++  if (limit == 0 && agx_bridge::requested()) {
++    // 1. Drain pending AGX work and unpin retained buffers outside mutex_.
++    agx_bridge::drain_for_cache_clear();
++    // 2. Tag any currently-quarantined entries so release_quarantine() destroys
++    // them instead of refilling buffer_cache_ once their completions drain.
++    {
++      std::unique_lock lk(mutex_);
++      for (auto* buf : quarantine_) {
++        buf->discard_on_release = true;
++      }
++    }
++    // 3. Unconditionally wait for any submitted Vulkan completions when
++    // runtime_alive() (even if quarantine_ is currently empty: an extra async
++    // pass on generation_stream may still hold active buffers that are freed
++    // into quarantine_ only when its completion handlers run during wait()).
++    if (runtime_alive()) {
++      try {
++        auto& comp = device().completions();
++        const uint64_t submitted = comp.last_reserved();
++        if (submitted > comp.drained_value()) {
++          comp.wait(submitted);
++        }
++      } catch (...) {
++        // device_lost / shutdown: proceed with safe cleanup
++      }
++    }
++    // 4. Re-tag every entry now in quarantine_, set cache_limit_ = 0, and clear
++    // both caches.
++    size_t prev_limit = limit;
++    {
++      std::unique_lock lk(mutex_);
++      std::swap(cache_limit_, prev_limit);
++      device_local_cache_limit_ = cache_limit_;
++      for (auto* buf : quarantine_) {
++        buf->discard_on_release = true;
++      }
++      buffer_cache_.clear();
++      device_local_cache_.clear();
++    }
++    // 5. Release already-safe quarantined entries (one generation behind
++    // drained_value()).
++    if (has_quarantined()) {
++      const uint64_t drained =
++          runtime_alive() ? device().completions().drained_value() : 0;
++      release_quarantine(drained > 0 ? drained - 1 : 0);
++    }
++    // 6. Settle any remaining 1-generation (completion == submitted) tail so
++    // zero cached/quarantined buffers remain immediately at t = 0 ms.
++    if (has_quarantined() && runtime_alive()) {
++      try {
++        auto& comp = device().completions();
++        const uint64_t submitted = comp.last_reserved();
++        if (submitted > 0 &&
++            comp.wait_settled(
++                submitted,
++                std::chrono::nanoseconds(submit_hang_no_progress_ns()))) {
++          {
++            std::unique_lock lk(mutex_);
++            for (auto* buf : quarantine_) {
++              buf->discard_on_release = true;
++            }
++          }
++          release_quarantine(comp.drained_value());
++          {
++            std::unique_lock lk(mutex_);
++            buffer_cache_.clear();
++            device_local_cache_.clear();
++          }
++        }
++      } catch (...) {
++        // device_lost / shutdown: proceed with safe cleanup
++      }
++    }
++    // 7. Flush deferred DMA-BUF releases queued by destroy_buffer() above.
++    agx_bridge::drain_for_cache_clear();
++    return prev_limit;
++  }
++  size_t prev_limit = limit;
++  {
++    std::unique_lock lk(mutex_);
++    std::swap(cache_limit_, prev_limit);
++    device_local_cache_limit_ = cache_limit_;
++    if (buffer_cache_.cache_size() > cache_limit_) {
++      buffer_cache_.release_cached_buffers(
++          buffer_cache_.cache_size() - cache_limit_);
++    }
++    if (device_local_cache_.cache_size() > device_local_cache_limit_) {
++      device_local_cache_.release_cached_buffers(
++          device_local_cache_.cache_size() - device_local_cache_limit_);
++    }
+   }
+-  if (device_local_cache_.cache_size() > device_local_cache_limit_) {
+-    device_local_cache_.release_cached_buffers(
+-        device_local_cache_.cache_size() - device_local_cache_limit_);
++  if (limit == 0 && has_quarantined()) {
++    const uint64_t drained =
++        runtime_alive() ? device().completions().drained_value() : 0;
++    release_quarantine(drained > 0 ? drained - 1 : 0);
+   }
+-  return limit;
++  return prev_limit;
+ }
+ 
+ void VulkanAllocator::clear_cache() {
+-  std::unique_lock lk(mutex_);
+-  buffer_cache_.clear();
+-  device_local_cache_.clear();
++  if (agx_bridge::requested()) {
++    // Drain pending pure-AGX work and release retained activation pins outside
++    // mutex_ so del model + mx.clear_cache() works even without mx.synchronize() (§12).
++    agx_bridge::drain_for_cache_clear();
++  }
++  bool zero_limit = false;
++  {
++    std::unique_lock lk(mutex_);
++    zero_limit = (cache_limit_ == 0);
++    // Opt-in (MLX_AGX=1): mlx_lm's generate_step invokes mx.clear_cache() at
++    // n % 256 == 0 (including n == 0 right before TTFT). Dropping thousands of
++    // tiny cached DMA-BUF decode activation buffers forces ~300-500 ms of
++    // vkFreeMemory + re-alloc + PRIME re-import on TTFT and tokens 1-2.
++    // Evict largest/un-exported prefill buffers first down to a bounded hot
++    // floor (default 256 MiB, override via MLX_AGX_CLEAR_CACHE_FLOOR_MB=0)
++    // while protecting small (<= 2 MiB) DMA-BUF-exported decode buffers.
++    size_t agx_floor = 0;
++    if (agx_bridge::requested() && cache_limit_ > 0) {
++      const auto& fd_t = agx_fd_thresholds(exported_dmabuf_count_);
++      if (exported_dmabuf_count_ < fd_t.join_thresh) {
++        static const size_t floor_bytes = [] {
++          const char* env = std::getenv("MLX_AGX_CLEAR_CACHE_FLOOR_MB");
++          if (env == nullptr || *env == '\0') {
++            return size_t{256} << 20;
++          }
++          char* end = nullptr;
++          const long mb = std::strtol(env, &end, 10);
++          if (end == env || mb < 0) {
++            return size_t{256} << 20;
++          }
++          return size_t(mb) << 20;
++        }();
++        agx_floor = std::min(floor_bytes, cache_limit_);
++      }
++    }
++    if (agx_floor > 0) {
++      constexpr size_t kProtectDmaBufMaxBytes = size_t{2} << 20;
++      if (buffer_cache_.cache_size() > agx_floor) {
++        buffer_cache_.release_largest_first(
++            buffer_cache_.cache_size() - agx_floor,
++            [](const VulkanBuffer* buf, size_t sz) {
++              return buf->dmabuf_exported && sz <= kProtectDmaBufMaxBytes;
++            });
++      }
++      if (device_local_cache_.cache_size() > agx_floor) {
++        device_local_cache_.release_largest_first(
++            device_local_cache_.cache_size() - agx_floor,
++            [](const VulkanBuffer* buf, size_t sz) {
++              return buf->dmabuf_exported && sz <= kProtectDmaBufMaxBytes;
++            });
++      }
++    } else {
++      buffer_cache_.clear();
++      device_local_cache_.clear();
++    }
++  }
++  if (zero_limit && has_quarantined()) {
++    const uint64_t drained =
++        runtime_alive() ? device().completions().drained_value() : 0;
++    release_quarantine(drained > 0 ? drained - 1 : 0);
++  }
+ }
+ 
+ void VulkanAllocator::flush_noncoherent(VkDevice device) {
+diff --git a/overlay/mlx/backend/omarchy/allocator.h b/overlay/mlx/backend/omarchy/allocator.h
+index 9d3c388..68f66d1 100644
+--- a/overlay/mlx/backend/omarchy/allocator.h
++++ b/overlay/mlx/backend/omarchy/allocator.h
+@@ -5,8 +5,13 @@
+ 
+ #include <vulkan/vulkan.h>
+ 
++#include <algorithm>
++#include <atomic>
++#include <cassert>
+ #include <cstddef>
+ #include <cstdint>
++#include <functional>
++#include <map>
+ #include <mutex>
+ #include <span>
+ #include <unordered_map>
+@@ -29,6 +34,36 @@ using allocator::Buffer;
+ // runtime performs explicit vkFlushMappedMemoryRanges /
+ // vkInvalidateMappedMemoryRanges maintenance. Each buffer owns one
+ // VkDeviceMemory allocation, which keeps mapped-range lifetime exact.
++// Movable/copyable atomic wrapper so VulkanBuffer remains movable during
++// unpublished construction (make_weight_buffer returns by value before
++// live_by_handle_ publication), while runtime provenance queries stay lock-free.
++template <typename T>
++struct MovableAtomic {
++  std::atomic<T> value{};
++  constexpr MovableAtomic() noexcept = default;
++  constexpr explicit MovableAtomic(T v) noexcept : value(v) {}
++  MovableAtomic(const MovableAtomic& other) noexcept
++      : value(other.value.load(std::memory_order_relaxed)) {}
++  MovableAtomic& operator=(const MovableAtomic& other) noexcept {
++    value.store(
++        other.value.load(std::memory_order_relaxed),
++        std::memory_order_relaxed);
++    return *this;
++  }
++  T load(std::memory_order mo = std::memory_order_acquire) const noexcept {
++    return value.load(mo);
++  }
++  void store(T v, std::memory_order mo = std::memory_order_release) noexcept {
++    value.store(v, mo);
++  }
++  T fetch_add(T v, std::memory_order mo = std::memory_order_acq_rel) noexcept {
++    return value.fetch_add(v, mo);
++  }
++  T fetch_sub(T v, std::memory_order mo = std::memory_order_acq_rel) noexcept {
++    return value.fetch_sub(v, mo);
++  }
++};
++
+ struct VulkanBuffer {
+   VkBuffer buffer{VK_NULL_HANDLE};
+   VkDeviceMemory memory{VK_NULL_HANDLE};
+@@ -54,6 +89,24 @@ struct VulkanBuffer {
+   // in flight. Protected by VulkanAllocator::mutex_. Keeps free() and
+   // release_quarantine() from recycling or destroying the buffer on timeout.
+   bool transfer_in_flight{false};
++  // Opt-in (MLX_AGX=1) refcount while an asynchronous AGX submission reads or
++  // writes this VkBuffer. Protected by VulkanAllocator::mutex_. Prevents
++  // reuse under mx.async_eval without bumping array::Data.use_count().
++  uint32_t agx_pin_count{0};
++  // Opt-in (MLX_AGX=1) refcount of not-yet-host-drained AGX writes to this
++  // buffer (independent of agx_pin_count, which covers read-only inputs too).
++  // Decremented only after a confirmed synchronous AGX drain or after the
++  // Vulkan submission waiting on AGX's completion SYNC_FD completes.
++  MovableAtomic<uint32_t> agx_write_pending{0};
++  // True once vkGetMemoryFdKHR has exported this buffer's VkDeviceMemory as a
++  // DMA-BUF (Mesa retains an internal /dmabuf: fd until vkFreeMemory).
++  // Protected by VulkanAllocator::mutex_.
++  bool dmabuf_exported{false};
++  // True when set_cache_limit(0) (under MLX_AGX=1) tagged this quarantined
++  // buffer to be destroyed instead of recycled when it leaves quarantine_
++  // (even if cache_limit_ has since been restored). Protected by
++  // VulkanAllocator::mutex_.
++  bool discard_on_release{false};
+   // True from the moment the reuse cache hands this block out until a
+   // scalar fill drains it: a fill whose destination is freshly recycled
+   // storage must drain prior work first, because its write provably
+@@ -130,6 +183,181 @@ inline bool buffer_is_shadow(Buffer b) {
+   return buf->device_local || buf->inference_weight;
+ }
+ 
++// Omarchy/AGX-aware buffer cache: mirrors BufferCache<T> byte-for-byte on
++// reuse/clear/LRU release, and adds release_largest_first() so MLX_AGX=1
++// clear_cache() reclaims large prefill buffers first without destroying
++// thousands of tiny DMA-BUF-exported decode activation buffers.
++template <typename T>
++class AgxAwareBufferCache {
++ public:
++  AgxAwareBufferCache(
++      size_t page_size,
++      std::function<size_t(T*)> get_size,
++      std::function<void(T*)> free)
++      : page_size_(page_size),
++        get_size_(std::move(get_size)),
++        free_(std::move(free)) {}
++
++  ~AgxAwareBufferCache() {
++    clear();
++  }
++
++  AgxAwareBufferCache(const AgxAwareBufferCache&) = delete;
++  AgxAwareBufferCache& operator=(const AgxAwareBufferCache&) = delete;
++
++  T* reuse_from_cache(size_t size) {
++    auto it = buffer_pool_.lower_bound(size);
++    if (it == buffer_pool_.end() ||
++        it->first >= std::min(2 * size, size + 2 * page_size_)) {
++      return nullptr;
++    }
++    T* buf = it->second->buf;
++    pool_size_ -= it->first;
++    remove_from_list(it->second);
++    buffer_pool_.erase(it);
++    return buf;
++  }
++
++  T* reuse_from_cache_large(size_t size) {
++    auto it = buffer_pool_.lower_bound(size);
++    if (it == buffer_pool_.end()) {
++      return nullptr;
++    }
++    T* buf = it->second->buf;
++    pool_size_ -= it->first;
++    remove_from_list(it->second);
++    buffer_pool_.erase(it);
++    return buf;
++  }
++
++  void recycle_to_cache(T* buf) {
++    assert(buf);
++    BufferHolder* bh = new BufferHolder(buf);
++    add_at_head(bh);
++    size_t size = get_size_(buf);
++    pool_size_ += size;
++    buffer_pool_.emplace(size, bh);
++  }
++
++  int release_cached_buffers(size_t min_bytes_to_free) {
++    if (min_bytes_to_free >= 0.9 * pool_size_) {
++      return clear();
++    }
++    int n_release = 0;
++    size_t total_bytes_freed = 0;
++    while (tail_ && (total_bytes_freed < min_bytes_to_free)) {
++      size_t size = get_size_(tail_->buf);
++      total_bytes_freed += size;
++      free_(tail_->buf);
++      n_release++;
++      auto its = buffer_pool_.equal_range(size);
++      auto it = std::find_if(its.first, its.second, [this](const auto& el) {
++        return el.second == tail_;
++      });
++      assert(it != buffer_pool_.end());
++      buffer_pool_.erase(it);
++      remove_from_list(tail_);
++    }
++    pool_size_ -= total_bytes_freed;
++    return n_release;
++  }
++
++  // Largest-first selective trim: frees large (> protect_dmabuf_max_bytes) and
++  // non-exported buffers first, preserving tiny DMA-BUF-exported decode
++  // activations so clear_cache() avoids a 3,000-buffer PRIME re-import storm.
++  template <typename Pred>
++  int release_largest_first(size_t min_bytes_to_free, Pred&& is_protected) {
++    int n_release = 0;
++    size_t total_bytes_freed = 0;
++    for (int pass = 0; pass < 2 && total_bytes_freed < min_bytes_to_free; ++pass) {
++      auto it = buffer_pool_.end();
++      while (it != buffer_pool_.begin() && total_bytes_freed < min_bytes_to_free) {
++        --it;
++        BufferHolder* bh = it->second;
++        if (pass == 0 && is_protected(bh->buf, it->first)) {
++          continue;
++        }
++        const size_t sz = it->first;
++        total_bytes_freed += sz;
++        free_(bh->buf);
++        ++n_release;
++        it = buffer_pool_.erase(it);
++        remove_from_list(bh);
++      }
++    }
++    pool_size_ -= total_bytes_freed;
++    return n_release;
++  }
++
++  int clear() {
++    int n_release = 0;
++    for (auto& [size, holder] : buffer_pool_) {
++      free_(holder->buf);
++      n_release++;
++      delete holder;
++    }
++    buffer_pool_.clear();
++    pool_size_ = 0;
++    head_ = nullptr;
++    tail_ = nullptr;
++    return n_release;
++  }
++
++  size_t cache_size() const { return pool_size_; }
++  size_t page_size() const { return page_size_; }
++
++ private:
++  struct BufferHolder {
++    explicit BufferHolder(T* buf_) : buf(buf_) {}
++    BufferHolder* prev{nullptr};
++    BufferHolder* next{nullptr};
++    T* buf;
++  };
++
++  void add_at_head(BufferHolder* to_add) {
++    if (!head_) {
++      head_ = to_add;
++      tail_ = to_add;
++    } else {
++      head_->prev = to_add;
++      to_add->next = head_;
++      head_ = to_add;
++    }
++  }
++
++  void remove_from_list(BufferHolder* to_remove) {
++    if (to_remove->prev && to_remove->next) {
++      to_remove->prev->next = to_remove->next;
++      to_remove->next->prev = to_remove->prev;
++    } else if (to_remove->prev && to_remove == tail_) {
++      tail_ = to_remove->prev;
++      tail_->next = nullptr;
++    } else if (to_remove == head_ && to_remove->next) {
++      head_ = to_remove->next;
++      head_->prev = nullptr;
++    } else if (to_remove == head_ && to_remove == tail_) {
++      head_ = nullptr;
++      tail_ = nullptr;
++    }
++    delete to_remove;
++  }
++
++  std::multimap<size_t, BufferHolder*> buffer_pool_;
++  BufferHolder* head_{nullptr};
++  BufferHolder* tail_{nullptr};
++  size_t pool_size_{0};
++  const size_t page_size_;
++  std::function<size_t(T*)> get_size_;
++  std::function<void(T*)> free_;
++};
++
++struct BufferStampSnapshot {
++  uint64_t completion{0};
++  bool transfer_in_flight{false};
++  bool host_dirty{false};
++  uint32_t agx_write_pending{0};
++};
++
+ class VulkanAllocator : public allocator::Allocator {
+  public:
+   Buffer malloc(size_t size) override;
+@@ -261,9 +489,20 @@ class VulkanAllocator : public allocator::Allocator {
+   VulkanBuffer* lookup_buffer_handle(VkBuffer handle);
+   // Thread-safe read of a live buffer's completion stamp.
+   uint64_t buffer_completion(const VulkanBuffer* buf) const;
++  // Race-free locked snapshot of mutable host-read eligibility metadata.
++  BufferStampSnapshot buffer_stamp_snapshot(const VulkanBuffer* buf) const;
+   // Pin or unpin a buffer referenced by an in-flight private staging transfer
+   // so timeout/unwind preserves its VkBuffer/VkDeviceMemory lifetime.
+   void mark_transfer_in_flight(VkBuffer handle, bool in_flight);
++  // Opt-in (MLX_AGX=1) async buffer pinning that preserves is_donatable().
++  void agx_pin_buffers(std::span<const VkBuffer> handles);
++  void agx_unpin_buffers(std::span<const VkBuffer> handles);
++  // Opt-in (MLX_AGX=1) explicit AGX-write provenance tracking.
++  void agx_mark_written_buffers(std::span<const VkBuffer> handles);
++  void agx_clear_write_pending_buffers(std::span<const VkBuffer> handles);
++  // Record that vkGetMemoryFdKHR exported a live buffer's VkDeviceMemory.
++  void mark_dmabuf_exported(VkBuffer handle);
++  size_t exported_dmabuf_count() const;
+ 
+   // Record a buffer referenced by an open batch (encoder add_temporary
+   // and dispatch bindings). The stamp is unconditional: a buffer whose
+@@ -338,8 +577,8 @@ class VulkanAllocator : public allocator::Allocator {
+   // count against the device-local heap.
+   size_t device_local_active_memory_{0};
+   size_t peak_memory_{0};
+-  mutable BufferCache<VulkanBuffer> buffer_cache_;
+-  mutable BufferCache<VulkanBuffer> device_local_cache_;
++  mutable AgxAwareBufferCache<VulkanBuffer> buffer_cache_;
++  mutable AgxAwareBufferCache<VulkanBuffer> device_local_cache_;
+   size_t device_local_cache_limit_{0};
+   size_t device_local_gc_limit_{0};
+   // Learned driver ceiling per route ([0] host route, [1] device-local
+@@ -351,6 +590,9 @@ class VulkanAllocator : public allocator::Allocator {
+   size_t held_bytes(bool device_local, size_t request) const;
+   // Live blocks by VkBuffer handle (encoder-level transfer stamping).
+   std::unordered_map<VkBuffer, VulkanBuffer*> live_by_handle_;
++  // Number of live buffers whose VkDeviceMemory has had vkGetMemoryFdKHR
++  // called on it (exact count of Mesa-held /dmabuf: fds). Protected by mutex_.
++  size_t exported_dmabuf_count_{0};
+   std::vector<VulkanBuffer*> noncoherent_;
+   // Freed buffers whose recorded GPU work may still reference them (see
+   // release_quarantine). Held outside the reuse cache until released.
+diff --git a/overlay/mlx/backend/omarchy/compiled.cpp b/overlay/mlx/backend/omarchy/compiled.cpp
+index 3ca26c0..d460226 100644
+--- a/overlay/mlx/backend/omarchy/compiled.cpp
++++ b/overlay/mlx/backend/omarchy/compiled.cpp
+@@ -14,6 +14,7 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++#include "mlx/backend/omarchy/agx_bridge_hook.h"
+ #include "mlx/backend/omarchy/encoder.h"
+ #include "mlx/backend/omarchy/fused_chain.h"
+ #include "mlx/backend/omarchy/trace.h"
+@@ -68,8 +69,12 @@ void eval_compiled_tape(
+   // nodes) are exactly where the fused chains win (R70, omarchy-mlx
+   // #1381, v0.7.55..v0.7.56). Route by tape size, no flags: large
+   // tapes run the pre-chain per-node path byte for byte.
+-  const bool fusion_enabled = fused_chain_enabled() && !per_node_submit &&
+-      tape.size() <= 128;
++  const bool chain_ok =
++      (omarchy::env_str("MLX_OMARCHY_FUSED_CHAIN") == nullptr ||
++       env_flag("MLX_OMARCHY_FUSED_CHAIN"));
++  const bool fusion_enabled =
++      (fused_chain_enabled() || (agx_bridge::requested() && chain_ok)) &&
++      !per_node_submit && tape.size() <= 128;
+   // Nodes consumed by MORE than one tape consumer (or surfaced as tape
+   // outputs) must keep a materialized value, so a fused chain closes
+   // after them; only single-consumer nodes may stay interior. This is
+diff --git a/overlay/mlx/backend/omarchy/copy.cpp b/overlay/mlx/backend/omarchy/copy.cpp
+index d91511b..ec7ff1e 100644
+--- a/overlay/mlx/backend/omarchy/copy.cpp
++++ b/overlay/mlx/backend/omarchy/copy.cpp
+@@ -528,9 +528,12 @@ void copy_gpu_inplace(
+     // (completion == 0) take the fast paths below with no extra work.
+     const auto* in_buffer =
+         static_cast<const omarchy::VulkanBuffer*>(in.buffer().ptr());
+-    if (in_buffer->completion != 0 &&
+-        in_buffer->completion >
+-            encoder.device().completions().drained_value()) {
++    const auto in_snap = omarchy::allocator().buffer_stamp_snapshot(in_buffer);
++    const bool agx_pending = in_snap.agx_write_pending > 0;
++    const bool vk_pending = in_snap.completion != 0 &&
++        in_snap.completion >
++            encoder.device().completions().drained_value();
++    if (vk_pending || agx_pending) {
+       array broadcast_view(
+           Shape(out.shape()), in.dtype(), nullptr, {});
+       broadcast_view.copy_shared_buffer(
+@@ -543,7 +546,7 @@ void copy_gpu_inplace(
+           broadcast_view.shape(),
+           broadcast_view.strides(),
+           out.strides(),
+-          /*i_offset=*/0,
++          i_offset,
+           o_offset,
+           CopyType::GeneralGeneral,
+           s);
+@@ -557,7 +560,7 @@ void copy_gpu_inplace(
+     // range) or a device-produced scalar, even drained, replays the
+     // capture step's frozen value, not the current call's. Refuse
+     // capture (w7H).
+-    if (in_buffer->completion != 0 || encoder.capture_leaf_view(in)) {
++    if (in_snap.completion != 0 || encoder.capture_leaf_view(in)) {
+       encoder.capture_mark_dirty();
+     }
+     if (scalar_is_zero(in, i_offset)) {
+diff --git a/overlay/mlx/backend/omarchy/device.cpp b/overlay/mlx/backend/omarchy/device.cpp
+index 76648c2..91d4165 100644
+--- a/overlay/mlx/backend/omarchy/device.cpp
++++ b/overlay/mlx/backend/omarchy/device.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: MIT
+ 
+ #include "mlx/backend/omarchy/device.h"
++#include "mlx/backend/omarchy/agx_bridge_hook.h"
+ #include "mlx/backend/omarchy/device_exts.h"
+ #include "mlx/backend/omarchy/cpu_pd_hold.h"
+ #include "mlx/backend/omarchy/cpu_uclamp.h"
+@@ -678,6 +679,15 @@ CapabilityReport collect_capabilities(
+         } else if (
+             std::strcmp(e.extensionName, "VK_KHR_push_descriptor") == 0) {
+           caps.push_descriptor = true;
++        } else if (
++            std::strcmp(e.extensionName, "VK_KHR_external_memory_fd") == 0) {
++          caps.external_memory_fd = true;
++        } else if (
++            std::strcmp(e.extensionName, "VK_EXT_external_memory_dma_buf") == 0) {
++          caps.external_memory_dma_buf = true;
++        } else if (
++            std::strcmp(e.extensionName, "VK_KHR_external_semaphore_fd") == 0) {
++          caps.external_semaphore_fd = true;
+         } else if (
+             std::strcmp(
+                 e.extensionName,
+@@ -1899,6 +1909,10 @@ Device::Device(uint32_t physical_device_index) {
+   ext_in.calibrated_timestamps = hw.calibrated_timestamps;
+   ext_in.queue_global_priority = hw.queue_global_priority;
+   ext_in.push_descriptor = hw.push_descriptor;
++  ext_in.external_memory_fd = hw.external_memory_fd;
++  ext_in.external_memory_dma_buf = hw.external_memory_dma_buf;
++  ext_in.external_semaphore_fd = hw.external_semaphore_fd;
++  ext_in.agx_interop_requested = agx_bridge::requested();
+   std::vector<const char*> device_exts = device_extension_names(
+       ext_in,
+       qci.pNext != nullptr,
+@@ -2029,6 +2043,17 @@ Device::Device(uint32_t physical_device_index) {
+         reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
+             dt.GetDeviceProcAddr(device_, "vkCmdPushDescriptorSetKHR"));
+   }
++  if (agx_bridge::requested() && hw.external_memory_fd &&
++      hw.external_memory_dma_buf) {
++    dt.GetMemoryFdKHR = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
++        dt.GetDeviceProcAddr(device_, "vkGetMemoryFdKHR"));
++  }
++  if (agx_bridge::requested() && hw.external_semaphore_fd) {
++    dt.GetSemaphoreFdKHR = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
++        dt.GetDeviceProcAddr(device_, "vkGetSemaphoreFdKHR"));
++    dt.ImportSemaphoreFdKHR = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(
++        dt.GetDeviceProcAddr(device_, "vkImportSemaphoreFdKHR"));
++  }
+ 
+   dt.GetDeviceQueue(device_, caps_.queue_family_index, 0, &queue_);
+   // The live binding budget: what the backend wants, clamped by what this
+@@ -2184,6 +2209,7 @@ Device::TeardownOutcome Device::teardown_vulkan() {
+     compute_.reset();
+     outcome.compute_handles_destroyed = plan.destroy_compute_pipelines;
+   }
++  agx_bridge::shutdown();
+   if (dt.DestroyDevice && plan.destroy_device) {
+     dt.DestroyDevice(device_, nullptr);
+     device_ = VK_NULL_HANDLE;
+diff --git a/overlay/mlx/backend/omarchy/device.h b/overlay/mlx/backend/omarchy/device.h
+index 7ea19ff..76da055 100644
+--- a/overlay/mlx/backend/omarchy/device.h
++++ b/overlay/mlx/backend/omarchy/device.h
+@@ -221,6 +221,9 @@ struct CapabilityReport {
+   // descriptors into the command buffer instead of allocating a pool
+   // set, calling vkUpdateDescriptorSets and binding it.
+   bool push_descriptor{false};
++  bool external_memory_fd{false};
++  bool external_memory_dma_buf{false};
++  bool external_semaphore_fd{false};
+   // Active shader core / compute unit count reported by the Vulkan driver via
+   // VK_AMD_shader_core_properties2::activeComputeUnitCount (0 when the
+   // extension is absent). Borealis populates this from agx_get_num_cores(),
+diff --git a/overlay/mlx/backend/omarchy/device_exts.cpp b/overlay/mlx/backend/omarchy/device_exts.cpp
+index 1c2c35c..ecc6013 100644
+--- a/overlay/mlx/backend/omarchy/device_exts.cpp
++++ b/overlay/mlx/backend/omarchy/device_exts.cpp
+@@ -36,6 +36,14 @@ std::vector<const char*> device_extension_names(
+   if (in.push_descriptor) {
+     names.push_back("VK_KHR_push_descriptor");
+   }
++  if (in.agx_interop_requested && in.external_memory_fd &&
++      in.external_memory_dma_buf) {
++    names.push_back("VK_KHR_external_memory_fd");
++    names.push_back("VK_EXT_external_memory_dma_buf");
++  }
++  if (in.agx_interop_requested && in.external_semaphore_fd) {
++    names.push_back("VK_KHR_external_semaphore_fd");
++  }
+   return names;
+ }
+ 
+diff --git a/overlay/mlx/backend/omarchy/device_exts.h b/overlay/mlx/backend/omarchy/device_exts.h
+index 8861290..cc1a4ab 100644
+--- a/overlay/mlx/backend/omarchy/device_exts.h
++++ b/overlay/mlx/backend/omarchy/device_exts.h
+@@ -37,6 +37,11 @@ struct DeviceExtInput {
+   bool calibrated_timestamps{false};
+   bool queue_global_priority{false};
+   bool push_descriptor{false};
++  // Opt-in (MLX_AGX=1) zero-copy DMA-BUF + SYNC_FD interop with libmlx-agx.so.
++  bool external_memory_fd{false};
++  bool external_memory_dma_buf{false};
++  bool external_semaphore_fd{false};
++  bool agx_interop_requested{false};
+ };
+ 
+ // The exact enabledExtensionNames list for one device. |low_queue| is
+diff --git a/overlay/mlx/backend/omarchy/eval.cpp b/overlay/mlx/backend/omarchy/eval.cpp
+index e46d428..7eb9e07 100644
+--- a/overlay/mlx/backend/omarchy/eval.cpp
++++ b/overlay/mlx/backend/omarchy/eval.cpp
+@@ -23,6 +23,7 @@
+ #include <cstdio>
+ #endif
+ 
++#include "mlx/backend/omarchy/agx_bridge_hook.h"
+ #include "mlx/backend/omarchy/allocator.h"
+ #include "mlx/backend/omarchy/device.h"
+ #include "mlx/backend/omarchy/encoder.h"
+@@ -244,16 +245,53 @@ void eval(array& arr) {
+     if (arr.is_tracer()) {
+       inputs = arr.inputs();
+     }
+-    bool fused;
+-    {
+-      omarchy::timeline::ScopedEvent tl_fuse(
+-          omarchy::timeline::Kind::Enqueue,
+-          omarchy::timeline::SubKind::FusionCheck,
+-          encoder.timeline_id());
+-      fused = fold_gate_cached() && omarchy::try_eval_eager_fusion(arr, stream);
++    bool fused = false;
++    bool memo_satisfied = false;
++    std::optional<PureMemoKey> memo_key;
++    std::vector<array> outputs;
++    static const bool pure_memo_enabled = [] {
++      const char* e = std::getenv("MLX_OMARCHY_PURE_MEMO");
++      return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
++    }();
++    if (omarchy::agx_bridge::requested() &&
++        omarchy::agx_bridge::try_eval_primitive(arr, stream)) {
++      fused = true;
++    } else {
++      outputs = arr.outputs();
++      // Check pure_memo BEFORE before_vulkan_op so memoized Arange/Full
++      // constants (0 GPU work) never trigger a false AGX -> Vulkan handoff.
++      if (pure_memo_enabled && !arr.is_tracer() && outputs.size() == 1 &&
++          arr.has_primitive()) {
++        PureMemoKey k{};
++        if (pure_memo_params(arr.primitive(), k.params)) {
++          k.prim = &typeid(arr.primitive());
++          k.dtype = static_cast<int32_t>(outputs[0].dtype().val());
++          k.size = outputs[0].size();
++          k.stream = stream.index;
++          k.device = stream.device.index;
++          {
++            std::lock_guard<std::mutex> lk(g_pure_memo_mu);
++            if (auto it = g_pure_memo().find(k); it != g_pure_memo().end()) {
++              outputs[0].copy_shared_buffer(it->second);
++              memo_satisfied = true;
++              fused = true;
++            }
++          }
++          if (!memo_satisfied) {
++            memo_key = k;
++          }
++        }
++      }
++      if (!memo_satisfied) {
++        omarchy::agx_bridge::before_vulkan_op(arr, stream);
++        omarchy::timeline::ScopedEvent tl_fuse(
++            omarchy::timeline::Kind::Enqueue,
++            omarchy::timeline::SubKind::FusionCheck,
++            encoder.timeline_id());
++        fused = fold_gate_cached() && omarchy::try_eval_eager_fusion(arr, stream);
++      }
+     }
+     if (!fused) {
+-      auto outputs = arr.outputs();
+       omarchy::timeline::ScopedEvent tl_eg(
+           omarchy::timeline::Kind::Enqueue,
+           omarchy::timeline::SubKind::PrimEvalGpu,
+@@ -277,32 +315,6 @@ void eval(array& arr) {
+       omarchy::trace::current_prim() = arr.has_primitive()
+           ? std::string_view(arr.primitive().name())
+           : std::string_view("<detached>");
+-      static const bool pure_memo_enabled = [] {
+-        const char* e = std::getenv("MLX_OMARCHY_PURE_MEMO");
+-        return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
+-      }();
+-      bool memo_satisfied = false;
+-      std::optional<PureMemoKey> memo_key;
+-      if (pure_memo_enabled && !arr.is_tracer() && outputs.size() == 1) {
+-        PureMemoKey k{};
+-        if (pure_memo_params(arr.primitive(), k.params)) {
+-          k.prim = &typeid(arr.primitive());
+-          k.dtype = static_cast<int32_t>(outputs[0].dtype().val());
+-          k.size = outputs[0].size();
+-          k.stream = stream.index;
+-          k.device = stream.device.index;
+-          {
+-            std::lock_guard<std::mutex> lk(g_pure_memo_mu);
+-            if (auto it = g_pure_memo().find(k); it != g_pure_memo().end()) {
+-              outputs[0].copy_shared_buffer(it->second);
+-              memo_satisfied = true;
+-            }
+-          }
+-          if (!memo_satisfied) {
+-            memo_key = k;
+-          }
+-        }
+-      }
+       if (!memo_satisfied) {
+         arr.primitive().eval_gpu(arr.inputs(), outputs);
+         if (memo_key) {
+@@ -431,6 +443,7 @@ void finalize(Stream s) {
+   // Event::signal queues onto the batch under defer, and every host and
+   // GPU-side wait flushes the encoders that owe it first. Default on for
+   // G18G (defer_commits_enabled); =1 opts in elsewhere, =0 opts out.
++  omarchy::agx_bridge::finalize_stream(s);
+   auto& encoder = omarchy::get_command_encoder(s);
+   if (omarchy::defer_commits_enabled(
+           encoder.device().hardware_capabilities().device_name)) {
+@@ -459,6 +472,7 @@ void finalize(Stream s) {
+ 
+ 
+ void synchronize(Stream s) {
++  omarchy::agx_bridge::synchronize_stream(s);
+   omarchy::get_command_encoder(s).synchronize();
+ }
+ 
+diff --git a/overlay/mlx/backend/omarchy/event.cpp b/overlay/mlx/backend/omarchy/event.cpp
+index de331ca..93f1b0d 100644
+--- a/overlay/mlx/backend/omarchy/event.cpp
++++ b/overlay/mlx/backend/omarchy/event.cpp
+@@ -14,6 +14,7 @@
+ #include <mutex>
+ #include <thread>
+ 
++#include "mlx/backend/omarchy/agx_bridge_hook.h"
+ #include "mlx/backend/omarchy/allocator.h"
+ #include "mlx/backend/omarchy/device.h"
+ #include "mlx/backend/omarchy/encoder.h"
+@@ -257,6 +258,7 @@ void Event::wait(Stream s) {
+   }
+   event.has_waiters_.store(true, std::memory_order_seq_cst);
+   if (s.device == Device::gpu) {
++    omarchy::agx_bridge::before_vulkan_op_force("EventWait", s);
+     VkSemaphore semaphore = event.host
+         ? event.bridge_host_to_gpu(s, value())
+         : event.gpu->semaphore;
+@@ -308,6 +310,9 @@ void Event::wait(Stream s) {
+ }
+ 
+ void Event::signal(Stream s) {
++  if (s.device == Device::gpu) {
++    omarchy::agx_bridge::before_vulkan_op_force("EventSignal", s);
++  }
+   auto& event = cast<EventImpl>();
+   event.ensure_created(s);
+   const bool trace_dispatch =
+diff --git a/overlay/mlx/backend/omarchy/fused_chain.cpp b/overlay/mlx/backend/omarchy/fused_chain.cpp
+index 0e3f14e..0d54663 100644
+--- a/overlay/mlx/backend/omarchy/fused_chain.cpp
++++ b/overlay/mlx/backend/omarchy/fused_chain.cpp
+@@ -27,6 +27,7 @@
+ #include "mlx/backend/gpu/eval.h"
+ #include "mlx/fast.h"
+ #include "mlx/fast_primitives.h"
++#include "mlx/backend/omarchy/agx_bridge_hook.h"
+ #include "mlx/backend/omarchy/allocator.h"
+ #include "mlx/backend/omarchy/compute.h"
+ #include "mlx/backend/omarchy/coopmat_select.h"
+@@ -41,6 +42,9 @@
+ namespace mlx::core::omarchy {
+ 
+ bool eager_fold_enabled() {
++  if (agx_bridge::requested()) {
++    return false;
++  }
+   const char* e = omarchy::env_str("MLX_OMARCHY_FOLD");
+   return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
+ }
+@@ -17011,6 +17015,9 @@ std::unordered_map<uint64_t, std::pair<int, std::weak_ptr<const void>>>
+ constexpr size_t kMaxKeys = 64;
+ 
+ bool enabled() {
++  if (agx_bridge::requested()) {
++    return false;
++  }
+   static const bool en = [] {
+     const char* v = std::getenv("MLX_OMARCHY_IMPORT_REPLAY");
+     return v == nullptr || v[0] != '0';
+diff --git a/overlay/mlx/backend/omarchy/primitives.cpp b/overlay/mlx/backend/omarchy/primitives.cpp
+index d1e39ba..1972160 100644
+--- a/overlay/mlx/backend/omarchy/primitives.cpp
++++ b/overlay/mlx/backend/omarchy/primitives.cpp
+@@ -29,6 +29,7 @@
+ #include "mlx/backend/common/slicing.h"
+ #include "mlx/backend/gpu/slicing.h"
+ #include "mlx/backend/common/unary.h"
++#include "mlx/backend/omarchy/agx_bridge_hook.h"
+ #include "mlx/backend/omarchy/allocator.h"
+ #include "mlx/backend/omarchy/capability_sim.h"
+ #include "mlx/backend/omarchy/compute.h"
+@@ -9992,6 +9993,13 @@ void Cholesky::eval_gpu(const std::vector<array>& inputs, array& out) {
+ void Compiled::eval_gpu(
+     const std::vector<array>& inputs,
+     std::vector<array>& outputs) {
++  if (omarchy::agx_bridge::requested()) {
++    if (omarchy::agx_bridge::try_eval_compiled_swiglu(
++            tape_, inputs_, outputs_, inputs, outputs, stream())) {
++      return;
++    }
++    omarchy::agx_bridge::before_vulkan_op_force(name(), stream());
++  }
+   omarchy::eval_compiled_tape(
+       tape_, inputs_, outputs_, inputs, outputs, stream());
+ }
+@@ -27300,7 +27308,8 @@ void DynamicSlice::eval_gpu(const std::vector<array>& inputs, array& out) {
+     auto& ds_enc = omarchy::get_command_encoder(s);
+     const auto* start_buf =
+         static_cast<const omarchy::VulkanBuffer*>(start.buffer().ptr());
+-    if ((start_buf != nullptr && start_buf->completion != 0) ||
++    if ((start_buf != nullptr &&
++         omarchy::allocator().buffer_completion(start_buf) != 0) ||
+         ds_enc.capture_leaf_view(start)) {
+       ds_enc.capture_mark_dirty();
+     }
+@@ -27343,20 +27352,23 @@ void DynamicSliceUpdate::eval_gpu(
+   // producer whose submission drained — the words are readable now,
+   // so the offset computes without eval() and without synchronize().
+   bool idx_host_ready = start_indices.data_shared_ptr() != nullptr &&
++      (!start_indices.event().valid() || start_indices.event().is_signaled()) &&
+       omarchy::is_dynamic_offset_index_dtype(start_indices.dtype()) &&
+       start_indices.ndim() <= 1 && start_indices.size() >= axes_.size();
+   if (idx_host_ready) {
+     const auto* idx_buf = static_cast<const omarchy::VulkanBuffer*>(
+         start_indices.buffer().ptr());
+     if (idx_buf != nullptr) {
++      const auto idx_snap = omarchy::allocator().buffer_stamp_snapshot(idx_buf);
+       if (!idx_buf->coherent || idx_buf->device_local ||
+-          idx_buf->transfer_in_flight) {
+-        // Non-coherent, device-local, or transfer-in-flight buffers need
+-        // the synchronized host-readback path regardless of completion.
++          idx_snap.transfer_in_flight || idx_snap.agx_write_pending > 0) {
++        // Non-coherent, device-local, transfer-in-flight, or pending
++        // AGX-written buffers need the synchronized host-readback path
++        // regardless of completion.
+         idx_host_ready = false;
+-      } else if (idx_buf->completion != 0) {
++      } else if (idx_snap.completion != 0) {
+         auto& enc = omarchy::get_command_encoder(s);
+-        if (idx_buf->completion == omarchy::kPendingCompletion) {
++        if (idx_snap.completion == omarchy::kPendingCompletion) {
+           // Bound in the open batch. A host read is unsafe when a buffered
+           // node writes the buffer or when the pending use lives on another
+           // encoder (not in this batch's set). Read-only bindings (the pos
+@@ -27366,7 +27378,7 @@ void DynamicSliceUpdate::eval_gpu(
+             idx_host_ready = false;
+           }
+         } else if (
+-            idx_buf->completion >
++            idx_snap.completion >
+             enc.device().completions().drained_value()) {
+           idx_host_ready = false;
+         }
+@@ -27465,7 +27477,7 @@ void DynamicSliceUpdate::eval_gpu(
+     auto& dsu_enc = omarchy::get_command_encoder(s);
+     const auto* idx_buf2 = static_cast<const omarchy::VulkanBuffer*>(
+         start_indices.buffer().ptr());
+-    if ((idx_buf2 != nullptr && idx_buf2->completion != 0) ||
++    if (omarchy::allocator().buffer_stamp_snapshot(idx_buf2).completion != 0 ||
+         dsu_enc.capture_leaf_view(start_indices)) {
+       dsu_enc.capture_mark_dirty();
+     }
+@@ -28017,6 +28029,7 @@ void GatedDeltaUpdateVJP::eval_gpu(
+   if (!supported) {
+     auto result = fallback_(inputs);
+     settle(result);
++    omarchy::agx_bridge::synchronize_stream(stream());
+     encoder.synchronize("gated_delta_vjp_fallback");
+     for (int i = 0; i < 6; ++i) {
+       outputs.at(i).copy_shared_buffer(result.at(i));
+@@ -28287,7 +28300,7 @@ void GatedDeltaUpdate::eval_gpu(
+     fused_ready = fused_ready && beta.dtype() == bfloat16;
+   }
+   bool decode_shape = fused_ready && T == 1 &&
+-      (raw_gates_mode || g.dtype() == bfloat16);
++      (raw_gates_mode || (g.dtype() == bfloat16 && g.ndim() == 3));
+   // compute_g produces float32 gates (exp of f32), so the fused path
+   // takes g in f32 or bf16; the shader selects by flag bit2. Raw-gates
+   // mode carries no precomputed g.
+@@ -28340,6 +28353,7 @@ void GatedDeltaUpdate::eval_gpu(
+     // synchronize below submits and orders the buffer handoff (the RoPE
+     // fallback pattern).
+     settle(result);
++    omarchy::agx_bridge::synchronize_stream(stream());
+     encoder.synchronize("gated_delta_fallback");
+     outputs.at(0).copy_shared_buffer(result.at(0));
+     outputs.at(1).copy_shared_buffer(result.at(1));
+@@ -31142,6 +31156,7 @@ void CategoricalGumbelArgmax::eval_gpu(
+   if (!routed) {
+     auto result = fallback_(inputs);
+     settle(result);
++    omarchy::agx_bridge::synchronize_stream(stream());
+     encoder.synchronize("categorical_gumbel_fallback");
+     outputs.at(0).copy_shared_buffer(result.at(0));
+     return;
+@@ -31434,6 +31449,7 @@ void GreedyQuantizedArgmax::eval_gpu(
+   auto compose = [&] {
+     auto result = fallback_(inputs);
+     settle(result);
++    omarchy::agx_bridge::synchronize_stream(stream());
+     encoder.synchronize("greedy_argmax_fallback");
+     outputs.at(0).copy_shared_buffer(result.at(0));
+     outputs.at(1).copy_shared_buffer(result.at(1));
+@@ -31693,6 +31709,7 @@ void GreedyHighBits::eval_gpu(
+       groups > UINT32_MAX) {
+     auto result = fallback_(inputs);
+     settle(result);
++    omarchy::agx_bridge::synchronize_stream(stream());
+     encoder.synchronize("greedy_high_bits_fallback");
+     outputs.at(0).copy_shared_buffer(result.at(0));
+     return;
+@@ -32551,6 +32568,7 @@ void GdnConvDeltaUpdate::eval_gpu(
+   if (!supported) {
+     auto result = fallback_(inputs);
+     settle(result);
++    omarchy::agx_bridge::synchronize_stream(stream());
+     encoder.synchronize("gdn_conv_delta_fallback");
+     for (int i = 0; i < 3; ++i) {
+       outputs.at(i).copy_shared_buffer(result.at(i));
+@@ -33572,13 +33590,18 @@ void rope_trig_gate(
+     // in-flight evaluated array with no event. Draining the queue for
+     // every offset cost two host round trips per decoder layer, 48 per
+     // token (receipts/2026-09-04-rope-gate-drain.md).
++    const auto* off_buf = static_cast<const omarchy::VulkanBuffer*>(
++        offset.buffer().ptr());
+     bool host_constant = offset.status() == array::Status::available &&
+-        !offset.has_primitive();
++        !offset.has_primitive() &&
++        (off_buf == nullptr ||
++         off_buf->agx_write_pending.load(std::memory_order_acquire) == 0);
+     if (!host_constant) {
+       // Mirror the vector path below: settle schedules the offset if it
+       // is still unscheduled, and synchronize proves its bytes are final
+       // before the mapped read.
+       settle({offset});
++      omarchy::agx_bridge::synchronize_stream(stream);
+       omarchy::get_command_encoder(stream).synchronize("rope_offset_scalar");
+       // The offset may carry an async-eval event latch from the pass that
+       // dispatched it - typically THIS pass, when the model graph runs
+@@ -33597,7 +33620,10 @@ void rope_trig_gate(
+     worst_offset = std::abs(static_cast<float>(offset.item<int>()));
+   } else if (
+       offset.status() == array::Status::available && !offset.has_primitive() &&
+-      offset.dtype() == int32 && offset.flags().row_contiguous) {
++      offset.dtype() == int32 && offset.flags().row_contiguous &&
++      (offset.buffer().ptr() == nullptr ||
++       static_cast<const omarchy::VulkanBuffer*>(offset.buffer().ptr())
++               ->agx_write_pending.load(std::memory_order_acquire) == 0)) {
+     // A host-built per-batch offset (mx.array(list), as mlx_lm's
+     // patched BatchKVCache stores it) has no
+     // producer on the queue, the same proof as the scalar branch: read it
+@@ -33615,6 +33641,7 @@ void rope_trig_gate(
+     // with the same synchronize, and reduce the [B] i32 values on the
+     // host: identical result, three fewer dispatches per call.
+     settle({offset});
++    omarchy::agx_bridge::synchronize_stream(stream);
+     omarchy::get_command_encoder(stream).synchronize("rope_offset_vector");
+     const int32_t* values = offset.data<int32_t>();
+     // Reduce in int32 with wrapped abs so the int->float cast sees the
+@@ -33634,6 +33661,7 @@ void rope_trig_gate(
+     // (its epilogue skips signal+commit at nest depth > 1) - same class
+     // as the trig gate; the synchronize below orders the read.
+     settle({offset_worst});
++    omarchy::agx_bridge::synchronize_stream(stream);
+     omarchy::get_command_encoder(stream).synchronize("rope_offset_vector");
+     worst_offset = offset_worst.item<float>();
+   }
+@@ -33730,10 +33758,15 @@ void rope_trig_gate(
+       // reads below are safe without a queue drain. Only an in-flight
+       // or recycled-pointer freqs needs settle + synchronize before
+       // any host read.
++      const auto* freqs_buf = static_cast<const omarchy::VulkanBuffer*>(
++          freqs->buffer().ptr());
+       const bool bytes_final = freqs->status() == array::Status::available &&
+-          !freqs->has_primitive();
++          !freqs->has_primitive() &&
++          (freqs_buf == nullptr ||
++           freqs_buf->agx_write_pending.load(std::memory_order_acquire) == 0);
+       if (!bytes_final) {
+         settle({*freqs});
++        omarchy::agx_bridge::synchronize_stream(stream);
+         omarchy::get_command_encoder(stream).synchronize(
+             "rope_freqs_host");
+         freqs->detach_event();
+@@ -33812,6 +33845,7 @@ void rope_trig_gate(
+     } else if (!found) {
+       array freqs_min = min(abs(*freqs, stream), stream);
+       settle({freqs_min});
++      omarchy::agx_bridge::synchronize_stream(stream);
+       omarchy::get_command_encoder(stream).synchronize("rope_freqs_bound");
+       inv_freq_bound = 1.0f / freqs_min.item<float>();
+       if (memo_enabled && freqs->flags().row_contiguous && freqs->size() > 0) {
+@@ -33883,6 +33917,7 @@ void RoPE::eval_gpu(
+     // synchronize below submits and orders the buffer handoff. A nested
+     // blocking eval() here deadlocks on the skipped nested epilogue.
+     settle({result[0]});
++    omarchy::agx_bridge::synchronize_stream(stream());
+     encoder.synchronize("rope_fallback");
+     out.copy_shared_buffer(result[0]);
+     return;
+@@ -34365,6 +34400,7 @@ void IndexedAttention::eval_gpu(
+   }
+   auto result = fallback_(inputs);
+   settle(result);
++  omarchy::agx_bridge::synchronize_stream(stream());
+   encoder.synchronize("indexed_attention_fallback");
+   outputs.at(0).copy_shared_buffer(result.at(0));
+ }
+@@ -34437,6 +34473,7 @@ void IndexerScore::eval_gpu(
+   }
+   auto result = fallback_(inputs);
+   settle(result);
++  omarchy::agx_bridge::synchronize_stream(stream());
+   encoder.synchronize("indexer_score_fallback");
+   outputs.at(0).copy_shared_buffer(result.at(0));
+ }
+@@ -34495,6 +34532,7 @@ void IndexerExpand::eval_gpu(
+   }
+   auto result = fallback_(inputs);
+   settle(result);
++  omarchy::agx_bridge::synchronize_stream(stream());
+   encoder.synchronize("indexer_expand_fallback");
+   outputs.at(0).copy_shared_buffer(result.at(0));
+   outputs.at(1).copy_shared_buffer(result.at(1));
+@@ -44785,8 +44823,24 @@ void dispatch_depth_attention_apply_fold(
+ } // namespace omarchy
+ 
+ namespace distributed {
+-OMARCHY_UNSUPPORTED_MULTI(AllReduce)
+-OMARCHY_UNSUPPORTED_MULTI(AllGather)
++void AllReduce::eval_gpu(
++    const std::vector<array>& inputs,
++    std::vector<array>& outputs) {
++  if (reduce_type_ == AllReduce::Sum && omarchy::agx_bridge::requested()) {
++    group().raw_group()->all_sum(inputs[0], outputs[0], stream());
++    return;
++  }
++  omarchy::unsupported("AllReduce", outputs[0]);
++}
++void AllGather::eval_gpu(
++    const std::vector<array>& inputs,
++    std::vector<array>& outputs) {
++  if (omarchy::agx_bridge::requested()) {
++    group().raw_group()->all_gather(inputs[0], outputs[0], stream());
++    return;
++  }
++  omarchy::unsupported("AllGather", outputs[0]);
++}
+ OMARCHY_UNSUPPORTED_MULTI(Send)
+ OMARCHY_UNSUPPORTED_MULTI(Recv)
+ OMARCHY_UNSUPPORTED_MULTI(ReduceScatter)
+diff --git a/overlay/mlx/backend/omarchy/slicing.cpp b/overlay/mlx/backend/omarchy/slicing.cpp
+index bbc8eeb..d0db336 100644
+--- a/overlay/mlx/backend/omarchy/slicing.cpp
++++ b/overlay/mlx/backend/omarchy/slicing.cpp
+@@ -11,11 +11,16 @@
+ #include <cstdint>
+ #include <limits>
+ #include <numeric>
++#include <optional>
+ #include <type_traits>
+ 
++#include "mlx/primitives.h"
++#include "mlx/stream.h"
++#include "mlx/transforms.h"
+ #include "mlx/backend/omarchy/unsupported.h"
+ #include "mlx/backend/gpu/copy.h"
+ #include "mlx/backend/gpu/slicing.h"
++#include "mlx/backend/omarchy/agx_bridge_hook.h"
+ #include "mlx/backend/omarchy/allocator.h"
+ #include "mlx/backend/omarchy/encoder.h"
+ #include "mlx/backend/omarchy/slicing.h"
+@@ -180,8 +185,18 @@ int64_t compute_dynamic_offset_sync(
+   // storage, then read and validate them. This is the same host-read-behind-
+   // synchronize contract the reduce bounds checks use.
+   array live_indices = indices;
+-  live_indices.eval();
+-  encoder.synchronize();
++  if (live_indices.status() == array::Status::unscheduled) {
++    std::optional<Stream> prod_stream;
++    if (live_indices.has_primitive()) {
++      prod_stream = live_indices.primitive().stream();
++    }
++    settle({live_indices});
++    if (prod_stream && *prod_stream != s) {
++      synchronize(*prod_stream);
++    }
++  }
++  omarchy::agx_bridge::synchronize_stream(s);
++  encoder.synchronize("dynamic_slice_offset");
+   return compute_dynamic_offset_host(
+       live_indices, strides, axes, target_shape, window_shape);
+ }
+diff --git a/overlay/mlx/backend/omarchy/vulkan.h b/overlay/mlx/backend/omarchy/vulkan.h
+index 35f1574..0e5a7cb 100644
+--- a/overlay/mlx/backend/omarchy/vulkan.h
++++ b/overlay/mlx/backend/omarchy/vulkan.h
+@@ -174,6 +174,10 @@ struct DeviceTable {
+   PFN_vkWaitSemaphores WaitSemaphores{nullptr};
+   PFN_vkFlushMappedMemoryRanges FlushMappedMemoryRanges{nullptr};
+   PFN_vkInvalidateMappedMemoryRanges InvalidateMappedMemoryRanges{nullptr};
++  // Opt-in (MLX_AGX=1) external DMA-BUF / SYNC_FD interop functions.
++  PFN_vkGetMemoryFdKHR GetMemoryFdKHR{nullptr};
++  PFN_vkGetSemaphoreFdKHR GetSemaphoreFdKHR{nullptr};
++  PFN_vkImportSemaphoreFdKHR ImportSemaphoreFdKHR{nullptr};
+ };
+ 
+ // Filled by device creation. Valid for the lifetime of the runtime because

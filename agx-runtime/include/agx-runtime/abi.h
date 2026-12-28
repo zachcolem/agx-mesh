@@ -4,6 +4,12 @@
 #include <stddef.h>
 
 #define BA_MAX_BINDINGS 8
+// Bit 31 opts into two extra uniform pointers in the existing 256-byte
+// slot. Old loaders reject it. Bits 0..30 still name the actual bindings.
+#define BA_EXTENDED (UINT32_C(1) << 31)
+#define BA_EXTRA_BINDINGS (31 - BA_MAX_BINDINGS)
+#define BA_EXTRA_MASK ((BA_EXTENDED - 1) & ~((1u << BA_MAX_BINDINGS) - 1))
+#define BA_EXTRA_VA (BA_DATA_VA + 0x6000000)
 #define BA_CODE_LIMIT (1u << 20)
 #define BA_PUSH_BYTES 128
 #define BA_PROGRAM_VA (BA_TEXT_VA + 0x1000000)
@@ -17,6 +23,15 @@ struct ba_args {
     uint32_t push[BA_PUSH_BYTES / 4];
     uint32_t groups[3];
     uint32_t pad;
+};
+
+struct ba_extra {
+    uint64_t buffers[BA_EXTRA_BINDINGS]; // binding 8 through 30, indexed from 0
+};
+
+struct ba_extended_slot {
+    struct ba_args args;
+    uint64_t push_va, extra_va;
 };
 
 #if defined(BA_G15S) || defined(BA_G16)

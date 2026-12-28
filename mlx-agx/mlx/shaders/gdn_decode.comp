@@ -1,0 +1,228 @@
+// Copyright © 2026 Joshua Warren and mlx-omarchy contributors.
+// Copyright © 2026 Zachary Coleman and AGX Mesh Contributors.
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Gated Delta Net L=1 decode kernels (Dk == Dv == 128, BF16 q/k/v/y, F32 state).
+// Adapted from omarchy-mlx's MIT gated_delta_decode_coalesced.comp into a
+// 2-step <=7-binding layout for direct agx-runtime CDM dispatch:
+//   1. GDN_RAW_GATES: computes per-head (g, beta) in F32 into a compact scratch
+//      buffer gb[2 * B * Hv] matching omarchy-mlx's exact BF16 intermediate
+//      rounding and corrected-ratio log1p softplus.
+//   2. GDN_DECODE_D128: 4 subgroups x 32 lanes (zero LDS, zero barriers),
+//      grid (B * Hv, 4, 1), 32 Dv rows per WG, vec4 coalesced F32 state R/W.
+
+float bf16_load(uint16_t h) {
+    return uintBitsToFloat(uint(h) << 16);
+}
+
+uint16_t bf16_store_rne(float v) {
+    uint bits = floatBitsToUint(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    uint lsb = (bits >> 16) & 1u;
+    return uint16_t((bits + (0x7fffu + lsb)) >> 16);
+}
+
+#if defined(GDN_RAW_GATES)
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer AIn { uint16_t a_in[]; };
+layout(std430, binding = 1) readonly buffer BIn { uint16_t b_in[]; };
+#if defined(ALOG_F32)
+layout(std430, binding = 2) readonly buffer ALog { float a_log[]; };
+#else
+layout(std430, binding = 2) readonly buffer ALog { uint16_t a_log[]; };
+#endif
+layout(std430, binding = 3) readonly buffer DtBias { uint16_t dt_bias[]; };
+layout(std430, binding = 4) writeonly buffer OutGB { float gb[]; };
+
+layout(push_constant) uniform Params {
+    uint total_heads; // B * Hv
+    uint hv;          // Hv
+    uint raw_mode;    // 1 = raw gates (a_in, b_in, A_log, dt_bias), 0 = precomputed (g, beta)
+    uint pad0;
+} p;
+
+void main() {
+    uint head = gl_GlobalInvocationID.x;
+    if (head >= p.total_heads) return;
+
+    if (p.raw_mode == 0u) {
+        gb[head] = bf16_load(a_in[head]);
+        gb[p.total_heads + head] = bf16_load(b_in[head]);
+        return;
+    }
+
+    uint ph = head % p.hv;
+    float b_val = bf16_load(b_in[head]);
+    float beta = bf16_load(bf16_store_rne(1.0 / (1.0 + exp(-b_val))));
+
+    float x = bf16_load(bf16_store_rne(bf16_load(a_in[head]) + bf16_load(dt_bias[ph])));
+    float e = exp(-abs(x));
+    float u = 1.0 + e;
+    float l1p = (u == 1.0) ? e : log(u) * (e / (u - 1.0));
+    float sp_raw = max(x, 0.0) + l1p;
+
+#if defined(ALOG_F32)
+    float al = a_log[ph];
+    float sp = sp_raw;
+#else
+    float al = bf16_load(a_log[ph]);
+    float sp = bf16_load(bf16_store_rne(sp_raw));
+#endif
+    precise float g_exp = exp(al);
+    precise float g = exp(-(g_exp * sp));
+
+    gb[head] = g;
+    gb[p.total_heads + head] = beta;
+}
+
+#elif defined(GDN_DECODE_D128)
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer QBuf { uint16_t q_buf[]; };
+layout(std430, binding = 1) readonly buffer KBuf { uint16_t k_buf[]; };
+layout(std430, binding = 2) readonly buffer VBuf { uint16_t v_buf[]; };
+layout(std430, binding = 3) readonly buffer GBBuf { float gb[]; };
+#if defined(STATE_BF16)
+layout(std430, binding = 4) readonly buffer SIn { uvec2 s_in[]; };
+layout(std430, binding = 5) writeonly buffer YBuf { uint16_t y_buf[]; };
+layout(std430, binding = 6) writeonly buffer SOut { uvec2 s_out[]; };
+#else
+layout(std430, binding = 4) readonly buffer SIn { vec4 s_in[]; };
+layout(std430, binding = 5) writeonly buffer YBuf { uint16_t y_buf[]; };
+layout(std430, binding = 6) writeonly buffer SOut { vec4 s_out[]; };
+#endif
+
+layout(push_constant) uniform Params {
+    uint total_heads; // B * Hv
+    uint hv;          // Hv
+    uint hk;          // Hk (divides Hv)
+    uint rows_per_wg; // 32 (grid_y = 4)
+} p;
+
+#if defined(STATE_BF16)
+vec4 unpack4_bf16(uvec2 raw) {
+    return vec4(
+        uintBitsToFloat(raw.x << 16),
+        uintBitsToFloat(raw.x & 0xffff0000u),
+        uintBitsToFloat(raw.y << 16),
+        uintBitsToFloat(raw.y & 0xffff0000u));
+}
+
+uvec2 pack4_bf16_rne(vec4 v) {
+    uint h0 = uint(bf16_store_rne(v.x));
+    uint h1 = uint(bf16_store_rne(v.y));
+    uint h2 = uint(bf16_store_rne(v.z));
+    uint h3 = uint(bf16_store_rne(v.w));
+    return uvec2(h0 | (h1 << 16), h2 | (h3 << 16));
+}
+#endif
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    if (head >= p.total_heads) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint sg = tid >> 5; // 0..3
+
+    uint b_idx = head / p.hv;
+    uint ph = head - b_idx * p.hv;
+    uint khead = b_idx * p.hk + (ph / (p.hv / p.hk));
+
+    float g = gb[head];
+    float beta = gb[p.total_heads + head];
+
+    // Each lane owns 4 consecutive Dk elements (4*lane .. 4*lane+3).
+    uint qk_base = khead * 128u + lane * 4u;
+    vec4 sq = vec4(
+        bf16_load(q_buf[qk_base + 0u]),
+        bf16_load(q_buf[qk_base + 1u]),
+        bf16_load(q_buf[qk_base + 2u]),
+        bf16_load(q_buf[qk_base + 3u]));
+    vec4 sk = vec4(
+        bf16_load(k_buf[qk_base + 0u]),
+        bf16_load(k_buf[qk_base + 1u]),
+        bf16_load(k_buf[qk_base + 2u]),
+        bf16_load(k_buf[qk_base + 3u]));
+    vec4 skg = sk * g;
+
+    uint v_base = head * 128u;
+    uint s_head_q = head * 4096u; // 128 * 128 / 4 vec4/uvec2s per head
+    uint r_start = gl_WorkGroupID.y * p.rows_per_wg;
+    uint r_end = min(r_start + p.rows_per_wg, 128u);
+
+    uint r = r_start + sg;
+    for (; r + 4u < r_end; r += 8u) {
+        uint r0 = r;
+        uint r1 = r + 4u;
+        uint s_idx0 = s_head_q + r0 * 32u + lane;
+        uint s_idx1 = s_head_q + r1 * 32u + lane;
+#if defined(STATE_BF16)
+        vec4 w0 = unpack4_bf16(s_in[s_idx0]);
+        vec4 w1 = unpack4_bf16(s_in[s_idx1]);
+#else
+        vec4 w0 = s_in[s_idx0];
+        vec4 w1 = s_in[s_idx1];
+#endif
+        float vr0 = bf16_load(v_buf[v_base + r0]);
+        float vr1 = bf16_load(v_buf[v_base + r1]);
+
+        float kv0 = subgroupAdd(fma(w0.x, skg.x, fma(w0.y, skg.y, fma(w0.z, skg.z, w0.w * skg.w))));
+        float kv1 = subgroupAdd(fma(w1.x, skg.x, fma(w1.y, skg.y, fma(w1.z, skg.z, w1.w * skg.w))));
+        float d0 = (vr0 - kv0) * beta;
+        float d1 = (vr1 - kv1) * beta;
+
+        precise vec4 dk0 = d0 * sk;
+        precise vec4 dk1 = d1 * sk;
+        vec4 nw0 = fma(w0, vec4(g), dk0);
+        vec4 nw1 = fma(w1, vec4(g), dk1);
+#if defined(STATE_BF16)
+        s_out[s_idx0] = pack4_bf16_rne(nw0);
+        s_out[s_idx1] = pack4_bf16_rne(nw1);
+#else
+        s_out[s_idx0] = nw0;
+        s_out[s_idx1] = nw1;
+#endif
+        float o0 = subgroupAdd(fma(nw0.x, sq.x, fma(nw0.y, sq.y, fma(nw0.z, sq.z, nw0.w * sq.w))));
+        float o1 = subgroupAdd(fma(nw1.x, sq.x, fma(nw1.y, sq.y, fma(nw1.z, sq.z, nw1.w * sq.w))));
+        if (lane == 0u) {
+            y_buf[v_base + r0] = bf16_store_rne(o0);
+            y_buf[v_base + r1] = bf16_store_rne(o1);
+        }
+    }
+    if (r < r_end) {
+        uint s_idx = s_head_q + r * 32u + lane;
+#if defined(STATE_BF16)
+        vec4 w = unpack4_bf16(s_in[s_idx]);
+#else
+        vec4 w = s_in[s_idx];
+#endif
+        float kv_part = fma(w.x, skg.x, fma(w.y, skg.y, fma(w.z, skg.z, w.w * skg.w)));
+        float kv = subgroupAdd(kv_part);
+        float vr = bf16_load(v_buf[v_base + r]);
+        float d = (vr - kv) * beta;
+
+        precise vec4 dk = d * sk;
+        vec4 nw = fma(w, vec4(g), dk);
+#if defined(STATE_BF16)
+        s_out[s_idx] = pack4_bf16_rne(nw);
+#else
+        s_out[s_idx] = nw;
+#endif
+        float o_part = fma(nw.x, sq.x, fma(nw.y, sq.y, fma(nw.z, sq.z, nw.w * sq.w)));
+        float o = subgroupAdd(o_part);
+        if (lane == 0u) {
+            y_buf[v_base + r] = bf16_store_rne(o);
+        }
+    }
+}
+
+#endif

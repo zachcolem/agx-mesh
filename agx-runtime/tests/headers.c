@@ -9,6 +9,9 @@
 #endif
 
 CHECK(sizeof(struct ba_args) == 208, "argument layout");
+CHECK(offsetof(struct ba_extended_slot, push_va) == 208, "extension follows legacy arguments");
+CHECK(sizeof(struct ba_extended_slot) <= 256, "argument slot overflow");
+CHECK(BA_EXTRA_VA + 65536 * sizeof(struct ba_extra) <= BA_SCRATCH_VA, "binding arena overflow");
 CHECK(BA_PROGRAM_VA > BA_TEXT_VA, "program VA");
 #ifdef BA_G16
 CHECK(BA_MAGIC == 0x1600ab01u, "g16s magic");

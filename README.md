@@ -1,5 +1,7 @@
 # agx-mesh
 
+**Experimental MLX snapshot.** Start with the [MLX source and build notes](mlx-agx/README.md). Use [main](https://github.com/zachcolem/agx-mesh) for the current llama.cpp backend and launcher.
+
 ![MacBooks joined by a Thunderbolt cable, each showing its share of one calculation](docs/images/macs.png)
 
 **agx-mesh** is an experimental project that allows distributed inference to run across 2+ Macs running Linux. It uses a custom GPU backend and a Thunderbolt driver that skips the TCP networking stack.
@@ -28,32 +30,41 @@ These live in three repositories:
 | --- | --- | --- |
 | `agx-mesh` | This repository. The GPU backend, plus everything that builds, launches and checks it | |
 | ↳ [`ggml-agx/`](ggml-agx) | llama.cpp GPU backend and its kernels | **Yes** |
+| ↳ [`mlx-agx/`](mlx-agx) | Experimental MLX backend for Linux on M1 Pro, on a separate branch | **Yes** |
 | ↳ [`agx-runtime/`](agx-runtime) | Sends work to the GPU | **Yes** |
 | [`llama.cpp`](https://github.com/zachcolem/llama.cpp) | Fork that splits layers and batches its network requests. See `AGX-MESH.md` in the fork | No |
 | [`boltlink`](https://github.com/zachcolem/boltlink) | Thunderbolt driver, library and benchmarks | No |
 
 Supporting a new chip takes one pull request to this repository. Start with [the chip list](agx-runtime/chips.def).
 
-`agx-runtime` does not depend on llama.cpp, so it could also support an MLX backend later.
-
 The work builds on llama.cpp and ggml, Mesa, and the Aurora DRM driver. It does not use macOS, Metal or Apple's RDMA.
+
+## MLX on one M1 Pro
+
+The [experimental MLX backend](mlx-agx) runs on Linux. On one 32 GB M1 Pro, Qwen3-4B decoded **18.1% faster** than the Omarchy v0.7.58 release library across five cases. Both used the same patched `mlx-lm`. The standard llama.cpp build stays unchanged.
+
+| 4-bit model | Baseline | Median decode gain | Median time saved to first token | Same next token with identical history |
+| --- | --- | ---: | ---: | ---: |
+| Qwen3-4B | Release MLX | **18.1%** | **5.7%** | 506/512 |
+| Qwen3.6-35B-A3B | Same build with AGX disabled | 2.8% | 3.8% | 494/512 |
+
+Complete replies can differ. The 35B model missed the speed target and had nine disagreements beyond near ties. [Timings, accuracy and limitations](https://github.com/zachcolem/agx-mesh/blob/main/docs/MLX.md).
 
 ## Chip support
 
-Run `./mesh.py capabilities` to list the chips or `./mesh.py capabilities --chip t6040`
-to see the M4 Pro's defaults and [test evidence](docs/CHIPS.md). GPU-direct
-requires agreement from every Mac in the group.
+| Apple chip | Shader pack | llama.cpp on Linux | GPU-direct over Thunderbolt | Experimental MLX |
+| --- | --- | --- | --- | --- |
+| M1 Pro | `g13s` | [Model tested](docs/CHIPS.md#m1-pro-pair) | Automatic when all ranks agree | Tested on one Mac |
+| M4 Pro | `g16s` | [Model tested with M1 Pros](docs/CHIPS.md#mixed-model-run) | [Experimental, opt-in](docs/CHIPS.md#experimental-m4-direct) | Untested |
+| M1, M1 Max, M2 | `g13s` | Untested, opt-in | Off | Untested |
+| M2 Pro, M2 Max | `g14x` | Untested, opt-in | Off | Untested |
+| [M3 Pro](docs/CHIPS.md#m3-pro) | `g15s` | Untested, opt-in | Off | Untested |
+| M4, M4 Max | `g16s` | Untested, opt-in | Off | Untested |
+| M1 Ultra, M2 Ultra, M3, M3 Max, M3 Ultra, M5, M6 | — | Unsupported | — | — |
 
-| Chip | Status |
-| --- | --- |
-| M1 Pro | Tested extensively. |
-| M1, M1 Max, M2, M2 Pro, M2 Max | Testing required. Refused unless you set `AGX_ALLOW_UNVALIDATED=1` |
-| M3 Pro | **Never run on hardware.** Opt-in [`g15s` build](docs/CHIPS.md#m3-pro) for testing only. |
-| M4 Pro | Experimental (`g16s`). |
-| M4, M4 Max | Never run (`g16s`). Refused unless you set `AGX_ALLOW_UNVALIDATED=1` |
-| M1 Ultra, M2 Ultra, base M3, M3 Max, M3 Ultra, M5, M6 | Unsupported for now |
+For untested llama.cpp targets, set `AGX_ALLOW_UNVALIDATED=1` to run the startup checks. Compare model output with a CPU reference before relying on it. Sharing a shader pack does not establish hardware support.
 
-On never-run chips, startup runs a check against CPU references before opening. That still does not replace checking real model output against a CPU run before relying on it.
+Run `./mesh.py capabilities` to list the chips or `./mesh.py capabilities --chip t6040` to inspect the M4 Pro. If any rank uses host staging, the whole group uses it. [Chip policies and test evidence](docs/CHIPS.md).
 
 ### Help test your Mac
 

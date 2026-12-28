@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// MLX 4-bit affine quantized matmul (group_size = 64, transpose = true).
+//   weights: uvec2[N, K/16] (packed uint32[N, K/8], 8 LE 4-bit unsigned nibbles/word)
+//   scales:  T[N, K/64], row-major
+//   biases:  T[N, K/64], row-major
+//   x:       T[M, K], row-major
+//   y:       T[M, N], row-major
+//
+// Compile-time geometry:
+//   ROWS = 4 (default, local_size_x = 64 -> 2 subgroups x 4 rows = 8 rows/WG)
+//   ROWS = 8 (local_size_x = 32 -> 1 subgroup x 8 rows = 8 rows/WG)
+//
+// Each lane processes one uvec2 = 16 consecutive weights (8 bytes) per row per
+// iteration, so a 4-lane quad covers one complete 64-weight group (4 x 16 = 64)
+// and a 32-lane subgroup advances K by 512 elements per loop.
+//
+// Nibble decode uses the binary16 1024-mantissa-spacing trick (zero u16_to_f):
+//   (v & 0x000f000f) | 0x64006400 == half2(1024.0 + n0, 1024.0 + n2).
+// Under HOIST_1024 (BF16), -1024.0 folds algebraically into the bias term
+// (bi - 1024.0 * sc) * sum(x) for zero extra instructions.
+// FP16 output uses hardware round-to-nearest-even float16_t(v) (never packHalf2x16).
+#ifndef ROWS
+#define ROWS 4
+#endif
+
+#if ROWS == 8
+layout(local_size_x = 32) in;
+#define SUBGROUPS_PER_WG 1u
+#else
+layout(local_size_x = 64) in;
+#define SUBGROUPS_PER_WG 2u
+#endif
+
+layout(std430, binding = 0) readonly buffer Weights { uvec2 w[]; };
+#if defined(DTYPE_F32)
+layout(std430, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+layout(std430, binding = 3) readonly buffer Scale { float scale[]; };
+layout(std430, binding = 4) readonly buffer Bias { float bias[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 1) readonly buffer Input { uvec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { uint16_t y[]; };
+layout(std430, binding = 3) readonly buffer Scale { uint16_t scale[]; };
+layout(std430, binding = 4) readonly buffer Bias { uint16_t bias[]; };
+#else
+layout(std430, binding = 1) readonly buffer Input { uvec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Output { float16_t y[]; };
+layout(std430, binding = 3) readonly buffer Scale { uint16_t scale[]; };
+layout(std430, binding = 4) readonly buffer Bias { uint16_t bias[]; };
+#endif
+#if defined(GATHER_QMM)
+layout(std430, binding = 5) readonly buffer LhsIdx { uint lhs_idx[]; };
+layout(std430, binding = 6) readonly buffer RhsIdx { uint rhs_idx[]; };
+#endif
+
+layout(push_constant) uniform Shape {
+    uint k;
+    uint n;
+    uint m;
+    uint flags; // GATHER_QMM: bit 0 = lhs_idx broadcast scalar (use lhs_idx[0])
+} p;
+
+vec4 decode_nibbles(uint v) {
+#if defined(HOIST_1024)
+    vec2 a = unpackHalf2x16((v & 0x000f000fu) | 0x64006400u);
+    vec2 b = unpackHalf2x16(((v >> 8) & 0x000f000fu) | 0x64006400u);
+    return vec4(a.x, b.x, a.y, b.y);
+#else
+    uint p0 = (v & 0x000f000fu) | 0x64006400u;
+    uint p1 = ((v >> 8) & 0x000f000fu) | 0x64006400u;
+    f16vec4 h = f16vec4(
+        uint16BitsToFloat16(uint16_t(p0)),
+        uint16BitsToFloat16(uint16_t(p1)),
+        uint16BitsToFloat16(uint16_t(p0 >> 16)),
+        uint16BitsToFloat16(uint16_t(p1 >> 16))) - float16_t(1024.0);
+    return vec4(h);
+#endif
+}
+
+#if defined(DTYPE_BF16)
+float bf16_to_f32(uint h) {
+    return uintBitsToFloat(h << 16);
+}
+
+uint16_t f32_to_bf16_rne(float v) {
+    uint bits = floatBitsToUint(v);
+    uint abs_bits = bits & 0x7fffffffu;
+    if (abs_bits > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    uint lsb = (bits >> 16) & 1u;
+    uint rounded = bits + (0x7fffu + lsb);
+    return uint16_t(rounded >> 16);
+}
+#endif
+
+void main() {
+    uint row_m = gl_WorkGroupID.y;
+    if (row_m >= p.m) return;
+
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint sg = gl_LocalInvocationID.x >> 5;
+#if defined(GATHER_QMM) && defined(HALF_K256)
+    // 2 x 16-lane half-subgroups per 32-lane SIMD: 100% lane utilization for K<=256
+    // (2-Mac TP2 MoE down_proj where K=256 => pairs=16). Each half covers ROWS=4 rows.
+    uint half_id = lane >> 4;
+    uint k_lane = lane & 15u;
+    uint first = ((gl_WorkGroupID.x * SUBGROUPS_PER_WG + sg) * 2u + half_id) * uint(ROWS);
+    uint k_stride = 16u;
+#else
+    uint k_lane = lane;
+    uint first = (gl_WorkGroupID.x * SUBGROUPS_PER_WG + sg) * uint(ROWS);
+    uint k_stride = 32u;
+#endif
+    uint pairs = p.k >> 4;   // K / 16 (uvec2 count per row)
+    uint groups = p.k >> 6;  // K / 64 (scale/bias count per row)
+    uint n_last = p.n - 1u;
+
+#if defined(GATHER_QMM)
+    uint batch = gl_WorkGroupID.z;
+    uint x_batch = ((p.flags & 1u) != 0u) ? lhs_idx[0] : lhs_idx[batch];
+    uint w_batch = rhs_idx[batch];
+    uint w_expert_off = w_batch * p.n * pairs;
+    uint sb_expert_off = w_batch * p.n * groups;
+    uint x_row_global = x_batch * p.m + row_m;
+    uint out_row_global = batch * p.m + row_m;
+#else
+    uint w_expert_off = 0u;
+    uint sb_expert_off = 0u;
+    uint x_row_global = row_m;
+    uint out_row_global = row_m;
+#endif
+
+    uint sb_base0 = sb_expert_off + min(first + (lane & 3u), n_last) * groups;
+#if ROWS == 8
+    uint sb_base1 = sb_expert_off + min(first + 4u + (lane & 3u), n_last) * groups;
+#endif
+
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) acc[r] = 0.0;
+
+#if defined(DTYPE_F32)
+    uint x_base = x_row_global * (p.k >> 2);
+#else
+    uint x_base = x_row_global * (p.k >> 3);
+#endif
+
+    [[dont_unroll]] for (uint j = k_lane; j < pairs; j += k_stride) {
+        uint g = j >> 2;
+        // Issue ALL loads up front before any arithmetic (L < W).
+#if defined(DTYPE_F32)
+        float s0 = scale[sb_base0 + g];
+        float b0 = bias[sb_base0 + g];
+#if ROWS == 8
+        float s1 = scale[sb_base1 + g];
+        float b1 = bias[sb_base1 + g];
+#endif
+#else
+        uint hdr0 = pack32(u16vec2(scale[sb_base0 + g], bias[sb_base0 + g]));
+#if ROWS == 8
+        uint hdr1 = pack32(u16vec2(scale[sb_base1 + g], bias[sb_base1 + g]));
+#endif
+#endif
+
+        uvec2 q[ROWS];
+        [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) {
+            q[r] = w[w_expert_off + min(first + r, n_last) * pairs + j];
+        }
+
+#if defined(DTYPE_F32)
+        uint xi = x_base + (j << 2);
+        vec4 a0 = x[xi + 0u];
+        vec4 b0v = x[xi + 1u];
+        vec4 a1 = x[xi + 2u];
+        vec4 b1v = x[xi + 3u];
+#else
+        uint xi = x_base + (j << 1);
+        uvec4 xv0 = x[xi + 0u];
+        uvec4 xv1 = x[xi + 1u];
+#endif
+
+        // Phase A: unpack first 8 activations (keeps live x registers halved).
+#if defined(DTYPE_F32)
+        vec4 lo = vec4(a0.xz, b0v.xz);
+        vec4 hi = vec4(a0.yw, b0v.yw);
+#elif defined(DTYPE_BF16)
+        vec4 lo = vec4(
+            uintBitsToFloat(xv0.x << 16),
+            uintBitsToFloat(xv0.y << 16),
+            uintBitsToFloat(xv0.z << 16),
+            uintBitsToFloat(xv0.w << 16));
+        vec4 hi = vec4(
+            uintBitsToFloat(xv0.x & 0xffff0000u),
+            uintBitsToFloat(xv0.y & 0xffff0000u),
+            uintBitsToFloat(xv0.z & 0xffff0000u),
+            uintBitsToFloat(xv0.w & 0xffff0000u));
+#else
+        vec2 p0 = unpackHalf2x16(xv0.x);
+        vec2 p1 = unpackHalf2x16(xv0.y);
+        vec2 p2 = unpackHalf2x16(xv0.z);
+        vec2 p3 = unpackHalf2x16(xv0.w);
+        vec4 lo = vec4(p0.x, p1.x, p2.x, p3.x);
+        vec4 hi = vec4(p0.y, p1.y, p2.y, p3.y);
+#endif
+        float sx = dot(lo + hi, vec4(1.0));
+        float dpart[ROWS];
+        [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) {
+            dpart[r] = dot(lo, decode_nibbles(q[r].x)) + dot(hi, decode_nibbles(q[r].x >> 4));
+        }
+
+        // Phase B: unpack second 8 activations and fold scale/bias once per row.
+#if defined(DTYPE_F32)
+        lo = vec4(a1.xz, b1v.xz);
+        hi = vec4(a1.yw, b1v.yw);
+#elif defined(DTYPE_BF16)
+        lo = vec4(
+            uintBitsToFloat(xv1.x << 16),
+            uintBitsToFloat(xv1.y << 16),
+            uintBitsToFloat(xv1.z << 16),
+            uintBitsToFloat(xv1.w << 16));
+        hi = vec4(
+            uintBitsToFloat(xv1.x & 0xffff0000u),
+            uintBitsToFloat(xv1.y & 0xffff0000u),
+            uintBitsToFloat(xv1.z & 0xffff0000u),
+            uintBitsToFloat(xv1.w & 0xffff0000u));
+#else
+        vec2 p4 = unpackHalf2x16(xv1.x);
+        vec2 p5 = unpackHalf2x16(xv1.y);
+        vec2 p6 = unpackHalf2x16(xv1.z);
+        vec2 p7 = unpackHalf2x16(xv1.w);
+        lo = vec4(p4.x, p5.x, p6.x, p7.x);
+        hi = vec4(p4.y, p5.y, p6.y, p7.y);
+#endif
+        sx += dot(lo + hi, vec4(1.0));
+
+        [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) {
+#if defined(DTYPE_F32)
+#if ROWS == 8
+            float sc = (r < 4u) ? subgroupQuadBroadcast(s0, r) : subgroupQuadBroadcast(s1, r - 4u);
+            float bi = (r < 4u) ? subgroupQuadBroadcast(b0, r) : subgroupQuadBroadcast(b1, r - 4u);
+#else
+            float sc = subgroupQuadBroadcast(s0, r);
+            float bi = subgroupQuadBroadcast(b0, r);
+#endif
+#elif defined(DTYPE_BF16)
+#if ROWS == 8
+            uint h = (r < 4u) ? subgroupQuadBroadcast(hdr0, r) : subgroupQuadBroadcast(hdr1, r - 4u);
+#else
+            uint h = subgroupQuadBroadcast(hdr0, r);
+#endif
+            float sc = bf16_to_f32(h & 0xffffu);
+            float bi = bf16_to_f32(h >> 16);
+#else
+#if ROWS == 8
+            uint h = (r < 4u) ? subgroupQuadBroadcast(hdr0, r) : subgroupQuadBroadcast(hdr1, r - 4u);
+#else
+            uint h = subgroupQuadBroadcast(hdr0, r);
+#endif
+            vec2 db = unpackHalf2x16(h);
+            float sc = db.x;
+            float bi = db.y;
+#endif
+            float dot16 = dpart[r] + dot(lo, decode_nibbles(q[r].y)) + dot(hi, decode_nibbles(q[r].y >> 4));
+#if defined(HOIST_1024)
+            float bi_eff = fma(-1024.0, sc, bi);
+            acc[r] = fma(sc, dot16, fma(bi_eff, sx, acc[r]));
+#else
+            acc[r] = fma(sc, dot16, fma(bi, sx, acc[r]));
+#endif
+        }
+    }
+
+    uint out_base = out_row_global * p.n + first;
+    [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) {
+#if defined(GATHER_QMM) && defined(HALF_K256)
+        float v = acc[r];
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        if (k_lane == r && first + k_lane < p.n) {
+#if defined(DTYPE_F32)
+            y[out_base + k_lane] = v;
+#elif defined(DTYPE_BF16)
+            y[out_base + k_lane] = f32_to_bf16_rne(v);
+#else
+            y[out_base + k_lane] = float16_t(v);
+#endif
+        }
+#else
+        float v = subgroupAdd(acc[r]);
+        if (lane == r && first + lane < p.n) {
+#if defined(DTYPE_F32)
+            y[out_base + lane] = v;
+#elif defined(DTYPE_BF16)
+            y[out_base + lane] = f32_to_bf16_rne(v);
+#else
+            y[out_base + lane] = float16_t(v);
+#endif
+        }
+#endif
+    }
+}

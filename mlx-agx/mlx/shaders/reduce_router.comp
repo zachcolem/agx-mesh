@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Generic reduction & router ops for whole-layer MoE / attention residency:
+//   - REDUCE_SUM_ROW:  [outer, reduce_len] -> [outer] (1 subgroup/row, F32 acc)
+//   - REDUCE_SUM_AXIS: [outer, reduce_len, inner] -> [outer, inner] (F32 acc)
+//   - SOFTMAX:         last-axis precise F32 softmax (1 WG=128 per row)
+//   - ARGPARTITION:    last-axis ascending bitonic sort (N <= 512) -> uint32 idx
+//                      (satisfies MLX ArgPartition for every kth + ArgSort)
+//   - GATHER_AXIS:     last-axis take_along_axis (uint32 or int32 indices)
+//   - CONV_DW1D:       depthwise 1D conv (B=1, L_out=1, K<=8, stride=1, pad=0, groups=C)
+//
+// FP16 outputs always use hardware RNE float16_t(v) (never packHalf2x16).
+
+#if defined(DTYPE_BF16)
+float load_val(uint16_t h) { return uintBitsToFloat(uint(h) << 16); }
+uint16_t store_bf16_rne(float v) {
+    uint bits = floatBitsToUint(v);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    uint lsb = (bits >> 16) & 1u;
+    return uint16_t((bits + (0x7fffu + lsb)) >> 16);
+}
+#endif
+
+#if defined(REDUCE_SUM_ROW)
+
+layout(local_size_x = 32) in;
+#if defined(DTYPE_F32)
+layout(std430, binding = 0) readonly buffer InX { float x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float y[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 0) readonly buffer InX { uint16_t x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { uint16_t y[]; };
+#else
+layout(std430, binding = 0) readonly buffer InX { float16_t x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float16_t y[]; };
+#endif
+
+layout(push_constant) uniform Params {
+    uint outer;
+    uint reduce_len;
+    uint pad0;
+    uint pad1;
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.outer) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint base = row * p.reduce_len;
+    float acc = 0.0;
+    for (uint i = lane; i < p.reduce_len; i += 32u) {
+#if defined(DTYPE_F32)
+        acc += x[base + i];
+#elif defined(DTYPE_BF16)
+        acc += load_val(x[base + i]);
+#else
+        acc += float(x[base + i]);
+#endif
+    }
+    float total = subgroupAdd(acc);
+    if (lane == 0u) {
+#if defined(DTYPE_F32)
+        y[row] = total;
+#elif defined(DTYPE_BF16)
+        y[row] = store_bf16_rne(total);
+#else
+        y[row] = float16_t(total);
+#endif
+    }
+}
+
+#elif defined(REDUCE_SUM_AXIS)
+
+layout(local_size_x = 64) in;
+#if defined(DTYPE_F32)
+layout(std430, binding = 0) readonly buffer InX { float x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float y[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 0) readonly buffer InX { uint16_t x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { uint16_t y[]; };
+#else
+layout(std430, binding = 0) readonly buffer InX { float16_t x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float16_t y[]; };
+#endif
+
+layout(push_constant) uniform Params {
+    uint outer;
+    uint reduce_len;
+    uint inner;
+    uint pad0;
+} p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = p.outer * p.inner;
+    if (idx >= total) return;
+    uint o = idx / p.inner;
+    uint c = idx - o * p.inner;
+    uint base = o * p.reduce_len * p.inner + c;
+    float acc = 0.0;
+    for (uint r = 0u; r < p.reduce_len; ++r) {
+#if defined(DTYPE_F32)
+        acc += x[base + r * p.inner];
+#elif defined(DTYPE_BF16)
+        acc += load_val(x[base + r * p.inner]);
+#else
+        acc += float(x[base + r * p.inner]);
+#endif
+    }
+#if defined(DTYPE_F32)
+    y[idx] = acc;
+#elif defined(DTYPE_BF16)
+    y[idx] = store_bf16_rne(acc);
+#else
+    y[idx] = float16_t(acc);
+#endif
+}
+
+#elif defined(SOFTMAX)
+
+layout(local_size_x = 128) in;
+#if defined(DTYPE_F32)
+layout(std430, binding = 0) readonly buffer InX { float x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float y[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 0) readonly buffer InX { uint16_t x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { uint16_t y[]; };
+#else
+layout(std430, binding = 0) readonly buffer InX { float16_t x[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float16_t y[]; };
+#endif
+
+layout(push_constant) uniform Params {
+    uint outer;
+    uint dim;
+    uint pad0;
+    uint pad1;
+} p;
+
+shared float sg_max[4];
+shared float sg_sum[4];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.outer) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    uint base = row * p.dim;
+
+    float local_max = uintBitsToFloat(0xff800000u); // -inf
+    for (uint i = tid; i < p.dim; i += 128u) {
+#if defined(DTYPE_F32)
+        float v = x[base + i];
+#elif defined(DTYPE_BF16)
+        float v = load_val(x[base + i]);
+#else
+        float v = float(x[base + i]);
+#endif
+        local_max = max(local_max, v);
+    }
+    float sg_m = subgroupMax(local_max);
+    if (lane == 0u) sg_max[sg] = sg_m;
+    barrier();
+    float row_max = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+
+    float local_sum = 0.0;
+    for (uint i = tid; i < p.dim; i += 128u) {
+#if defined(DTYPE_F32)
+        float v = x[base + i];
+#elif defined(DTYPE_BF16)
+        float v = load_val(x[base + i]);
+#else
+        float v = float(x[base + i]);
+#endif
+        local_sum += exp(v - row_max);
+    }
+    float sg_s = subgroupAdd(local_sum);
+    if (lane == 0u) sg_sum[sg] = sg_s;
+    barrier();
+    float inv_sum = 1.0 / (sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3]);
+
+    for (uint i = tid; i < p.dim; i += 128u) {
+#if defined(DTYPE_F32)
+        float v = exp(x[base + i] - row_max) * inv_sum;
+        y[base + i] = v;
+#elif defined(DTYPE_BF16)
+        float v = exp(load_val(x[base + i]) - row_max) * inv_sum;
+        y[base + i] = store_bf16_rne(v);
+#else
+        float v = exp(float(x[base + i]) - row_max) * inv_sum;
+        y[base + i] = float16_t(v);
+#endif
+    }
+}
+
+#elif defined(ARGPARTITION)
+
+// Ascending bitonic sort of (val, idx) in shared memory for dim <= 512.
+// A full ascending sort satisfies MLX ArgPartition(kth) for every kth with
+// deterministic ascending tie-breaking by index.
+layout(local_size_x = 256) in;
+#if defined(DTYPE_F32)
+layout(std430, binding = 0) readonly buffer InX { float x[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 0) readonly buffer InX { uint16_t x[]; };
+#else
+layout(std430, binding = 0) readonly buffer InX { float16_t x[]; };
+#endif
+layout(std430, binding = 1) writeonly buffer OutIdx { uint out_idx[]; };
+
+layout(push_constant) uniform Params {
+    uint outer;
+    uint dim;
+    uint pow2; // power of 2 >= dim, <= 512
+    uint pad0;
+} p;
+
+shared float s_val[512];
+shared uint s_idx[512];
+
+bool pair_less(float va, uint ia, float vb, uint ib) {
+    bool na = isnan(va);
+    bool nb = isnan(vb);
+    if (na != nb) return !na; // NaN sorts strictly after +inf (matching MLX)
+    if (na && nb) return ia < ib;
+    return (va < vb) || (va == vb && ia < ib);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.outer) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * p.dim;
+
+    for (uint i = tid; i < p.pow2; i += 256u) {
+        if (i < p.dim) {
+#if defined(DTYPE_F32)
+            float v = x[base + i];
+#elif defined(DTYPE_BF16)
+            float v = load_val(x[base + i]);
+#else
+            float v = float(x[base + i]);
+#endif
+            s_val[i] = v;
+            s_idx[i] = i;
+        } else {
+            s_val[i] = uintBitsToFloat(0x7fc00000u); // NaN padding sorts past all real values
+            s_idx[i] = 0xffffffffu;
+        }
+    }
+    barrier();
+
+    for (uint k = 2u; k <= p.pow2; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = tid; i < p.pow2; i += 256u) {
+                uint ixj = i ^ j;
+                if (ixj > i) {
+                    bool asc = ((i & k) == 0u);
+                    float va = s_val[i];
+                    uint ia = s_idx[i];
+                    float vb = s_val[ixj];
+                    uint ib = s_idx[ixj];
+                    bool lt = pair_less(va, ia, vb, ib);
+                    if ((asc && !lt) || (!asc && lt)) {
+                        s_val[i] = vb;
+                        s_idx[i] = ib;
+                        s_val[ixj] = va;
+                        s_idx[ixj] = ia;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    for (uint i = tid; i < p.dim; i += 256u) {
+        out_idx[base + i] = s_idx[i];
+    }
+}
+
+#elif defined(GATHER_AXIS)
+
+layout(local_size_x = 64) in;
+#if defined(DTYPE_F32)
+layout(std430, binding = 0) readonly buffer InX { float x[]; };
+layout(std430, binding = 2) writeonly buffer OutY { float y[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 0) readonly buffer InX { uint16_t x[]; };
+layout(std430, binding = 2) writeonly buffer OutY { uint16_t y[]; };
+#else
+layout(std430, binding = 0) readonly buffer InX { float16_t x[]; };
+layout(std430, binding = 2) writeonly buffer OutY { float16_t y[]; };
+#endif
+layout(std430, binding = 1) readonly buffer Idx { uint idx_buf[]; };
+
+layout(push_constant) uniform Params {
+    uint outer;
+    uint in_cols;
+    uint out_cols;
+    uint idx_signed; // 1 if int32 (normalize negative), 0 if uint32
+} p;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = p.outer * p.out_cols;
+    if (gid >= total) return;
+    uint r = gid / p.out_cols;
+    uint raw = idx_buf[gid];
+    uint col = raw;
+    if (p.idx_signed != 0u) {
+        int s = int(raw);
+        if (s < 0) s += int(p.in_cols);
+        col = (s >= 0) ? uint(s) : p.in_cols;
+    }
+    if (col < p.in_cols) {
+        y[gid] = x[r * p.in_cols + col];
+    } else {
+#if defined(DTYPE_F32)
+        y[gid] = 0.0;
+#elif defined(DTYPE_BF16)
+        y[gid] = uint16_t(0u);
+#else
+        y[gid] = float16_t(0.0);
+#endif
+    }
+}
+
+#elif defined(CONV_DW1D)
+
+// Depthwise 1D convolution (stride=1, dilation=1, padding=0, groups=C):
+//   x: [T_in, C], w: [C, K] (MLX layout [out_channels, kernel_w, 1]),
+//   out: [T_out, C] where T_out = T_in - K + 1.
+layout(local_size_x = 64) in;
+#if defined(DTYPE_F32)
+layout(std430, binding = 0) readonly buffer InX { float x[]; };
+layout(std430, binding = 1) readonly buffer InW { float w[]; };
+layout(std430, binding = 2) writeonly buffer OutY { float y[]; };
+#elif defined(DTYPE_BF16)
+layout(std430, binding = 0) readonly buffer InX { uint16_t x[]; };
+layout(std430, binding = 1) readonly buffer InW { uint16_t w[]; };
+layout(std430, binding = 2) writeonly buffer OutY { uint16_t y[]; };
+#else
+layout(std430, binding = 0) readonly buffer InX { float16_t x[]; };
+layout(std430, binding = 1) readonly buffer InW { float16_t w[]; };
+layout(std430, binding = 2) writeonly buffer OutY { float16_t y[]; };
+#endif
+
+layout(push_constant) uniform Params {
+    uint channels;
+    uint k_size;
+    uint t_out;
+    uint pad0;
+} p;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = p.t_out * p.channels;
+    if (gid >= total) return;
+    uint t = gid / p.channels;
+    uint c = gid - t * p.channels;
+    float acc = 0.0;
+    for (uint k = 0u; k < p.k_size; ++k) {
+        uint xi = (t + k) * p.channels + c;
+        uint wi = c * p.k_size + k;
+#if defined(DTYPE_F32)
+        acc += x[xi] * w[wi];
+#elif defined(DTYPE_BF16)
+        acc += load_val(x[xi]) * load_val(w[wi]);
+#else
+        acc += float(x[xi]) * float(w[wi]);
+#endif
+    }
+#if defined(DTYPE_F32)
+    y[gid] = acc;
+#elif defined(DTYPE_BF16)
+    y[gid] = store_bf16_rne(acc);
+#else
+    y[gid] = float16_t(acc);
+#endif
+}
+
+#endif
